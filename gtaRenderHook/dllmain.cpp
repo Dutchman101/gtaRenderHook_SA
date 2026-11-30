@@ -72,8 +72,7 @@ static void ReportPatchSuccessToLog( const char *operation, void *address )
 }
 
 // Neither a refusal nor a finished write: a limit another tool already raised, a site another module had written before we
-// reached it, or a row of the site audit. Answers whether the record reached the file: the site audit is the one caller
-// that cant ignore a no, because a false is what lets it spend its once-a-run claim again later.
+// reached it, or a row of the site audit. Answers whether the record reached the file.
 static bool ReportPatchNoteToLog( const char *operation, const char *note )
 {
     if ( !g_pDebug || !operation || !note )
@@ -137,6 +136,8 @@ BOOL APIENTRY DllMain( HMODULE hModule,
                                      "hook, D3D device creation staged before assignment, adapter paired only with the "
                                      "unknown driver type, frame entry points refused while no frame can be drawn, log "
                                      "dedupe shared across threads, and a read only site watch written beside the log" );
+        // Names this build's diagnostic take. Not on the chain capability line, which a refused run leaves empty.
+        (void)g_pDebug->printRecord( DiagnosticBuildTag() );
 
         break;
     case DLL_THREAD_ATTACH:

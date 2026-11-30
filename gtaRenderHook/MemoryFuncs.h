@@ -72,9 +72,7 @@ inline bool PatchNotesLanded()
     return g_bPatchNoteLanded.load( std::memory_order_acquire );
 }
 
-// Answers whether the note reached the host. No caller reads the answer: a failure here also clears the delivery marker
-// above, and that marker is what the site audit reads. A host that installed no sink hasnt asked for this channel, so
-// nothing is owed and nothing failed.
+// Returns whether the note reached the host. A host with no sink asked for no channel, so nothing failed.
 inline bool ReportPatchNote( const char *operation, const char *note )
 {
     const TPatchNoteSink pfnSink = g_pPatchNoteSink.load( std::memory_order_acquire );
@@ -686,6 +684,59 @@ constexpr unsigned long MAX_HELD_CODE_SITES = 48;
 // Re-takes allowed per site before standing down. Refusals spend one each, which bounds the log.
 constexpr unsigned long MAX_CODE_SITE_RETAKES = 3;
 
+// One mode per build: the 2 diagnostics answer different questions, so both would credit neither.
+enum class EDiagnosticTake
+{
+    Ship,
+    OwnSuppressionEntry,
+    LeaveInImageEntries
+};
+
+constexpr EDiagnosticTake DIAGNOSTIC_TAKE = EDiagnosticTake::OwnSuppressionEntry;
+
+// Its handler is empty, so this entry suppresses the game's code. A hand over would run the opposite.
+constexpr UINT_PTR DIAGNOSTIC_OWN_SITE = 0x730830;
+
+// The 2 entries whose displaced branch lands in game code: Im3DOpen and CheckNativeTextureSupport.
+constexpr UINT_PTR DIAGNOSTIC_RELEASE_SITES[] = { 0x80A225, 0x745530 };
+
+// Printed once from the loader so a log matches the build that wrote it; not on the chain capability line, which a
+// refused run leaves empty. Unhandled enumerators warn nowhere here.
+inline const char *DiagnosticBuildTag()
+{
+    const char *pTag = "diagnostic build: unrecognised take";
+    switch ( DIAGNOSTIC_TAKE )
+    {
+    case EDiagnosticTake::Ship:
+        pTag = "release build: no diagnostic take";
+        break;
+    case EDiagnosticTake::OwnSuppressionEntry:
+        pTag = "diagnostic build: own suppression entry";
+        break;
+    case EDiagnosticTake::LeaveInImageEntries:
+        pTag = "diagnostic build: entries left in the image";
+        break;
+    }
+    return pTag;
+}
+
+inline bool IsDiagnosticOwnSite( UINT_PTR ullSite )
+{
+    return DIAGNOSTIC_TAKE == EDiagnosticTake::OwnSuppressionEntry && ullSite == DIAGNOSTIC_OWN_SITE;
+}
+
+inline bool IsDiagnosticReleaseSite( UINT_PTR ullSite )
+{
+    if ( DIAGNOSTIC_TAKE != EDiagnosticTake::LeaveInImageEntries )
+        return false;
+    for ( const UINT_PTR ullCandidate : DIAGNOSTIC_RELEASE_SITES )
+    {
+        if ( ullCandidate == ullSite )
+            return true;
+    }
+    return false;
+}
+
 struct SHeldCodeSite
 {
     const char *m_pName;
@@ -717,6 +768,10 @@ enum class ECodeSiteState
 constexpr unsigned long CODE_SITE_REPORTED_UNREADABLE = 1UL << 0;
 constexpr unsigned long CODE_SITE_REPORTED_NOT_OURS = 1UL << 1;
 constexpr unsigned long CODE_SITE_REPORTED_OTHER_BRANCH = 1UL << 2;
+// Set for a displaced site this plugin declines, so the reason shows beside the frame check's own line.
+constexpr unsigned long CODE_SITE_REPORTED_NOT_CHAINABLE = 1UL << 3;
+constexpr unsigned long CODE_SITE_REPORTED_CALL_SITE = 1UL << 4;
+constexpr unsigned long CODE_SITE_REPORTED_TARGET_NOT_EXEC = 1UL << 5;
 
 inline std::atomic<unsigned long> &HeldCodeSiteCount()
 {
@@ -911,9 +966,11 @@ inline EWriteResult InstallCall( UINT_PTR address, void *func )
 }
 
 // bReport false only for the re-take: a success line there would read as a fresh install.
+// bDropsDisplacedBranch: this caller holds the site, so a target it cant chain is no reason to refuse the write.
 inline EWriteResult InstallJump( UINT_PTR address, void *func, UINT_PTR *pChainTarget = nullptr,
                                  unsigned long *pSiteRow = nullptr, bool bReportWrite = true,
-                                 SWriteRefusal *pRefusal = nullptr, int iExpectedOpcode = -1 )
+                                 SWriteRefusal *pRefusal = nullptr, int iExpectedOpcode = -1,
+                                 bool bDropsDisplacedBranch = false )
 {
     // Tested before the site is read for a jump, so one site reaches one verdict.
     if ( !IsExecutableRange( reinterpret_cast<const void *>( address ), REL32_BRANCH_LENGTH ) )
@@ -959,13 +1016,21 @@ inline EWriteResult InstallJump( UINT_PTR address, void *func, UINT_PTR *pChainT
         switch ( ClassifyHostImage( reinterpret_cast<const void *>( existingTarget ), REL32_BRANCH_LENGTH ) )
         {
         case EHostImage::Contained:
-            // In-image targets cannot be chained: calling one runs that code over the running frame.
-            if ( pChainTarget != nullptr )
+            // In-image targets cant be chained: calling one runs that code over the running frame. Dropping it is fine.
+            if ( pChainTarget != nullptr && !bDropsDisplacedBranch )
             {
                 ReportPatchFailure( "RedirectJump", reinterpret_cast<void *>( address ),
                                     "already holds a jump to a target inside this executable's own image, which cannot "
                                     "be chained, so that site was left in place rather than taken over without the "
                                     "hook it holds" );
+                return EWriteResult::Failed;
+            }
+            // Diagnostic mode: keep whichever branch is there, so a run shows whether losing this hook drops textures.
+            if ( IsDiagnosticReleaseSite( address ) )
+            {
+                ReportPatchFailure( "RedirectJump", reinterpret_cast<void *>( address ),
+                                    "is left with the jump already at it by this build's diagnostic mode, so this "
+                                    "plugin's hook is not installed there" );
                 return EWriteResult::Failed;
             }
             // Taken because this caller cant run a displaced hook, and named for the reason InstallCall names a displaced
@@ -974,7 +1039,11 @@ inline EWriteResult InstallJump( UINT_PTR address, void *func, UINT_PTR *pChainT
                          "already held a jump to 0x%08X inside this executable's own image, which cannot be chained, "
                          "so the code that jump reached is no longer reached from this site",
                          static_cast<unsigned int>( existingTarget ) );
-            bDisplacedJumpWorthReporting = true;
+            // One line per event: a caller that asked for the target writes its own line naming what it dropped.
+            bDisplacedJumpWorthReporting = pChainTarget == nullptr;
+            // Published for a caller that drops the branch, so the line it writes can name the module it displaced.
+            if ( pChainTarget != nullptr )
+                ullChainTarget = existingTarget;
             break;
         case EHostImage::Outside:
             // Only a caller that can run the displaced hook asks to chain, so the others keep the refusal.
@@ -985,8 +1054,9 @@ inline EWriteResult InstallJump( UINT_PTR address, void *func, UINT_PTR *pChainT
                                     "that site and its hook was left in place" );
                 return EWriteResult::Failed;
             }
-            // Decoded from the site, so it names code only if that page is executable.
-            if ( !IsExecutableRange( reinterpret_cast<const void *>( existingTarget ), REL32_OPCODE_LENGTH ) )
+            // Decoded from the site, so it names code only if that page can execute. Dropping the branch is exempt.
+            if ( !bDropsDisplacedBranch &&
+                 !IsExecutableRange( reinterpret_cast<const void *>( existingTarget ), REL32_OPCODE_LENGTH ) )
             {
                 ReportPatchFailure( "RedirectJump", reinterpret_cast<void *>( address ),
                                     "already holds a jump that leaves this executable's image, but the place it jumps "
@@ -1510,7 +1580,7 @@ inline void ReportRestoreOutcomeOnce( SExclusiveSlot &slot, EWriteResult result,
                      "that was written over this plugin's until a later check writes it back",
                      pBecause );
         ReportPatchFailure( slot.m_pName, reinterpret_cast<void *>( slot.m_ullSite ), szNote );
-        slot.m_ulRestoreReported |= ulOutcome;  // after the report, so one that failed stays reportable
+        slot.m_ulRestoreReported |= ulOutcome;  // set either way: this channel returns nothing
         return;
     }
     const char *pState = "was changed after this plugin wrote it and was written back, but that write did not finish "
@@ -1526,7 +1596,7 @@ inline void ReportRestoreOutcomeOnce( SExclusiveSlot &slot, EWriteResult result,
         pState = "was changed after this plugin wrote it and was written back with its own protection, but the "
                  "processor was not told those bytes changed, so it may keep using the copy it already had";
     ReportPatchWrittenNotClean( slot.m_pName, reinterpret_cast<void *>( slot.m_ullSite ), pState );
-    slot.m_ulRestoreReported |= ulOutcome;  // after the report, so one that failed stays reportable
+    slot.m_ulRestoreReported |= ulOutcome;  // set either way: this channel returns nothing
 }
 
 // The re-take writes quietly, so the quiet flag also silences the writer's own line for the two unclean outcomes.
@@ -1567,17 +1637,46 @@ inline void ReportReclaimWriteOutcome( const SHeldCodeSite &site, EWriteResult r
     ReportPatchWrittenNotClean( site.m_pName, reinterpret_cast<void *>( site.m_ullSite ), pState );
 }
 
-// Takes a site back from a module that overwrote our branch, recording where its branch went so the handler hands frames
-// to it instead of losing them. Nothing is written unless that target is executable and the site still holds a jump opcode.
+// Names a site this plugin declines, once, with the reason the frame check does not give.
+inline void ReportCodeSiteLeftToOther( SHeldCodeSite &site, UINT_PTR ullOtherTarget, unsigned long ulReasonBit,
+                                       const char *pWhy )
+{
+    if ( ( site.m_ulStateReported.load( std::memory_order_acquire ) & ulReasonBit ) != 0 )
+        return;
+    char szOwner[SITE_OWNER_NAME_LENGTH];
+    DescribeAddressOwner( ullOtherTarget, szOwner, sizeof( szOwner ) );
+    char szNote[512];
+    _snprintf_s( szNote, sizeof( szNote ), _TRUNCATE,
+                 "now carries a branch to 0x%08X in %s, and this plugin leaves that site to it because %s, so this "
+                 "plugin's own work at this entry does not run from now on",
+                 static_cast<unsigned int>( ullOtherTarget ), szOwner, pWhy );
+    ReportPatchFailure( site.m_pName, reinterpret_cast<void *>( site.m_ullSite ), szNote );
+    // Set either way: the failure channel returns nothing, so a line built and then lost is not visible here.
+    site.m_ulStateReported.fetch_or( ulReasonBit, std::memory_order_acq_rel );
+}
+
+// Takes a site back from a module that overwrote our branch; a hand over also needs an executable target.
 inline bool AttemptReclaimCodeSite( SHeldCodeSite &site, UINT_PTR ullOtherTarget )
 {
-    // Without a handler that hands frames on, taking the site back would drop the other module's hook outright.
-    if ( !site.m_bChainsFrame.load( std::memory_order_acquire ) )
-        return false;
-    if ( site.m_bContested )
-        return false;
-    // A call row comes back as a jump that doesnt push a return address, so it is excluded. None is armed, so untested.
+    // The diagnostic site hands no frame on, so the chain flag is no gate for it.
+    const bool bOwnExclusively = IsDiagnosticOwnSite( site.m_ullSite );
+    // Ahead of the chain gate: a call row cant be armed, so the opcode is what decides it.
     if ( site.m_ucOpcode != REL32_JUMP_OPCODE )
+    {
+        ReportCodeSiteLeftToOther( site, ullOtherTarget, CODE_SITE_REPORTED_CALL_SITE,
+                                   "a jump written there would enter this plugin's handler without pushing the return "
+                                   "address the code after this site reads" );
+        return false;
+    }
+    // Taking the site back without a hand over would drop the other module's hook, so an unarmed row is left alone.
+    if ( !bOwnExclusively && !site.m_bChainsFrame.load( std::memory_order_acquire ) )
+    {
+        ReportCodeSiteLeftToOther( site, ullOtherTarget, CODE_SITE_REPORTED_NOT_CHAINABLE,
+                                   "the handler at this entry hands no frame on, so writing this plugin's branch back "
+                                   "over it would stop that module's hook running" );
+        return false;
+    }
+    if ( site.m_bContested )
         return false;
     const UINT_PTR ullAlreadyChained = site.m_ullChainTarget.load( std::memory_order_acquire );
     if ( ullAlreadyChained != 0 && ullAlreadyChained == ullOtherTarget )
@@ -1596,17 +1695,24 @@ inline bool AttemptReclaimCodeSite( SHeldCodeSite &site, UINT_PTR ullOtherTarget
                      "this site by then",
                      site.m_ulRetakeAttempts, static_cast<unsigned int>( ullOtherTarget ), szOwner, ulHandedOver );
         ReportPatchFailure( site.m_pName, reinterpret_cast<void *>( site.m_ullSite ), szNote );
-        site.m_ulStateReported.fetch_or( CODE_SITE_REPORTED_OTHER_BRANCH, std::memory_order_acq_rel );  // after the report, so one that failed stays reportable
+        site.m_ulStateReported.fetch_or( CODE_SITE_REPORTED_OTHER_BRANCH, std::memory_order_acq_rel );  // set either way: this channel returns nothing
         return false;
     }
-    if ( !IsExecutableRange( reinterpret_cast<const void *>( ullOtherTarget ), REL32_OPCODE_LENGTH ) )
+    // Belongs to the hand over, not to this write: where the branch points does not decide the write.
+    if ( !bOwnExclusively &&
+         !IsExecutableRange( reinterpret_cast<const void *>( ullOtherTarget ), REL32_OPCODE_LENGTH ) )
+    {
+        ReportCodeSiteLeftToOther( site, ullOtherTarget, CODE_SITE_REPORTED_TARGET_NOT_EXEC,
+                                   "the instruction this entry now jumps to is not memory this process can execute, "
+                                   "so handing the frame to it would stop this plugin's hook as well" );
         return false;
+    }
     ++site.m_ulRetakeAttempts;
     UINT_PTR ullChain = 0;
     SWriteRefusal reclaimRefusal;
     const EWriteResult result =
         InstallJump( site.m_ullSite, site.m_pFunc, &ullChain, nullptr, false, &reclaimRefusal,
-                     REL32_JUMP_OPCODE );
+                     REL32_JUMP_OPCODE, bOwnExclusively );
     ReportReclaimWriteOutcome( site, result, reclaimRefusal );
     // A refused write leaves the site as the other module left it, so the caller's report stays true.
     if ( result == EWriteResult::Failed )
@@ -1622,6 +1728,23 @@ inline bool AttemptReclaimCodeSite( SHeldCodeSite &site, UINT_PTR ullOtherTarget
                      "this plugin by the time it was checked, so this attempt recorded no target; the target this site "
                      "records is left as it stands rather than cleared, and %lu frames had been handed over here by then",
                      static_cast<unsigned int>( site.m_ullSite ), ulHandedOver );
+        ReportPatchNote( site.m_pName, szNote );
+        site.m_ulStateReported.store( 0, std::memory_order_release );
+        return true;
+    }
+    if ( bOwnExclusively )
+    {
+        // Cleared, not recorded, so no hand over here can reach the module that displaced it.
+        site.m_ullChainTarget.store( 0, std::memory_order_release );
+        char szOwner[SITE_OWNER_NAME_LENGTH];
+        DescribeAddressOwner( ullChain, szOwner, sizeof( szOwner ) );
+        char szNote[512];
+        _snprintf_s( szNote, sizeof( szNote ), _TRUNCATE,
+                     "diagnostic take: 0x%08X holds this plugin's branch again and the branch to %s that displaced it "
+                     "is deliberately not chained, so that module's hook no longer runs at this entry while this "
+                     "plugin's own work there does; %lu frames had been handed over here, and the take is attempted at "
+                     "most %lu times before this site is left alone",
+                     static_cast<unsigned int>( site.m_ullSite ), szOwner, ulHandedOver, MAX_CODE_SITE_RETAKES );
         ReportPatchNote( site.m_pName, szNote );
         site.m_ulStateReported.store( 0, std::memory_order_release );
         return true;
@@ -1692,7 +1815,7 @@ inline void RevalidateHeldCodeSites()
                          "was a branch this plugin wrote into this executable and stopped being readable memory during "
                          "a frame check, so whether its hook still runs at this site cannot be checked" );
         ReportPatchFailure( site.m_pName, reinterpret_cast<void *>( site.m_ullSite ), szNote );
-        site.m_ulStateReported.fetch_or( ulOutcome, std::memory_order_acq_rel );  // after the report, so one that failed stays reportable
+        site.m_ulStateReported.fetch_or( ulOutcome, std::memory_order_acq_rel );  // set either way: this channel returns nothing
     }
 }
 
@@ -1727,15 +1850,14 @@ inline void RevalidateExclusiveSlots()
             }
             if ( ( slot.m_ulInstructionReported & ulInstructionOutcome ) == 0 )
             {
-                // A fault rather than a note: while this stands the site is not held, so a callback the frame needs has
-                // stopped reaching this renderer.
+                // A fault rather than a note: a callback stops reaching this renderer, a limit keeps what was left.
                 char szNote[384];
                 _snprintf_s( szNote, sizeof( szNote ), _TRUNCATE,
                              "%s, so it is not held at this plugin's value. Nothing here writes into it while that "
                              "stands, and the check looks every frame, so this line does not mean the site is lost "
                              "for the run", pInstructionReason );
                 ReportPatchFailure( slot.m_pName, reinterpret_cast<void *>( slot.m_ullSite ), szNote );
-                slot.m_ulInstructionReported |= ulInstructionOutcome;  // after the report, same reason
+                slot.m_ulInstructionReported |= ulInstructionOutcome;  // set either way: this channel returns nothing
             }
             continue;
         }
@@ -1757,7 +1879,7 @@ inline void RevalidateExclusiveSlots()
                                         "stopped being readable memory during a frame check, so it is not held at this "
                                         "plugin's value while it stays unreadable. The check looks every frame, so this "
                                         "line does not mean the site is lost for the run" );
-                    slot.m_bUnreadableReported = true;  // after the report, so one that failed stays reportable
+                    slot.m_bUnreadableReported = true;  // set either way: this channel returns nothing
                 }
                 continue;
             }
@@ -1796,7 +1918,7 @@ inline void RevalidateExclusiveSlots()
                                  slot.m_iFloor, slot.m_ulDisplacements, iCurrent, pRaise );
                 }
                 ReportPatchNote( slot.m_pName, szNote );
-                // Marked after the report, so one that failed stays reportable.
+                // Marked either way, the answer is not read here.
                 if ( bFirstLowering )
                     slot.m_bLoweredReported = true;
                 else
@@ -1819,7 +1941,7 @@ inline void RevalidateExclusiveSlots()
                                     "stopped being readable memory during a frame check, so it is not held at this "
                                     "plugin's value while it stays unreadable. The check looks every frame, so this "
                                     "line does not mean the site is lost for the run" );
-                slot.m_bUnreadableReported = true;  // after the report, so one that failed stays reportable
+                slot.m_bUnreadableReported = true;  // set either way: this channel returns nothing
             }
             continue;
         }
@@ -1866,7 +1988,7 @@ inline void RevalidateExclusiveSlots()
                              slot.m_ulDisplacements, static_cast<unsigned int>( ullCurrent ), szOwner, pOutcome );
             }
             ReportPatchNote( slot.m_pName, szNote );
-            // Marked after the report, so one that failed stays reportable.
+            // Marked either way, the answer is not read here.
             if ( bFirstTaken )
                 slot.m_bFirstReported = true;
             else
@@ -1919,6 +2041,41 @@ struct SRevalidateSlot
     }
 };
 
+// Attempts at the capability line: once the record set is full its answer is no for good.
+constexpr unsigned long CHAIN_CAPABILITY_ATTEMPT_LIMIT = 8;
+
+// One line per run: how many hooks can hand a displaced frame on. Only the slot holder reaches this.
+inline void ReportChainCapabilityOnce()
+{
+    static std::atomic<bool> s_bReported{ false };
+    static std::atomic<unsigned long> s_ulAttempts{ 0 };
+    if ( s_bReported.load( std::memory_order_acquire ) )
+        return;
+    // Gated on a non empty table, or a run where every install was refused reads as a healthy empty one.
+    const unsigned long ulCount = HeldCodeSiteCount().load( std::memory_order_acquire );
+    if ( ulCount == 0 )
+        return;
+    if ( s_ulAttempts.load( std::memory_order_acquire ) >= CHAIN_CAPABILITY_ATTEMPT_LIMIT )
+        return;
+    s_ulAttempts.fetch_add( 1, std::memory_order_acq_rel );
+    SHeldCodeSite *pSites = HeldCodeSites();
+    unsigned long ulArmed = 0;
+    for ( unsigned long ulIndex = 0; ulIndex < ulCount; ++ulIndex )
+    {
+        if ( pSites[ulIndex].m_bChainsFrame.load( std::memory_order_acquire ) )
+            ++ulArmed;
+    }
+    char szNote[384];
+    _snprintf_s( szNote, sizeof( szNote ), _TRUNCATE,
+                 "holds %lu code hooks checked every frame and %lu of them can hand a displaced frame on; while that "
+                 "second count is zero a jump site another module overwrites is named and left to that module unless "
+                 "this build takes back that entry, because taking it back would stop that module's hook running",
+                 ulCount, ulArmed );
+    // Marked only once the line landed, so a lost one is retried. An attempt is spent either way.
+    if ( ReportPatchNote( "RenderHook chain capability", szNote ) )
+        s_bReported.store( true, std::memory_order_release );
+}
+
 // The whole check in the order it has to run. A thread that cant take the slot skips the frame, as does a re-entrant call.
 inline void RevalidateOwnedSites()
 {
@@ -1931,6 +2088,7 @@ inline void RevalidateOwnedSites()
     StartSiteWatchThread();
     DeliverLatchedPatchNote();
     ReportSiteAuditOnce();
+    ReportChainCapabilityOnce();
     RevalidateExclusiveSlots();
     RevalidateHeldCodeSites();
 }
@@ -2261,8 +2419,7 @@ inline void FlushSiteWatchStates()
             const unsigned long ulOne = 1UL << ulBit;
             if ( ( ulConfirmed & ulOne ) == 0 || !bWritable )
                 continue;
-            // Recorded only for a line that reached the file, the ordering every report in the frame check uses: the mark
-            // follows the report, so a state whose report didnt run stays reportable.
+            // Marked only for a line that reached the file. This row gives the mark back; the frame check spends its own.
             if ( WriteSiteWatchLine( row, SiteWatchStateText( row.m_ulKind, ulBit ) ) )
                 row.m_ulReported |= ulOne;
             else
@@ -2383,20 +2540,22 @@ inline void StartSiteWatchThread()
     if ( !g_bSiteWatchStarted.compare_exchange_strong( bExpectedStarted, true, std::memory_order_acq_rel ) )
         return;
     // Both failures below clear the started flag again, because a watch that never started is the one state this channel
-    // cant report through its own file: the file is what didnt get written. Reported once rather than per frame, so a retry
-    // doesnt cost a lock and a lookup on every frame where handles are scarce. Only one thread gets here, since its only
-    // caller holds the frame check's slot.
-    static std::atomic<bool> s_bSiteWatchStartFailureReported{ false };
+    // cant report through its own file: the file is what didnt get written. One bit and one bounded budget per state.
+    constexpr unsigned long SITE_WATCH_START_REPORT_ATTEMPTS = 8;
+    static std::atomic<unsigned long> s_ulStartFailureReported{ 0 };
+    static std::atomic<unsigned long> s_ulStartEventAttempts{ 0 };
+    static std::atomic<unsigned long> s_ulStartThreadAttempts{ 0 };
     const HANDLE hStop = CreateEventA( nullptr, TRUE, FALSE, nullptr );
     if ( hStop == nullptr )
     {
         g_bSiteWatchStarted.store( false, std::memory_order_release );
-        bool bExpectedFailure = false;
-        if ( s_bSiteWatchStartFailureReported.compare_exchange_strong( bExpectedFailure, true,
-                                                                      std::memory_order_acq_rel ) )
-            ReportPatchNote( "Site watch",
-                             "could not create the event its thread waits on, so no site is watched from another "
-                             "thread and the site watch file stays empty; every later frame tries again" );
+        const unsigned long ulEventFailure = 1UL << 0;
+        if ( ( s_ulStartFailureReported.load( std::memory_order_acquire ) & ulEventFailure ) == 0 &&
+             s_ulStartEventAttempts.fetch_add( 1, std::memory_order_acq_rel ) < SITE_WATCH_START_REPORT_ATTEMPTS &&
+             ReportPatchNote( "Site watch",
+                              "could not create the event its thread waits on, so no site is watched from another "
+                              "thread and the site watch file stays empty; every later frame tries again" ) )
+            s_ulStartFailureReported.fetch_or( ulEventFailure, std::memory_order_acq_rel );
         return;
     }
     g_hSiteWatchStopEvent.store( hStop, std::memory_order_release );
@@ -2407,12 +2566,13 @@ inline void StartSiteWatchThread()
         g_hSiteWatchStopEvent.store( nullptr, std::memory_order_release );
         CloseHandle( hStop );
         g_bSiteWatchStarted.store( false, std::memory_order_release );
-        bool bExpectedFailure = false;
-        if ( s_bSiteWatchStartFailureReported.compare_exchange_strong( bExpectedFailure, true,
-                                                                      std::memory_order_acq_rel ) )
-            ReportPatchNote( "Site watch",
-                             "could not create its thread, so no site is watched from another thread and the site "
-                             "watch file stays empty; every later frame tries again" );
+        const unsigned long ulThreadFailure = 1UL << 1;
+        if ( ( s_ulStartFailureReported.load( std::memory_order_acquire ) & ulThreadFailure ) == 0 &&
+             s_ulStartThreadAttempts.fetch_add( 1, std::memory_order_acq_rel ) < SITE_WATCH_START_REPORT_ATTEMPTS &&
+             ReportPatchNote( "Site watch",
+                              "could not create its thread, so no site is watched from another thread and the site "
+                              "watch file stays empty; every later frame tries again" ) )
+            s_ulStartFailureReported.fetch_or( ulThreadFailure, std::memory_order_acq_rel );
         return;
     }
     g_hSiteWatchThread.store( hThread, std::memory_order_release );

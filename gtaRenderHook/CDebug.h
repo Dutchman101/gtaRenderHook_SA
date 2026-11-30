@@ -183,9 +183,8 @@ public:
         }
     }
 
-    // Written whatever DebugMessaging and DebugLevel are set to, because a hook that installed with no record reads the
-    // same as one that never ran. Answers whether the line reached the file, because a caller spending a once a run claim
-    // needs to know: the site audit is the one record with no later occurrence to retry it.
+    // Ignores DebugMessaging and DebugLevel. Returns whether the line reached the file, retryable unless the set is
+    // full.
     bool printRecord( const string &msg )
     {
         try
