@@ -30,6 +30,12 @@
 // step with this count.
 constexpr int kSectorGridSize = 120;
 
+// The game's low lod scale: ramp from camera height 80 to 250, ceiling 2.2. Area code 0 is the normal world.
+constexpr float kLowLodCameraHeightThreshold = 80.0f;
+constexpr float kLowLodCameraCeiling = 250.0f;
+constexpr float kLowLodDistScaleCeiling = 2.2f;
+constexpr int kAreaCodeNormalWorld = 0;
+
 // These live in Renderer.h, which cannot see the cascade bound, so the two are pinned together
 // here: a mismatch indexes past the arrays once the cascade count reaches the bound.
 static_assert( ARRAYSIZE( CRendererRH::ms_aShadowCasterBoundingPlanes ) == kMaxShadowCascades,
@@ -49,10 +55,16 @@ RwPlane CRendererRH::ms_aShadowCasterBoundingPlanes[4][5] = { {}, {}, {}, {} };
 sLodListEntry*&	CRendererRH::ms_pLodRenderList = *(sLodListEntry**)0xB745D0;
 sLodListEntry*&	CRendererRH::ms_pLodDontRenderList = *(sLodListEntry**)0xB745CC;
 
-CEntity**	CRendererRH::ms_aVisibleEntityPtrs = (CEntity**)0xB75898;
+// The lists the game fills during its scan, at the addresses this build links against, and their shipped capacity.
+CEntity** const kGameVisibleEntityPtrs = (CEntity**)0xB75898;
+CEntity** const kGameVisibleLodPtrs = (CEntity**)0xB748F8;
+constexpr SIZE_T kGameVisibleEntityCapacity = 1000;
+constexpr SIZE_T kGameVisibleLodCapacity = 1000;
+
+CEntity**	CRendererRH::ms_aVisibleEntityPtrs = kGameVisibleEntityPtrs;
 CEntity**	CRendererRH::ms_aInVisibleEntityPtrs = (CEntity**)0xB745D8;
 
-CEntity**	CRendererRH::ms_aVisibleLodPtrs = (CEntity**)0xB748F8;
+CEntity**	CRendererRH::ms_aVisibleLodPtrs = kGameVisibleLodPtrs;
 //CBaseModelInfo**	CRenderer::ms_modelInfoPtrs = (CBaseModelInfo**)0xA9B0C8;
 CVector&			CRendererRH::ms_vecCameraPosition = *(CVector*)0xB76870;
 float&				CRendererRH::ms_fCameraHeading = *(float*)0xB7684C;
@@ -60,7 +72,7 @@ float&				CRendererRH::ms_lowLodDistScale = *(float*)0x8CD804;
 float&				CRendererRH::ms_fFarClipPlane = *(float*)0xB76848;
 bool CRendererRH::TOBJpass = false;
 bool CRendererRH::FadingPass = false;
-// Neither list is filled: both adds forward to the game, so a loop over them draws nothing.
+// Neither list is filled: both adds forward into the game, and no pass walks them. Restoring either would draw twice.
 std::list<CEntity*> CRendererRH::ms_aVisibleEntities{};
 std::list<CEntity*> CRendererRH::ms_aVisibleLods{};
 std::vector<CEntity*> CRendererRH::ms_aVisibleShadowCasters[4] = { {}, {},{},{} };
@@ -80,50 +92,173 @@ std::vector<CEntity*> CRendererRH::ms_aVisibleReflectionObjects{};
 #define COcclusion__ProcessBeforeRendering() ((void (__cdecl *)())0x7201C0)()
 #define CVehicle__SetupRender(veh) ((void(__thiscall *)(void*))0x6D64F0)(veh)
 #define CVehicle__ResetAfterRender(veh) ((void(__thiscall *)(void*))0x6D0E20)(veh)
+//733D90     ; bool __cdecl CVisibilityPlugins::InsertEntityIntoUnderwaterList(CEntity *entity, float dist)
+// The sdk declares the sorted-list insert but not this one, so it is called by address like the rest above.
+#define CVisibilityPlugins__InsertEntityIntoUnderwaterList(entity,dist) ((bool (__cdecl *)(CEntity *, float))0x733D90)(entity,dist)
 //56E0D0     ; CVehicle *__cdecl FindPlayerVehicle(int playerNum, char includeRemote)
 //#define FindPlayerVehicle(playerNum, includeRemote) ((CVehicle* (__cdecl *)(int, bool))0x56E0D0)(playerNum,includeRemote)
 
 // Limit adjusters (e.g. "VisibleEntityPtrs = unlimited") move the visible entity/lod lists to a bigger buffer once
 // they pass 1000 entries and patch the list address used by CRenderer::AddEntityToRenderList, so read it from there
 // instead of assuming the original arrays.
+// Displacements inside the game's instructions, not loader symbols: a build whose bytes differ hands back an arbitrary
+// address. A base is adopted only when aligned, fully readable, in capacity, and with a readable first entry.
+enum : unsigned
+{
+    VISIBLE_ARRAY_EMPTY        = 1u << 0,
+    VISIBLE_ARRAY_MISALIGNED   = 1u << 1,
+    VISIBLE_ARRAY_COUNT_WRAPS  = 1u << 2,
+    VISIBLE_ARRAY_NOT_READABLE = 1u << 3,
+    VISIBLE_ARRAY_TOO_SMALL    = 1u << 4,
+    VISIBLE_ARRAY_HEAD_JUNK    = 1u << 5
+};
+
+// Capacity of a list this code did not allocate: unknown, so the run being walked is the only extent to check.
+constexpr SIZE_T kAdoptedListCapacity = static_cast<SIZE_T>( -1 );
+
+// Entries each pass may walk this frame. Zero means draw nothing rather than walk a base that cant hold the count.
+static SIZE_T g_nVisibleEntityWalk = 0;
+static SIZE_T g_nVisibleLodWalk = 0;
+
+// Zero when the array is usable for the run the passes walk, else the reason it isnt; nCapacity is what the base holds.
+static unsigned ClassifyVisibleEntityArray( CEntity** pArray, SIZE_T elementCount, SIZE_T nCapacity )
+{
+    // The scan that precedes this call fills both counts, so this is the extent the passes are about to walk.
+    const SIZE_T elementsToCheck = elementCount != 0 ? elementCount : 1;
+    if ( pArray == nullptr )
+        return VISIBLE_ARRAY_EMPTY;
+    if ( ( reinterpret_cast<UINT_PTR>( pArray ) & ( sizeof( CEntity * ) - 1 ) ) != 0 )
+        return VISIBLE_ARRAY_MISALIGNED;
+    // Capped before the multiply: a count whose byte span wraps would pass a check over a handful of bytes.
+    if ( elementsToCheck > ( static_cast<SIZE_T>( -1 ) / sizeof( CEntity * ) ) )
+        return VISIBLE_ARRAY_COUNT_WRAPS;
+    // From the capacity, not the range test below: an overrun reads the globals behind the array back as pointers.
+    if ( elementCount > nCapacity )
+        return VISIBLE_ARRAY_TOO_SMALL;
+    if ( !IsReadableRange( pArray, elementsToCheck * sizeof( CEntity * ) ) )
+        return VISIBLE_ARRAY_NOT_READABLE;
+    // First entry only. A recycled block passes every region test above while holding its next owner's data.
+    if ( elementCount != 0 )
+    {
+        CEntity *pHead = pArray[0];
+        if ( pHead != nullptr && ( ( reinterpret_cast<UINT_PTR>( pHead ) & ( sizeof( void * ) - 1 ) ) != 0 ||
+                                   !IsReadableRange( pHead, sizeof( void * ) ) ) )
+            return VISIBLE_ARRAY_HEAD_JUNK;
+    }
+    return 0;
+}
+
+// Notes a refusal once per reason, marking it reported only once the slot took the note, so a refused one retries.
+static bool ReportVisibleArrayRefusal( const char *pName, unsigned refusal, unsigned &ulReported, CEntity** pArray,
+                                      SIZE_T nWalk )
+{
+    if ( refusal == 0 || ( ulReported & refusal ) != 0 )
+        return false;
+    const char *pBecause = "the value read from this site is not usable";
+    if ( refusal == VISIBLE_ARRAY_EMPTY )
+        pBecause = "the displacement it is read from holds no address";
+    else if ( refusal == VISIBLE_ARRAY_MISALIGNED )
+        pBecause = "it is not aligned for a pointer, so it cannot be the address that instruction encoded";
+    else if ( refusal == VISIBLE_ARRAY_COUNT_WRAPS )
+        pBecause = "the element count is long enough that its byte span wraps before it can be checked";
+    else if ( refusal == VISIBLE_ARRAY_NOT_READABLE )
+        pBecause = "it does not sit in one committed readable region for the whole run the loop walks";
+    else if ( refusal == VISIBLE_ARRAY_TOO_SMALL )
+        pBecause = "the count is past the entries this address was built to hold";
+    else if ( refusal == VISIBLE_ARRAY_HEAD_JUNK )
+        pBecause = "its first entry is not a pointer to readable memory, so it does not hold the entities it is being "
+                   "read as holding";
+    // States the walk, since a count past capacity is walked to capacity rather than past it.
+    char szNote[384];
+    _snprintf_s( szNote, sizeof( szNote ), _TRUNCATE,
+                 "read as %p is refused this frame, because %s, and this frame walks %llu entries of the list it keeps; "
+                 "reported once per reason, not every frame",
+                 static_cast<const void *>( pArray ), pBecause, static_cast<unsigned long long>( nWalk ) );
+    if ( !LatchPatchNote( ELatchedNoteSlot::ArrayRefusal, pName, szNote ) )
+        return false;
+    ulReported |= refusal;
+    return true;
+}
+
 void CRendererRH::UpdateVisibleListPointers()
 {
-    ms_aVisibleEntityPtrs = *reinterpret_cast<CEntity***>( 0x553529 ); // mov [eax*4+ms_aVisibleEntityPtrs], esi
-    ms_aVisibleLodPtrs = *reinterpret_cast<CEntity***>( 0x5534F5 );    // mov [eax*4+ms_aVisibleLodPtrs], esi
+    static unsigned ulEntityListRefusals = 0;
+    static unsigned ulLodListRefusals = 0;
+    CEntity** pEntityPtrs = *reinterpret_cast<CEntity***>( 0x553529 ); // mov [eax*4+ms_aVisibleEntityPtrs], esi
+    CEntity** pLodPtrs = *reinterpret_cast<CEntity***>( 0x5534F5 );    // mov [eax*4+ms_aVisibleLodPtrs], esi
+    const SIZE_T nEntityCapacity =
+        pEntityPtrs == kGameVisibleEntityPtrs ? kGameVisibleEntityCapacity : kAdoptedListCapacity;
+    const SIZE_T nLodCapacity = pLodPtrs == kGameVisibleLodPtrs ? kGameVisibleLodCapacity : kAdoptedListCapacity;
+    const unsigned ulEntityRefusal = ClassifyVisibleEntityArray( pEntityPtrs, ms_nNoOfVisibleEntities, nEntityCapacity );
+    const unsigned ulLodRefusal = ClassifyVisibleEntityArray( pLodPtrs, ms_nNoOfVisibleLods, nLodCapacity );
+    // A refusal keeps the earlier frame's base, which was checked against that frame's count, so the base actually
+    // walked is classified again below. A count past what the base holds walks to what it does hold, else zero.
+    unsigned ulEntityKeptRefusal = 0;
+    unsigned ulLodKeptRefusal = 0;
+    if ( ulEntityRefusal == 0 )
+    {
+        ms_aVisibleEntityPtrs = pEntityPtrs;
+        g_nVisibleEntityWalk = ms_nNoOfVisibleEntities;
+    }
+    else if ( pEntityPtrs == ms_aVisibleEntityPtrs )
+    {
+        // Only when this frame's read still returns the adopted base, so the scan just filled it and its count applies.
+        const SIZE_T nKeptCapacity =
+            ms_aVisibleEntityPtrs == kGameVisibleEntityPtrs ? kGameVisibleEntityCapacity : kAdoptedListCapacity;
+        ulEntityKeptRefusal =
+            ClassifyVisibleEntityArray( ms_aVisibleEntityPtrs, ms_nNoOfVisibleEntities, nKeptCapacity );
+        if ( ulEntityKeptRefusal == 0 )
+            g_nVisibleEntityWalk = ms_nNoOfVisibleEntities;
+        else if ( ulEntityKeptRefusal == VISIBLE_ARRAY_TOO_SMALL &&
+                  IsReadableRange( ms_aVisibleEntityPtrs, nKeptCapacity * sizeof( CEntity * ) ) )
+            g_nVisibleEntityWalk = nKeptCapacity;
+        else
+            g_nVisibleEntityWalk = 0;
+    }
+    else
+        g_nVisibleEntityWalk = 0;
+    if ( ulLodRefusal == 0 )
+    {
+        ms_aVisibleLodPtrs = pLodPtrs;
+        g_nVisibleLodWalk = ms_nNoOfVisibleLods;
+    }
+    else if ( pLodPtrs == ms_aVisibleLodPtrs )
+    {
+        const SIZE_T nLodKeptCapacity =
+            ms_aVisibleLodPtrs == kGameVisibleLodPtrs ? kGameVisibleLodCapacity : kAdoptedListCapacity;
+        ulLodKeptRefusal = ClassifyVisibleEntityArray( ms_aVisibleLodPtrs, ms_nNoOfVisibleLods, nLodKeptCapacity );
+        if ( ulLodKeptRefusal == 0 )
+            g_nVisibleLodWalk = ms_nNoOfVisibleLods;
+        else if ( ulLodKeptRefusal == VISIBLE_ARRAY_TOO_SMALL &&
+                  IsReadableRange( ms_aVisibleLodPtrs, nLodKeptCapacity * sizeof( CEntity * ) ) )
+            g_nVisibleLodWalk = nLodKeptCapacity;
+        else
+            g_nVisibleLodWalk = 0;
+    }
+    else
+        g_nVisibleLodWalk = 0;
+    // One note per frame: the first unreported condition takes it and the rest wait. The kept base isnt a second one.
+    (void)ReportVisibleArrayRefusal( "Visible entity list", ulEntityRefusal, ulEntityListRefusals, pEntityPtrs,
+                                     g_nVisibleEntityWalk );
+    (void)ReportVisibleArrayRefusal( "Visible lod list", ulLodRefusal, ulLodListRefusals, pLodPtrs,
+                                     g_nVisibleLodWalk );
 }
 
 void CRendererRH::RenderRoads()
 {
-    // Every visible entity goes through RenderOneNonRoad, so nothing here is split by type.
-    //g_pRwCustomEngine->RenderStateSet(rwRENDERSTATEFOGENABLE, 1);
-    //g_pRwCustomEngine->RenderStateSet(rwRENDERSTATEVERTEXALPHAENABLE, 1);
-    //if (ms_nNoOfVisibleEntities == 0) {
-    for ( auto entity : ms_aVisibleEntities )
+    // The game splits visible entities across two complementary passes, so each is drawn once between them. Of the
+    // game's state writes only culling is reproduced: fog is a no-op here and vertex alpha is a G-buffer concern.
+    g_pRwCustomEngine->RenderStateSet( rwRENDERSTATECULLMODE, rwCULLMODECULLBACK );
+    for ( size_t i = 0; i < g_nVisibleEntityWalk; ++i )
     {
-        //auto st = CModelInfo::ms_modelInfoPtrs[entity->m_nModelIndex]->GetModelType();
-        //if (st != 3) {
-        RenderOneNonRoad( entity );
-        //}
-    }
-    // The road path is unused: RenderOneRoad wraps the game's own road renderer.
-    //for (auto entity : ms_aVisibleLods)
-    //	RenderOneRoad(entity);
-    //}
-    //else {
-    for ( size_t i = 0; i < ms_nNoOfVisibleEntities; ++i )
-    {
-        auto entity = ms_aVisibleEntityPtrs[i];
-        //auto st = CModelInfo::ms_modelInfoPtrs[entity->m_nModelIndex]->GetModelType();
-        //if (st != 3)
-        RenderOneNonRoad( entity );
-    }
-    //}
-    for ( size_t i = 0; i < ms_nNoOfVisibleLods; ++i )
-    {
-        auto entity = ms_aVisibleLodPtrs[i];
-        //auto st = CModelInfo::ms_modelInfoPtrs[entity->m_nModelIndex]->GetModelType();
-        //if (st != 3)
-        RenderOneNonRoad( entity );
+        CEntity *entity = ms_aVisibleEntityPtrs[i];
+        if ( entity == nullptr || entity->m_nType != eEntityType::ENTITY_TYPE_BUILDING )
+            continue;
+        // Through the model table, skipping an unloaded model rather than asking IsRoad through a null entry.
+        CBaseModelInfo *modelInfo = CModelInfo::ms_modelInfoPtrs[entity->m_nModelIndex];
+        if ( modelInfo == nullptr || !modelInfo->IsRoad() )
+            continue;
+        RenderOneRoad( entity );
     }
 }
 
@@ -143,35 +278,86 @@ void CRendererRH::RenderCubemapEntities()
 
 void CRendererRH::RenderEverythingBarRoads()
 {
-    // Nothing to draw: RenderRoads already walks every visible entity through RenderOneNonRoad. Restoring the loop
-    // below without taking those entities out of RenderRoads first would draw them twice.
-    //for (size_t i = 0; i < ms_nNoOfVisibleEntities; ++i)
-    //	RenderOneNonRoad(ms_aVisibleEntityPtrs[i]);
+    // Everything RenderRoads did not take, which is what the game's pass of this name draws.
+    g_pRwCustomEngine->RenderStateSet( rwRENDERSTATECULLMODE, rwCULLMODECULLBACK );
+    // The game pins the alpha test ref to 140 of 255 outside an interior. DefinedState ends it after the G-buffer pass.
+    if ( CGame::currArea == 0 )
+        g_pRwCustomEngine->RenderStateSet( rwRENDERSTATEALPHATESTFUNCTIONREF, 140u );
+    for ( size_t i = 0; i < g_nVisibleEntityWalk; ++i )
+    {
+        CEntity *entity = ms_aVisibleEntityPtrs[i];
+        if ( entity == nullptr )
+            continue;
+        CBaseModelInfo *modelInfo = CModelInfo::ms_modelInfoPtrs[entity->m_nModelIndex];
+        if ( entity->m_nType == eEntityType::ENTITY_TYPE_BUILDING && modelInfo != nullptr && modelInfo->IsRoad() )
+            continue;
+        bool bInserted = false;
+        const bool isVehicle = entity->m_nType == eEntityType::ENTITY_TYPE_VEHICLE;
+        // Vehicles and partially faded peds go into one of the game's alpha lists, drawn later in this callback. The
+        // game draws a faded ped inline; here it is inserted, since vertex alpha is off in the deferred pass.
+        if ( isVehicle )
+        {
+            // Physics water contact sends a vehicle to the underwater list even when its own flag is clear, as the game does.
+            const bool bBoat = CModelInfo::IsBoatModel( entity->m_nModelIndex );
+            bool bInsertIntoSortedList = !bBoat && !( (CVehicle *)entity )->m_nPhysicalFlags.bTouchingWater;
+            // A boat goes to the sorted list only while mid fade; camera modes are not reproduced, no clump keeps underwater.
+            if ( bBoat && entity->m_pRwObject != nullptr )
+                bInsertIntoSortedList =
+                    CVisibilityPlugins::GetClumpAlpha( reinterpret_cast<RpClump*>( entity->m_pRwObject ) ) != 255;
+            const float fMagnitude = DistanceBetweenPoints( entity->GetPosition(), ms_vecCameraPosition );
+            bInserted = bInsertIntoSortedList
+                ? CVisibilityPlugins::InsertEntityIntoSortedList( entity, fMagnitude )
+                : CVisibilityPlugins__InsertEntityIntoUnderwaterList( entity, fMagnitude );
+        }
+        // A driving ped belongs to its vehicle, which draws it, so it is not inserted: the list draws through the
+        // game's own RenderOneNonRoad, which skips one, so inserting it here would drop the ped rather than draw it.
+        else if ( entity->m_nType == eEntityType::ENTITY_TYPE_PED && entity->m_pRwObject != nullptr &&
+                  ( (CPed *)entity )->m_nPedState != PEDSTATE_DRIVING &&
+                  CVisibilityPlugins::GetClumpAlpha( reinterpret_cast<RpClump*>( entity->m_pRwObject ) ) != 255 )
+        {
+            // InsertEntityIntoSortedList picks by the entity's own underwater flag, so a ped under water needs no choice here.
+            const float fMagnitude = DistanceBetweenPoints( entity->GetPosition(), ms_vecCameraPosition );
+            bInserted = CVisibilityPlugins::InsertEntityIntoSortedList( entity, fMagnitude );
+        }
+        if ( !bInserted )
+            RenderOneNonRoad( entity );
+    }
+    // Last, as the game draws them, so an LOD covers the scene it stands in for.
+    // The game lowers camera zShift by 100 across its LOD loop, and only a camera begin reads that field, so
+    // reproducing it needs a second begin inside this pass. That begin re-binds the game framebuffer over the deferred
+    // targets, and this frame's projection is built and uploaded before the pass starts, so LODs draw without it.
+    for ( size_t i = 0; i < g_nVisibleLodWalk; ++i )
+    {
+        CEntity *entity = ms_aVisibleLodPtrs[i];
+        if ( entity != nullptr )
+            RenderOneNonRoad( entity );
+    }
 }
 
 void CRendererRH::RenderTOBJs()
 {
-    // Type 3 entities, drawn through 0x553230 which the map labels RenderOneRoad. Nothing calls this.
+    // Time models through 0x553230. Nothing calls this pass; the guards match the passes above against streaming.
+    const bool bPrevTOBJpass = TOBJpass;
     TOBJpass = true;
-    for ( size_t i = 0; i < ms_nNoOfVisibleEntities; ++i )
+    for ( size_t i = 0; i < g_nVisibleEntityWalk; ++i )
     {
-
-        auto st = CModelInfo::ms_modelInfoPtrs[ms_aVisibleEntityPtrs[i]->m_nModelIndex]->GetModelType();
-        if ( st == 3 )
-        {
-            ( ( void( __cdecl * )( CEntity * ) )0x553230 )( ms_aVisibleEntityPtrs[i] );
-        }
+        CEntity *entity = ms_aVisibleEntityPtrs[i];
+        if ( entity == nullptr )
+            continue;
+        CBaseModelInfo *modelInfo = CModelInfo::ms_modelInfoPtrs[entity->m_nModelIndex];
+        if ( modelInfo != nullptr && modelInfo->GetModelType() == ModelInfoType::MODEL_INFO_TIME )
+            ( ( void( __cdecl * )( CEntity * ) )0x553230 )( entity );
     }
-    for ( size_t i = 0; i < ms_nNoOfVisibleLods; ++i )
+    for ( size_t i = 0; i < g_nVisibleLodWalk; ++i )
     {
-
-        auto st = CModelInfo::ms_modelInfoPtrs[ms_aVisibleLodPtrs[i]->m_nModelIndex]->GetModelType();
-        if ( st == 3 )
-        {
-            ( ( void( __cdecl * )( CEntity * ) )0x553230 )( ms_aVisibleLodPtrs[i] );
-        }
+        CEntity *entity = ms_aVisibleLodPtrs[i];
+        if ( entity == nullptr )
+            continue;
+        CBaseModelInfo *modelInfo = CModelInfo::ms_modelInfoPtrs[entity->m_nModelIndex];
+        if ( modelInfo != nullptr && modelInfo->GetModelType() == ModelInfoType::MODEL_INFO_TIME )
+            ( ( void( __cdecl * )( CEntity * ) )0x553230 )( entity );
     }
-    TOBJpass = false;
+    TOBJpass = bPrevTOBJpass;
 }
 
 void CRendererRH::RenderShadowCascade( int i )
@@ -193,19 +379,35 @@ void CRendererRH::ConstructRenderList()
     ms_bRenderTunnels = true;
     ms_bRenderOutsideTunnels = true;
     ms_bInTheSky = false;
-    ms_lowLodDistScale = 1.0;
-    COcclusion__ProcessBeforeRendering();
+    // Game order: 1.0, ramp above the height threshold, then the timecycle multiply. Visibility reads it back here.
+    ms_lowLodDistScale = 1.0f;
 
     CPlayerPed* player = FindPlayerPed();
-    float playerZCoord = player != nullptr ? player->GetPosition().z : 0.0f;
-    float groundHeightA = TheCamera.CalculateGroundHeight( 0 );
-    float groundHeightB = TheCamera.CalculateGroundHeight( 2 );
-    if ( playerZCoord - groundHeightA > 50.0f )
+    const CVector camPos = TheCamera.GetPosition();
+    if ( player != nullptr && player->m_nAreaCode == kAreaCodeNormalWorld )
     {
-        if ( FindPlayerVehicle( -1, 0 ) && playerZCoord - groundHeightB > 10.0f )
-            ms_bInTheSky = true;
+        const float playerZCoord = player->GetPosition().z;
+        const float groundHeightA = TheCamera.CalculateGroundHeight( 0 );
+        const float groundHeightB = TheCamera.CalculateGroundHeight( 2 );
+        if ( playerZCoord - groundHeightA > 50.0f )
+        {
+            if ( FindPlayerVehicle( -1, 0 ) && playerZCoord - groundHeightB > 10.0f )
+                ms_bInTheSky = true;
+        }
+        if ( camPos.z > kLowLodCameraHeightThreshold )
+        {
+            // Fraction of the way from threshold to ceiling, so clamping to 1.0 caps the scale at the ceiling.
+            const float fRamp = ( camPos.z - kLowLodCameraHeightThreshold ) /
+                                ( kLowLodCameraCeiling - kLowLodCameraHeightThreshold );
+            ms_lowLodDistScale = std::clamp( fRamp, 0.0f, 1.0f ) * ( kLowLodDistScaleCeiling - 1.0f ) + 1.0f;
+        }
     }
-    ms_vecCameraPosition = TheCamera.GetPosition();
+    // Applies inside and outside interiors, which is the game's order.
+    ms_lowLodDistScale *= CTimeCycle::m_CurrentColours.m_fLodDistMult;
+    // After the scale is final, as the game does: occlusion must see the scale the rest of the frame will use.
+    COcclusion__ProcessBeforeRendering();
+    // From the same camPos the scale used, so the two cannot disagree within a frame.
+    ms_vecCameraPosition = camPos;
     ms_fCameraHeading = TheCamera.GetHeading();
     ms_fFarClipPlane = TheCamera.m_pRwCamera->farPlane;
 
@@ -295,6 +497,7 @@ char CRendererRH::AddEntityToShadowCasterList( CEntity * entity, float renderDis
 
 char CRendererRH::AddToLodRenderList( CEntity * entity, float renderDistance )
 {
+    // Nothing executes this: both callers are dead bodies below. The game's AddToLodRenderList is the live one.
     //if (ms_aVisibleLods.size()<4000)
     //	ms_aVisibleLods.push_back(entity);
 
@@ -437,6 +640,7 @@ bool CRendererRH::IsAABBInsideBoundingVolume( RwPlane * boundingPlanes, int plan
 RendererVisibility CRendererRH::SetupEntityVisibility( CEntity * entity, float * renderDistance )
 {
     return (RendererVisibility)CRenderer__SetupEntityVisibility( entity, renderDistance );
+    // Unreachable: the line above delegates to the game, so this body never runs.
 
     int modelID = entity->m_nModelIndex;
     CBaseModelInfo* modelInfo = CModelInfo::ms_modelInfoPtrs[modelID];
@@ -577,6 +781,7 @@ RendererVisibility CRendererRH::SetupEntityVisibility( CEntity * entity, float *
 RendererVisibility CRendererRH::SetupBigBuildingVisibility( CEntity * entity, float * renderDistance )
 {
     return (RendererVisibility)CRenderer__SetupBigBuildingVisibility( entity, renderDistance );
+    // Unreachable: the delegate above returns first, so the big-building accounting below never runs.
     auto modelInfo = CModelInfo::ms_modelInfoPtrs[entity->m_nModelIndex];
     bool b = 1;
     if ( entity->m_nAreaCode != CGame::currArea && entity->m_nAreaCode != 13 )
@@ -640,6 +845,7 @@ RendererVisibility CRendererRH::SetupBigBuildingVisibility( CEntity * entity, fl
 
 RendererVisibility CRendererRH::SetupMapEntityVisibility( CEntity * entity, CBaseModelInfo * mapInfo, float renderDistance, char a4 )
 {
+    // Unreachable: all three call sites sit in bodies that delegate and return first.
     //return CRenderer__SetupMapEntityVisibility(entity,mapInfo,renderDistance,a4);
     CEntity* pLOD_Object = entity->m_pLod;
     RwObject* rwObject = mapInfo->m_pRwObject;
@@ -748,7 +954,13 @@ void CRendererRH::RenderOneRoad( CEntity * entity )
     if ( entity->m_nType == eEntityType::ENTITY_TYPE_VEHICLE )
         ( (CVehicle*)entity )->SetupRender();
 
+    // This path draws a road building directly, so TOBJpass is set from the model type; saved and restored per draw.
+    const bool bPrevTOBJpass = TOBJpass;
+    CBaseModelInfo * modelInfo = CModelInfo::ms_modelInfoPtrs[entity->m_nModelIndex];
+    TOBJpass = modelInfo != nullptr && modelInfo->GetModelType() == ModelInfoType::MODEL_INFO_TIME;
     ( ( void( __cdecl * )( CEntity * ) )0x553230 )( entity );
+    TOBJpass = bPrevTOBJpass;
+
     if ( entity->m_nType == eEntityType::ENTITY_TYPE_VEHICLE )
         ( (CVehicle*)entity )->ResetAfterRender();
 
@@ -757,9 +969,22 @@ void CRendererRH::RenderOneRoad( CEntity * entity )
 //6D64F0     ; void __thiscall CVehicle::SetupRender(CVehicle *this)
 void CRendererRH::RenderOneNonRoad( CEntity * entity )
 {
+    // The game draws a vehicle's occupants inside the vehicle's own draw and skips them here, so each is drawn once.
+    // Both halves are reproduced below: the skip without that draw loses the ped, the draw without the skip doubles it.
+    if ( entity->m_nType == eEntityType::ENTITY_TYPE_PED &&
+         ( (CPed *)entity )->m_nPedState == PEDSTATE_DRIVING )
+        return;
     bool isVehicle = ( entity->m_nType ) == eEntityType::ENTITY_TYPE_VEHICLE;
     if ( isVehicle )
     {
+        // Cleared even when the clump is gone, so the draw below cannot redraw the atomics the last vehicle left here.
+        CVisibilityPlugins::InitAlphaAtomicList();
+        // Game order: vehicle variables and the occupants, both of which need the clump and are skipped when it is gone.
+        if ( entity->m_pRwObject != nullptr )
+        {
+            CVisibilityPlugins::SetupVehicleVariables( reinterpret_cast<RpClump*>( entity->m_pRwObject ) );
+            ( (CVehicle *)entity )->RenderDriverAndPassengers();
+        }
         CVehicle__SetupRender( entity );
     }
     // Models with IDE flag 0x200000 (no backface culling) have one-sided faces that must be visible
@@ -767,13 +992,25 @@ void CRendererRH::RenderOneNonRoad( CEntity * entity )
     bool disableCulling = !isVehicle && !entity->m_bBackfaceCulled;
     if ( disableCulling )
         g_pRwCustomEngine->RenderStateSet( rwRENDERSTATECULLMODE, rwCULLMODECULLNONE );
+    // RenderTOBJs is the pass that selects time-of-day models and nothing calls it, so the same test is applied here.
+    const bool bPrevTOBJpass = TOBJpass;
+    CBaseModelInfo * modelInfo = CModelInfo::ms_modelInfoPtrs[entity->m_nModelIndex];
+    TOBJpass = modelInfo != nullptr && modelInfo->GetModelType() == ModelInfoType::MODEL_INFO_TIME;
     entity->Render();
+    TOBJpass = bPrevTOBJpass;
     if ( disableCulling )
         g_pRwCustomEngine->RenderStateSet( rwRENDERSTATECULLMODE, rwCULLMODECULLBACK );
     if ( isVehicle )
     {
+        // Draws what the atomic list received above. Marked as rendering so streaming doesnt retire a resource mid-draw.
+        entity->m_bImBeingRendered = true;
+        CVisibilityPlugins::RenderAlphaAtomics();
+        entity->m_bImBeingRendered = false;
         CVehicle__ResetAfterRender( entity );
     }
+    // Two steps of the game's version of this pass are not reproduced and each is a gap: it brackets the draw with
+    // SetupLighting/RemoveLighting, and swaps the vision lights. This plugin lights the world once per frame from
+    // LightUpdate and has no vision FX path, so neither is reproduced.
 }
 
 bool CRendererRH::IsCulledByTunnel( CEntity * entity )
@@ -1174,17 +1411,27 @@ void CRendererRH::ScanSectorListForShadowCasters( int x, int y )
 
 void CRendererRH::PreRender()
 {
+    // Unreachable: SAIdleHook calls the game's PreRender instead, so nothing calls this and its loops never run.
     //if (ms_nNoOfVisibleEntities == 0) {
     for ( auto entity : ms_aVisibleEntities )
-        entity->PreRender();
+    {
+        if ( entity != nullptr )
+            entity->PreRender();
+    }
     //for (auto entity : ms_aVisibleLods)
     //	((void(__thiscall *)(CEntity *))entity->_vmt->preRender)(entity);
 /*}
 else {*/
-    for ( size_t i = 0; i < ms_nNoOfVisibleEntities; ++i )
-        ms_aVisibleEntityPtrs[i]->PreRender();
-    for ( size_t i = 0; i < ms_nNoOfVisibleLods; ++i )
-        ms_aVisibleLodPtrs[i]->PreRender();
+    for ( size_t i = 0; i < g_nVisibleEntityWalk; ++i )
+    {
+        if ( ms_aVisibleEntityPtrs[i] != nullptr )
+            ms_aVisibleEntityPtrs[i]->PreRender();
+    }
+    for ( size_t i = 0; i < g_nVisibleLodWalk; ++i )
+    {
+        if ( ms_aVisibleLodPtrs[i] != nullptr )
+            ms_aVisibleLodPtrs[i]->PreRender();
+    }
     //}
 
 }
@@ -1278,6 +1525,7 @@ void CRendererRH::ScanWorld( RwCamera* camera, RwV3d* gameCamPos, float shadowSt
 {
     CRenderer__ScanWorld();
     return;
+    // Unreachable: the return above ends the function, and nothing calls it either.
     auto farPlane = camera->farPlane;
     auto viewWindow = camera->viewWindow;
     //viewWindow.x = 1.0;
@@ -1504,6 +1752,10 @@ void CRendererRH::ScanWorld()
     m_loadingPriority = 0;
     ms_aVisibleReflectionObjects.clear();
     ms_aActiveShadowCasters.clear();
+    // No live producer, but their only reset sits in the ScanWorld overload that returns immediately, so clearing
+    // here bounds a restored producer by the frame that fills them. Neither list is walked today.
+    ms_aVisibleEntities.clear();
+    ms_aVisibleLods.clear();
     for ( int i = 0; i < kMaxShadowCascades; i++ )
         ms_aVisibleShadowCasters[i].clear();
     // The only writers of the light space matrix, the light box and the light position are PrepareRealTimeShadows and

@@ -84,65 +84,118 @@ inline bool ReportPatchNote( const char *operation, const char *note )
     return bLanded;
 }
 
-// One slot for a note raised off the frame path: copied, since it is read after the producer is gone.
+// One slot per producer. Shared, a second note overwrites one still waiting and the writer cant tell it did that.
+// Streaming's first report would then wait for its next sample, 4096 events later.
 constexpr size_t LATCHED_NOTE_TEXT_LENGTH = 512;
 constexpr size_t LATCHED_NOTE_OPERATION_LENGTH = 64;
-inline std::atomic<bool> g_bLatchedNotePending{ false };
 
-inline char *LatchedNoteOperation()
+enum class ELatchedNoteSlot : size_t
 {
-    static char s_szOperation[LATCHED_NOTE_OPERATION_LENGTH]{};
-    return s_szOperation;
-}
+    ArrayRefusal = 0,
+    Streaming = 1,
+    Count = 2
+};
 
-inline char *LatchedNoteText()
-{
-    static char s_szText[LATCHED_NOTE_TEXT_LENGTH]{};
-    return s_szText;
-}
+constexpr size_t LATCHED_NOTE_SLOT_COUNT = static_cast<size_t>( ELatchedNoteSlot::Count );
 
-// One writer and one reader on two threads. Publishing the pending flag orders the write before it but doesnt stop a
-// second one while the frame path copies the first out, so the buffer itself needs this lock.
+inline char g_aLatchedNoteOperation[LATCHED_NOTE_SLOT_COUNT][LATCHED_NOTE_OPERATION_LENGTH]{};
+inline char g_aLatchedNoteText[LATCHED_NOTE_SLOT_COUNT][LATCHED_NOTE_TEXT_LENGTH]{};
+inline std::atomic<bool> g_aLatchedNotePending[LATCHED_NOTE_SLOT_COUNT]{};
+
+// Offers before a refused note is dropped. A log that cant be opened, retried every frame, is worse than silence.
+constexpr unsigned LATCHED_NOTE_DELIVERY_ATTEMPT_LIMIT = 8;
+inline std::atomic<unsigned> g_aLatchedNoteAttempts[LATCHED_NOTE_SLOT_COUNT]{};
+// Set when a note is given up on, so the next pass reports that a condition went unlogged.
+inline std::atomic<bool> g_aLatchedNoteAbandoned[LATCHED_NOTE_SLOT_COUNT]{};
+// Copy taken at abandonment: the slot is free by then, and a note latched in between would supply its own text.
+inline char g_aLatchedNoteAbandonedOperation[LATCHED_NOTE_SLOT_COUNT][LATCHED_NOTE_OPERATION_LENGTH]{};
+inline char g_aLatchedNoteAbandonedText[LATCHED_NOTE_SLOT_COUNT][LATCHED_NOTE_TEXT_LENGTH]{};
+
+// One writer, one reader per slot, on two threads. The release on pending orders the write before it but doesnt
+// stop a second write while the frame path copies the first out, so the buffers need the lock.
 inline std::mutex &LatchedNoteMutex()
 {
     static std::mutex s_mutex;
     return s_mutex;
 }
 
-inline void LatchPatchNote( const char *pOperation, const char *pNote )
+// True when the note took its slot. False means an earlier note from the same producer is still undelivered, so the
+// caller keeps its own record and tries again. Test and write are one step under the mutex.
+[[nodiscard]] inline bool LatchPatchNote( ELatchedNoteSlot slot, const char *pOperation, const char *pNote )
 {
     if ( pOperation == nullptr || pNote == nullptr )
-        return;
-    // Formatted under the slot mutex, so a second latch cant overwrite the buffer mid copy. The release store is what
-    // makes the flag answer whether anything is waiting.
-    {
-        std::lock_guard<std::mutex> guard( LatchedNoteMutex() );
-        _snprintf_s( LatchedNoteOperation(), LATCHED_NOTE_OPERATION_LENGTH, _TRUNCATE, "%s", pOperation );
-        _snprintf_s( LatchedNoteText(), LATCHED_NOTE_TEXT_LENGTH, _TRUNCATE, "%s", pNote );
-        g_bLatchedNotePending.store( true, std::memory_order_release );
-    }
+        return false;
+    const size_t nSlot = static_cast<size_t>( slot );
+    if ( nSlot >= LATCHED_NOTE_SLOT_COUNT )
+        return false;
+    std::lock_guard<std::mutex> guard( LatchedNoteMutex() );
+    if ( g_aLatchedNotePending[nSlot].load( std::memory_order_relaxed ) )
+        return false;
+    _snprintf_s( g_aLatchedNoteOperation[nSlot], LATCHED_NOTE_OPERATION_LENGTH, _TRUNCATE, "%s", pOperation );
+    _snprintf_s( g_aLatchedNoteText[nSlot], LATCHED_NOTE_TEXT_LENGTH, _TRUNCATE, "%s", pNote );
+    g_aLatchedNoteAttempts[nSlot].store( 0, std::memory_order_relaxed );
+    g_aLatchedNotePending[nSlot].store( true, std::memory_order_release );
+    return true;
 }
 
 inline void DeliverLatchedPatchNote()
 {
-    // Unchecked first so a frame with nothing to deliver costs one load and no lock.
-    if ( !g_bLatchedNotePending.load( std::memory_order_acquire ) )
-        return;
-    // Copied out under the producer's mutex, reported after it is released: the logger writes the file inside its own
-    // lock, and a disk write is the last thing the streaming thread should wait on. Zeroed here so the buffer is a valid
-    // empty string on every path out.
-    char operation[LATCHED_NOTE_OPERATION_LENGTH]{};
-    char note[LATCHED_NOTE_TEXT_LENGTH]{};
+    // Every slot, so one frame carries both producers' notes.
+    for ( size_t nSlot = 0; nSlot < LATCHED_NOTE_SLOT_COUNT; ++nSlot )
     {
+        // Reported once, on the pass after it was dropped. A host that refuses everything cant loop the frame path.
+        if ( g_aLatchedNoteAbandoned[nSlot].exchange( false, std::memory_order_acq_rel ) )
+        {
+            char abandonedOperation[LATCHED_NOTE_OPERATION_LENGTH]{};
+            char abandonedNote[LATCHED_NOTE_TEXT_LENGTH]{};
+            char composedNote[LATCHED_NOTE_TEXT_LENGTH + 96]{};
+            {
+                std::lock_guard<std::mutex> guard( LatchedNoteMutex() );
+                _snprintf_s( abandonedOperation, sizeof( abandonedOperation ), _TRUNCATE, "%s",
+                             g_aLatchedNoteAbandonedOperation[nSlot] );
+                _snprintf_s( abandonedNote, sizeof( abandonedNote ), _TRUNCATE, "%s",
+                             g_aLatchedNoteAbandonedText[nSlot] );
+            }
+            _snprintf_s( composedNote, sizeof( composedNote ), _TRUNCATE,
+                         "%s (dropped: the host refused every delivery attempt)", abandonedNote );
+            ReportPatchNote( abandonedOperation, composedNote );
+        }
+        // Unchecked first so a frame with nothing waiting costs one load and no lock.
+        if ( !g_aLatchedNotePending[nSlot].load( std::memory_order_acquire ) )
+            continue;
+        // Copied out under the mutex and reported after release, so the streaming thread never waits on a disk write.
+        char operation[LATCHED_NOTE_OPERATION_LENGTH]{};
+        char note[LATCHED_NOTE_TEXT_LENGTH]{};
+        {
+            std::lock_guard<std::mutex> guard( LatchedNoteMutex() );
+            if ( !g_aLatchedNotePending[nSlot].load( std::memory_order_relaxed ) )
+                continue;
+            _snprintf_s( operation, sizeof( operation ), _TRUNCATE, "%s", g_aLatchedNoteOperation[nSlot] );
+            _snprintf_s( note, sizeof( note ), _TRUNCATE, "%s", g_aLatchedNoteText[nSlot] );
+            // Cleared under the mutex, so a note raised after this point is carried next frame.
+            g_aLatchedNotePending[nSlot].store( false, std::memory_order_relaxed );
+        }
+        if ( ReportPatchNote( operation, note ) )
+            continue;
+        // Refused: put the copy back so the next frame carries it. Not forced, so a note raised meanwhile keeps the slot.
         std::lock_guard<std::mutex> guard( LatchedNoteMutex() );
-        if ( !g_bLatchedNotePending.load( std::memory_order_relaxed ) )
-            return;
-        _snprintf_s( operation, sizeof( operation ), _TRUNCATE, "%s", LatchedNoteOperation() );
-        _snprintf_s( note, sizeof( note ), _TRUNCATE, "%s", LatchedNoteText() );
-        // Cleared under the mutex: a latch after this point is delivered next frame, one before it is this copy.
-        g_bLatchedNotePending.store( false, std::memory_order_relaxed );
+        if ( g_aLatchedNotePending[nSlot].load( std::memory_order_relaxed ) )
+            continue;
+        // Counted before the put-back, so a host that refuses everything cant keep this offer alive forever.
+        if ( g_aLatchedNoteAttempts[nSlot].fetch_add( 1, std::memory_order_relaxed ) + 1 >=
+             LATCHED_NOTE_DELIVERY_ATTEMPT_LIMIT )
+        {
+            // Kept beside the flag so the follow-up report names the condition, not just that one was lost.
+            _snprintf_s( g_aLatchedNoteAbandonedOperation[nSlot], LATCHED_NOTE_OPERATION_LENGTH, _TRUNCATE, "%s",
+                         operation );
+            _snprintf_s( g_aLatchedNoteAbandonedText[nSlot], LATCHED_NOTE_TEXT_LENGTH, _TRUNCATE, "%s", note );
+            g_aLatchedNoteAbandoned[nSlot].store( true, std::memory_order_release );
+            continue;
+        }
+        _snprintf_s( g_aLatchedNoteOperation[nSlot], LATCHED_NOTE_OPERATION_LENGTH, _TRUNCATE, "%s", operation );
+        _snprintf_s( g_aLatchedNoteText[nSlot], LATCHED_NOTE_TEXT_LENGTH, _TRUNCATE, "%s", note );
+        g_aLatchedNotePending[nSlot].store( true, std::memory_order_release );
     }
-    ReportPatchNote( operation, note );
 }
 
 enum class EMemoryAccess

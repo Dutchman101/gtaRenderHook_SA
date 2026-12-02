@@ -47,7 +47,7 @@ class CRendererRH
 {
 public:
     /*!
-        Draws every visible entity through the non-road path; nothing here is filtered by type.
+        Draws the visible road buildings through RenderOneRoad; RenderEverythingBarRoads takes the rest.
     */
     static void RenderRoads();
     /*!
@@ -55,7 +55,9 @@ public:
     */
     static void RenderCubemapEntities();
     /*!
-        Draws nothing: RenderRoads already draws every visible entity through the non-road path.
+        Draws every visible entity that is not a road building, routes vehicles and partially faded peds into the
+        alpha entity lists, and draws the visible LODs last. A ped in the driving state is not drawn here: the
+        vehicle it drives draws it.
     */
     static void RenderEverythingBarRoads();
     /*!
@@ -124,7 +126,9 @@ public:
     */
     static void RenderOneNonRoad( CEntity* );
     /*!
-        Re-reads the visible entity/lod list addresses from the game (limit adjusters may have moved them)
+        Takes the visible entity and lod lists for this frame: re-reads both addresses (limit adjusters may have moved
+        them), keeps a list that is still usable, and sets the walk counts the passes loop over. A base that is itself
+        unusable leaves the walk at zero; a count past a retained array's capacity still draws, to that capacity.
     */
     static void UpdateVisibleListPointers();
     /*!

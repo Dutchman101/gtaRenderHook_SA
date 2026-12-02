@@ -92,7 +92,9 @@ CLink<CEntity*>* CStreamingRH::AddEntity( CEntity * pEntity )
                              "position and stop drawing. Reported on the first event and then once every %lu, and "
                              "whether this plugin could raise the list to the size it asks for is reported at load",
                              ulListFullEvents, LIST_FULL_REPORT_INTERVAL );
-                LatchPatchNote( "Streaming: rw object instance list", note );
+                // Own slot, so the verdict is not acted on: a refusal means an earlier note of its own is still
+                // waiting, and that one describes the same condition at a lower event count.
+                (void)LatchPatchNote( ELatchedNoteSlot::Streaming, "Streaming: rw object instance list", note );
             }
             currLink = CStreaming::ms_rwObjectInstances.usedListTail.prev;
 

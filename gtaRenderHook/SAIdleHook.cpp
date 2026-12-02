@@ -1295,20 +1295,24 @@ void CSAIdleHook::RenderDeferred()
 {
     CVisibilityPluginsRH::ClearWeaponPedsList();
 
-    //g_pRwCustomEngine->RenderStateSet(rwRENDERSTATECULLMODE, rwCULLMODECULLBACK); // culling set by DefinedState and RenderOneNonRoad
+    // The inner fading calls on purpose: the game's wrappers (0x5531E0, 0x553220) also touch lighting, fog, vertex
+    // alpha and cull mode. Fog is a no-op here, vertex alpha would land in a G-buffer pass, and light comes from the
+    // per-frame constant buffer. No cull write here either, since RenderRoads writes back face as its first statement.
     CRendererRH::RenderRoads();
     CRendererRH::RenderEverythingBarRoads();
     // FadingPass is scoped inside CVisibilityPluginsRH::RenderAlphaAtomic
     CVisibilityPlugins::RenderFadingUnderwaterEntities();
     // Non-fading DrawLast entities stay on the forward alpha path
     BreakManager_c__Render( g_breakMan, 0 );
+    // Written again because the calls above can change it, which is why the game writes it before its fading entities.
+    g_pRwCustomEngine->RenderStateSet(rwRENDERSTATECULLMODE, rwCULLMODECULLBACK);
     // FadingPass is scoped inside CVisibilityPluginsRH::RenderAlphaAtomic
     CVisibilityPlugins::RenderFadingEntities();
     // Non-fading DrawLast entities stay on the forward alpha path
     // BreakManager_c::Render(1) moved to RenderForwardAfterDeferred for translucent breakables
     // CRenderer::RenderFadingInUnderwaterEntities
     CVisibilityPluginsRH::RenderWeaponPedsNoMuzzleFlash();
-    //CRenderer::RenderTOBJs(); // drawn in RenderRoads via RenderOneNonRoad
+    //CRenderer::RenderTOBJs(); // time model entities are drawn by the two passes above with TOBJpass set
     //CWaterLevel::RenderSeaBed();
 }
 
