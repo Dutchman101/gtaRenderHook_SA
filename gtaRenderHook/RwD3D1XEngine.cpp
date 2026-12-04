@@ -1654,6 +1654,20 @@ void CRwD3D1XEngine::SetTexture( RwTexture * tex, int Stage )
         g_pStateMgr->SetTextureAnisotropy( RpAnisotTextureGetMaxAnisotropy( tex ) );
     }
     auto raster = RwTextureGetRaster( tex );
+    // An unbound stage samples zero, so a texture with no raster reads as black with zero alpha and the world
+    // shader discards it. A null texture isnt a failure and stays silent, so this keys on a supplied one.
+    static int s_nMissingRasterReports = 0;
+    if ( raster == nullptr && s_nMissingRasterReports < 16 )
+    {
+        ++s_nMissingRasterReports;
+        const char * name = RwTextureGetName( tex );
+        std::string report = "SetTexture: texture '";
+        report += ( name != nullptr ? name : "(unnamed)" );
+        report += "' has no raster, so stage ";
+        report += std::to_string( Stage );
+        report += " samples zero and the world shader discards the pixel";
+        g_pDebug->printError( report );
+    }
     if ( Stage == 0 )
         g_pStateMgr->SetRaster( raster );
     else

@@ -7,7 +7,8 @@ void RHRayTracer::Init()
 {
     // A second run would otherwise overwrite the handle the first one owns and leak it, so it starts from empty.
     Shutdown();
-    ms_pRayTraceShader = new CD3D1XComputeShader( "RayTracing.hlsl", "main" );
+    // CompileShaderCached doesnt prefix, so unlike a pipeline name this one carries shaders/ itself.
+    ms_pRayTraceShader = new CD3D1XComputeShader( "shaders/RayTracing.hlsl", "main" );
 }
 
 void RHRayTracer::Render()

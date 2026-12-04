@@ -59,7 +59,11 @@ void CCustomBuildingDNPipeline::Render( RwResEntry *repEntry, void *object,
     RxInstanceData *entryData = (RxInstanceData *)repEntry;
 
     if ( entryData->header.totalNumIndex == 0 )
+    {
+        // Dropped, not empty: nothing draws and only this line says so.
+        g_pDebug->printError( "CustomBuildingDNPipeline: instance data carries no indices" );
         return;
+    }
 
     g_pStateMgr->SetInputLayout(
         (ID3D11InputLayout *)entryData->header.vertexDeclaration );
@@ -246,6 +250,10 @@ void CCustomBuildingDNPipeline::Render( RwResEntry *repEntry, void *object,
         drawCallCount++;
         g_pRenderBuffersMgr->FlushMaterialBuffer();
         g_pStateMgr->FlushStates();
+        // The entry guard above only sees the header total, so a single empty mesh inside a populated entry
+        // still draws nothing with no trace. This is the building path, where that erases the static map.
+        if ( mesh.numIndex == 0 )
+            g_pDebug->printError( "CustomBuildingDNPipeline: mesh carries no indices" );
         GET_D3D_RENDERER->DrawIndexed( mesh.numIndex, mesh.startIndex,
                                        mesh.minVert );
         if ( bHasSpecTex )
@@ -315,6 +323,8 @@ void CCustomBuildingDNPipeline::RenderAlphaList()
         g_pRenderBuffersMgr->UpdateAlphaPass( dualPass ? alphaCutoff : 0.0f, dualPass, ignoreVertAlpha ? -1.0f : 0.0f );
         g_pRenderBuffersMgr->FlushMaterialBuffer();
         g_pStateMgr->FlushStates();
+        if ( curmesh.numIndex == 0 )
+            g_pDebug->printError( "CustomBuildingDNPipeline: queued alpha mesh carries no indices" );
         GET_D3D_RENDERER->DrawIndexed( curmesh.numIndex, curmesh.startIndex,
                                        curmesh.minVert );
     } );

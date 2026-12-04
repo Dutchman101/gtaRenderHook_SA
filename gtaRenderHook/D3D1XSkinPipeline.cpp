@@ -124,7 +124,11 @@ void CD3D1XSkinPipeline::Render( RwResEntry * repEntry, void * object, RwUInt8 t
 
     RxInstanceData* entryData = (RxInstanceData*)repEntry;
     if ( entryData->header.totalNumIndex == 0 )
+    {
+        // Dropped, not empty: nothing draws and only this line says so.
+        g_pDebug->printError( "D3D1XSkinPipeline: instance data carries no indices" );
         return;
+    }
     // initialize mesh states
     g_pStateMgr->SetInputLayout( m_pVertexDeclaration->getInputLayout() );
     g_pStateMgr->SetVertexBuffer( ( (CD3D1XVertexBuffer*)entryData->header.vertexStream[0].vertexBuffer )->getBuffer(), sizeof( SimpleVertexSkin ), 0 );
@@ -232,6 +236,8 @@ void CD3D1XSkinPipeline::Render( RwResEntry * repEntry, void * object, RwUInt8 t
         // flush and draw
         g_pRenderBuffersMgr->FlushMaterialBuffer();
         g_pStateMgr->FlushStates();
+        if ( model->numIndex == 0 )
+            g_pDebug->printError( "D3D1XSkinPipeline: mesh carries no indices" );
         GET_D3D_RENDERER->DrawIndexed( model->numIndex, model->startIndex, model->minVert );
         if ( bHasSpecTex )
             g_pRenderBuffersMgr->UpdateHasSpecTex( 0 );
@@ -248,6 +254,12 @@ void CD3D1XSkinPipeline::GenerateNormals( SimpleVertexSkin * verticles, unsigned
     {
         auto triangle = triangles[i];
         auto iA = triangle.vertIndex[0], iB = triangle.vertIndex[1], iC = triangle.vertIndex[2];
+        // The indices come straight out of the model, so one at or past vertexCount would read and then write
+        // this triangle's normal past the end of the vertex array. Skipping it leaves those vertices as they were.
+        if ( static_cast<unsigned int>( iA ) >= vertexCount ||
+             static_cast<unsigned int>( iB ) >= vertexCount ||
+             static_cast<unsigned int>( iC ) >= vertexCount )
+            continue;
         auto vA = verticles[iA],
             vB = verticles[iB],
             vC = verticles[iC];
@@ -290,6 +302,9 @@ void CD3D1XSkinPipeline::GenerateNormals( SimpleVertexSkin * verticles, unsigned
     for ( RwUInt32 i = 0; i < vertexCount; i++ )
     {
         RwReal length = sqrt( verticles[i].normal.x*verticles[i].normal.x + verticles[i].normal.y*verticles[i].normal.y + verticles[i].normal.z*verticles[i].normal.z );
-        verticles[i].normal = { verticles[i].normal.x / length, verticles[i].normal.y / length, verticles[i].normal.z / length };
+        // Opposed windings cancel to a zero length, which this guard must skip. The skin shader reads the normal
+        // unnormalised, so the zero stays defined instead of dividing to a NaN.
+        if ( length > 0.001f )
+            verticles[i].normal = { verticles[i].normal.x / length, verticles[i].normal.y / length, verticles[i].normal.z / length };
     }
 }

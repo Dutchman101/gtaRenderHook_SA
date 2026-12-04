@@ -96,7 +96,10 @@ void CCustomBuildingPipeline::RenderAlphaList()
         // Draw callback runs after matrix and texture setup below
         g_pRenderBuffersMgr->UpdateWorldMatrix( mesh.worldMatrix );
         g_pRenderBuffersMgr->SetMatrixBuffer();
-        g_pRenderBuffersMgr->UpdateMaterialSpecularInt( fSpec );
+        // A NaN specularity makes the comparison inside UpdateMaterialSpecularInt false, so the buffer would keep
+        // the previous mesh's intensity. Unlike the deferred path below, max here is the macro, which returns a NaN
+        // operand instead of the other one, so the value has to be substituted before the call.
+        g_pRenderBuffersMgr->UpdateMaterialSpecularInt( isnan( fSpec ) ? 0.0f : fSpec );
         g_pRenderBuffersMgr->UpdateMaterialGlossiness( fGlossiness );
 
         g_pRwCustomEngine->SetTexture( curmesh.material->texture, 0 );
@@ -106,6 +109,8 @@ void CCustomBuildingPipeline::RenderAlphaList()
 
         g_pRenderBuffersMgr->FlushMaterialBuffer();
         g_pStateMgr->FlushStates();
+        if ( curmesh.numIndex == 0 )
+            g_pDebug->printError( "CustomBuildingPipeline: queued alpha mesh carries no indices" );
         GET_D3D_RENDERER->DrawIndexed( curmesh.numIndex, curmesh.startIndex,
                                        curmesh.minVert );
     } );
@@ -117,7 +122,11 @@ void CCustomBuildingPipeline::Render( RwResEntry *repEntry, void *object,
     RpAtomic *      atomic    = (RpAtomic *)object;
     RxInstanceData *entryData = (RxInstanceData *)repEntry;
     if ( entryData->header.totalNumIndex == 0 )
+    {
+        // Dropped, not empty: nothing draws and only this line says so.
+        g_pDebug->printError( "CustomBuildingPipeline: instance data carries no indices" );
         return;
+    }
     // if (entryData->header.primType != rwPRIMTYPETRISTRIP)
     //	return;
     // if (CD3D1XVertexDeclarationManager::currentVDecl !=
@@ -255,6 +264,8 @@ void CCustomBuildingPipeline::Render( RwResEntry *repEntry, void *object,
         drawCallCount++;
         g_pRenderBuffersMgr->FlushMaterialBuffer();
         g_pStateMgr->FlushStates();
+        if ( mesh.numIndex == 0 )
+            g_pDebug->printError( "CustomBuildingPipeline: mesh carries no indices" );
         GET_D3D_RENDERER->DrawIndexed( mesh.numIndex, mesh.startIndex,
                                        mesh.minVert );
         if ( bHasSpecTex )

@@ -210,7 +210,7 @@ public:
     static UINT&		ms_nNoOfVisibleEntities;
     static UINT&		ms_nNoOfInVisibleEntities;
     static UINT&		ms_nNoOfVisibleLods;
-    static UINT&		m_loadingPriority;
+    static unsigned char&	m_loadingPriority;
     static CEntity*		m_pFirstPersonVehicle;
     static CVector		&ms_vecCameraPosition;
     static float&		ms_fCameraHeading;

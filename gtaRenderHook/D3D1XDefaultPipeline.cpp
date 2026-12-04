@@ -51,9 +51,9 @@ bool CD3D1XDefaultPipeline::Instance( void *object, RxD3D9ResEntryHeader *resEnt
     {
         vertexData[i].pos = geom->morphTarget[0].verts[i];
         vertexData[i].normal = ( hasNormals &&
-                                 geom->morphTarget[0].normals[i].x != NAN &&
-                                 geom->morphTarget[0].normals[i].y != NAN &&
-                                 geom->morphTarget[0].normals[i].z != NAN ) ? geom->morphTarget[0].normals[i] : RwV3d{ 0, 0, 0 };
+                                 !isnan( geom->morphTarget[0].normals[i].x ) &&
+                                 !isnan( geom->morphTarget[0].normals[i].y ) &&
+                                 !isnan( geom->morphTarget[0].normals[i].z ) ) ? geom->morphTarget[0].normals[i] : RwV3d{ 0, 0, 0 };
         vertexData[i].uv = hasTexCoords ? geom->texCoords[0][i] : RwTexCoords{ 0, 0 };
         vertexData[i].color =
             hasColors ? geom->preLitLum[i] : RwRGBA{255, 255, 255, 255};
@@ -107,9 +107,9 @@ bool CD3D1XDefaultPipeline::Instance( void * object, RxD3D9ResEntryHeader * resE
     {
         vertexData[i].pos = geom->morphTarget[0].verts[i];
         vertexData[i].normal = ( hasNormals &&
-                                 geom->morphTarget[0].normals[i].x != NAN &&
-                                 geom->morphTarget[0].normals[i].y != NAN &&
-                                 geom->morphTarget[0].normals[i].z != NAN ) ? geom->morphTarget[0].normals[i] : RwV3d{ 0, 0, 0 };
+                                 !isnan( geom->morphTarget[0].normals[i].x ) &&
+                                 !isnan( geom->morphTarget[0].normals[i].y ) &&
+                                 !isnan( geom->morphTarget[0].normals[i].z ) ) ? geom->morphTarget[0].normals[i] : RwV3d{ 0, 0, 0 };
         vertexData[i].uv =
             hasTexCoords ? geom->texCoords[0][i] : RwTexCoords{0, 0};
         vertexData[i].color =
@@ -144,7 +144,11 @@ void CD3D1XDefaultPipeline::Render( RwResEntry * repEntry, void * object, RwUInt
     RxInstanceData* entryData = static_cast<RxInstanceData*>( repEntry );
     // early return
     if ( entryData->header.totalNumIndex == 0 )
+    {
+        // Dropped, not empty: nothing draws and only this line says so.
+        g_pDebug->printError( "D3D1XDefaultPipeline: instance data carries no indices" );
         return;
+    }
     // initialize mesh states
     // TODO: reduce casts
     g_pStateMgr->SetInputLayout( static_cast<ID3D11InputLayout*>( entryData->header.vertexDeclaration ) );
@@ -170,7 +174,11 @@ void CD3D1XDefaultPipeline::Render( RwResEntry * repEntry, void * object, RwUInt
         // set texture
         if ( material->texture )
         {
-            alphaBlend |= GetD3D1XRaster( material->texture->raster )->alpha;
+            // GetD3D1XRaster takes the address of a field inside the raster, so a null raster gives a small
+            // non-null pointer and the read below would fault. A texture can arrive without one; SetTexture
+            // reports that case and binds nothing, so only this read is guarded and the call still runs.
+            if ( material->texture->raster )
+                alphaBlend |= GetD3D1XRaster( material->texture->raster )->alpha;
             g_pRwCustomEngine->SetTexture( material->texture, 0 );
         }
         // set alpha blending
@@ -178,6 +186,8 @@ void CD3D1XDefaultPipeline::Render( RwResEntry * repEntry, void * object, RwUInt
         // flush and draw
         g_pStateMgr->FlushStates();
         g_pRenderBuffersMgr->FlushMaterialBuffer();
+        if ( model->numIndex == 0 )
+            g_pDebug->printError( "D3D1XDefaultPipeline: mesh carries no indices" );
         GET_D3D_RENDERER->DrawIndexed( model->numIndex, model->startIndex, model->minVert );
     }
 }
@@ -199,6 +209,11 @@ void CD3D1XDefaultPipeline::GenerateNormals( SimpleVertex * verticles, unsigned 
             iB = t;
         }
 
+        // Triangle index data can name a vertex past the array the caller sized, and every
+        // read and write below indexes it directly.
+        if ( (unsigned int)iA >= vertexCount || (unsigned int)iB >= vertexCount ||
+             (unsigned int)iC >= vertexCount )
+            continue;
         auto vA = verticles[iA],
             vB = verticles[iB],
             vC = verticles[iC];
@@ -397,6 +412,13 @@ void CD3D1XDefaultPipeline::GenerateTangentsOnly( SimpleVertex *verticles,
             iB         = t;
         }
 
+        // The indices come straight out of the model, so one at or past vertexCount would write this triangle's
+        // tangent and bitangent past the end of the vertex array. Skipping it leaves those vertices as they were.
+        if ( static_cast<unsigned int>( iA ) >= vertexCount ||
+             static_cast<unsigned int>( iB ) >= vertexCount ||
+             static_cast<unsigned int>( iC ) >= vertexCount )
+            continue;
+
         auto vA = verticles[iA], vB = verticles[iB], vC = verticles[iC];
         // tangent vector
         RwV3d edge1 = {vB.pos.x - vA.pos.x, vB.pos.y - vA.pos.y,
@@ -472,7 +494,7 @@ void CD3D1XDefaultPipeline::GenerateNormals(
     {
         auto &       meshData = GetModelsData2( resEntryHeader )[i];
         unsigned int id_start = meshData.startIndex;
-        auto         numIndices = meshData.numIndex;
+        int          numIndices = static_cast<int>( meshData.numIndex );
         if ( resEntryHeader->primType == D3DPT_TRIANGLESTRIP )
         {
             numIndices -= 2;
@@ -482,6 +504,10 @@ void CD3D1XDefaultPipeline::GenerateNormals(
             int iA, iB, iC;
             if ( resEntryHeader->primType == D3DPT_TRIANGLELIST )
             {
+                // A list whose index count is not a multiple of three ends on a partial
+                // triangle, and reading its missing corners runs past the index buffer.
+                if ( n + 2 >= numIndices )
+                    break;
                 iA = indexBuffer[id_start + n + 0] + meshData.minVert;
                 iB = indexBuffer[id_start + n + 1] + meshData.minVert;
                 iC = indexBuffer[id_start + n + 2] + meshData.minVert;
@@ -489,7 +515,7 @@ void CD3D1XDefaultPipeline::GenerateNormals(
             }
             else /* if (meshHeader->primType == D3DPT_TRIANGLESTRIP) */
             {
-                if ( i & 0x01 )
+                if ( n & 0x01 )
                 {
                     iA = indexBuffer[id_start + n + 2] + meshData.minVert;
                     iB = indexBuffer[id_start + n + 1] + meshData.minVert;
@@ -509,6 +535,11 @@ void CD3D1XDefaultPipeline::GenerateNormals(
                 }
             }
 
+            // Index data that survives the count checks can still name a vertex outside the
+            // array the caller sized, and the writes below run past its end.
+            if ( (unsigned int)iA >= vertexCount || (unsigned int)iB >= vertexCount ||
+                 (unsigned int)iC >= vertexCount )
+                continue;
             auto vA = verticles[iA], vB = verticles[iB], vC = verticles[iC];
 
              // tangent vector
@@ -540,7 +571,12 @@ void CD3D1XDefaultPipeline::GenerateNormals(
     for ( RwUInt32 i = 0; i < vertexCount; i++ )
     {
         RwReal length = sqrt( verticles[i].normal.x*verticles[i].normal.x + verticles[i].normal.y*verticles[i].normal.y + verticles[i].normal.z*verticles[i].normal.z );
-        verticles[i].normal = { verticles[i].normal.x / length, verticles[i].normal.y / length, verticles[i].normal.z / length };
+        // Opposed windings cancel to zero length, which this guard must skip. RwMain reads
+        // the normal unnormalised, so a zero here stays defined rather than turning into a NaN.
+        if ( length > 0.001f )
+        {
+            verticles[i].normal = { verticles[i].normal.x / length, verticles[i].normal.y / length, verticles[i].normal.z / length };
+        }
     }
     // TANGENTs
 }

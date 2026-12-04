@@ -120,6 +120,8 @@ void CCustomCarFXPipeline::RenderAlphaList()
 
         g_pRenderBuffersMgr->FlushMaterialBuffer();
         g_pStateMgr->FlushStates();
+        if ( curmesh.numIndex == 0 )
+            g_pDebug->printError( "CustomCarFXPipeline: queued alpha mesh carries no indices" );
         GET_D3D_RENDERER->DrawIndexed( curmesh.numIndex, curmesh.startIndex,
                                        curmesh.minVert );
     } );
@@ -133,7 +135,11 @@ void CCustomCarFXPipeline::Render( RwResEntry * repEntry, void * object, RwUInt8
     RxInstanceData* entryData = (RxInstanceData*)repEntry;
 
     if ( entryData->header.totalNumIndex == 0 )
+    {
+        // Dropped, not empty: nothing draws and only this line says so.
+        g_pDebug->printError( "CCustomCarFXPipeline: instance data carries no indices" );
         return;
+    }
     if ( !entryData->header.indexBuffer )
     {
         // Once per run, because this is reached for every object drawn and printMsg writes every call.
@@ -238,6 +244,8 @@ void CCustomCarFXPipeline::Render( RwResEntry * repEntry, void * object, RwUInt8
         // Draw mesh
         g_pRenderBuffersMgr->FlushMaterialBuffer();
         g_pStateMgr->FlushStates();
+        if ( mesh.numIndex == 0 )
+            g_pDebug->printError( "CustomCarFXPipeline: mesh carries no indices" );
         GET_D3D_RENDERER->DrawIndexed( mesh.numIndex, mesh.startIndex, mesh.minVert );
     }
     if ( m_uiDeferredStage == 3 || m_uiDeferredStage == 4 )

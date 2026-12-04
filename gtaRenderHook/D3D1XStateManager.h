@@ -58,6 +58,15 @@ public:
     */
     void SetCullMode( RwCullMode mode );
     /*!
+        Applies a depth bias to rasterized fragments. The constant term is in units of the smallest
+        representable depth value, the slope term in units of the surface's own depth slope.
+    */
+    void SetDepthBias( int bias, float slopeScaledBias );
+    /*!
+        Limits the constant term of the depth bias to this magnitude. Zero leaves it unclamped.
+    */
+    void SetDepthBiasClamp( float clamp );
+    /*!
         Enables or disables depth test.
     */
     void SetDepthEnable( BOOL bEnable );
@@ -308,6 +317,18 @@ public:
     {
         return CD3D1XEnumParser::ConvertCullMode( m_rasterDesc.CullMode );
     }
+    /*!
+        Returns the current constant depth bias.
+    */
+    int GetDepthBias() { return m_rasterDesc.DepthBias; }
+    /*!
+        Returns the current slope scaled depth bias.
+    */
+    float GetSlopeScaledDepthBias() { return m_rasterDesc.SlopeScaledDepthBias; }
+    /*!
+        Returns the current constant depth bias clamp.
+    */
+    float GetDepthBiasClamp() { return m_rasterDesc.DepthBiasClamp; }
     /*!
         Returns true if alpha blending is enabled.
     */

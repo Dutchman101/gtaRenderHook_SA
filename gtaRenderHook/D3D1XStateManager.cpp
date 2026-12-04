@@ -201,6 +201,25 @@ void CD3D1XStateManager::SetCullMode( RwCullMode mode )
     }
 }
 
+void CD3D1XStateManager::SetDepthBias( int bias, float slopeScaledBias )
+{
+    if ( m_rasterDesc.DepthBias != bias || m_rasterDesc.SlopeScaledDepthBias != slopeScaledBias )
+    {
+        m_rasterDesc.DepthBias = bias;
+        m_rasterDesc.SlopeScaledDepthBias = slopeScaledBias;
+        m_bRasterDescReqUpdate = true;
+    }
+}
+
+void CD3D1XStateManager::SetDepthBiasClamp( float clamp )
+{
+    if ( m_rasterDesc.DepthBiasClamp != clamp )
+    {
+        m_rasterDesc.DepthBiasClamp = clamp;
+        m_bRasterDescReqUpdate = true;
+    }
+}
+
 void CD3D1XStateManager::SetFillMode( D3D11_FILL_MODE mode )
 {
     if ( m_rasterDesc.FillMode != mode )
@@ -601,8 +620,22 @@ void CD3D1XStateManager::SetRaster( RwRaster * raster, int Stage )
     ID3D11ShaderResourceView * srv = nullptr;
     if ( raster != nullptr )
     {
-        if ( auto shaderViewable = dynamic_cast<ID3D1XShaderViewable *>( GetD3D1XRaster( raster )->resourse ) )
+        auto d3dRaster = GetD3D1XRaster( raster );
+        if ( auto shaderViewable = dynamic_cast<ID3D1XShaderViewable *>( d3dRaster->resourse ) )
             srv = shaderViewable->GetShaderResourceView();
+        // A supplied raster that yields no view binds null and doesnt say so, and its 2 reasons name different
+        // faults, so they are reported apart. A null raster means unbind and stays out. Capped, single threaded.
+        static int s_nNullViewReports = 0;
+        if ( srv == nullptr && s_nNullViewReports < 16 )
+        {
+            ++s_nNullViewReports;
+            std::string report = "SetRaster: stage " + to_string( Stage )
+                + " gets no shader view for a supplied raster, because its D3D resource is ";
+            report += ( d3dRaster->resourse == nullptr ? "absent, so the upload never produced one"
+                                                       : "present but not shader-viewable" );
+            report += ", so the stage samples zero and a world draw loses the pixel wherever alpha testing is enabled";
+            g_pDebug->printError( report );
+        }
     }
     context->PSSetShaderResources( Stage, 1, &srv );
 }
@@ -846,11 +879,34 @@ void CD3D1XStateManager::FlushStates()
 
                 auto srv = shaderViewable->GetShaderResourceView();
                 // TODO: add ability to set raster-to-shader binding inside pipeline, to allow setting textures to different shaders
+                // The only route slot zero takes, so the SetRaster report above never sees it. Capped, single threaded.
+                static int s_nSlotZeroNullView = 0;
+                if ( srv == nullptr && s_nSlotZeroNullView < 8 )
+                {
+                    ++s_nSlotZeroNullView;
+                    g_pDebug->printError( "SetRaster: stage 0 gets a raster whose texture yields a null shader view, so the "
+                                          "slot samples zero and a world draw loses the pixel wherever alpha testing is enabled" );
+                }
                 context->PSSetShaderResources( 0, 1, &srv );
                 //context->DSSetShaderResources(0, 1, &srv);
             }
             else
+            {
+                // Nothing is bound, so slot zero keeps whatever view it held. Only a shader that checks bHasTexture
+                // is safe from that, and RwMain isnt one of them: it samples t0 unconditionally.
+                static int s_nSlotZeroNoView = 0;
+                if ( s_nSlotZeroNoView < 8 )
+                {
+                    ++s_nSlotZeroNoView;
+                    std::string report = "SetRaster: stage 0 leaves its previous view bound because the supplied "
+                                         "raster's D3D resource is ";
+                    report += ( d3dRaster->resourse == nullptr ? "absent, so the upload never produced one"
+                                                               : "present but not shader-viewable" );
+                    report += ", so the slot samples a texture that does not belong to it";
+                    g_pDebug->printError( report );
+                }
                 SetTextureEnable( false );
+            }
         }
         else
         {
@@ -910,9 +966,13 @@ bool CD3D1XStateManager::IsDepthDescRequiresUpdate()
 }
 bool CD3D1XStateManager::IsRasterDescRequiresUpdate()
 {
+    // The raster flush reads only this test, so a bias left out of it never reaches the GPU.
     return	m_rasterDescOld.CullMode != m_rasterDesc.CullMode ||
         m_rasterDescOld.FillMode != m_rasterDesc.FillMode ||
-        m_rasterDescOld.DepthClipEnable != m_rasterDesc.DepthClipEnable;
+        m_rasterDescOld.DepthClipEnable != m_rasterDesc.DepthClipEnable ||
+        m_rasterDescOld.DepthBias != m_rasterDesc.DepthBias ||
+        m_rasterDescOld.DepthBiasClamp != m_rasterDesc.DepthBiasClamp ||
+        m_rasterDescOld.SlopeScaledDepthBias != m_rasterDesc.SlopeScaledDepthBias;
 }
 bool CD3D1XStateManager::IsBlendDescRequiresUpdate()
 {

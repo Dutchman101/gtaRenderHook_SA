@@ -48,7 +48,7 @@ bool&		CRendererRH::ms_bInTheSky = *(bool*)0xB76851;
 UINT&		CRendererRH::ms_nNoOfVisibleEntities = *(UINT*)0xB76844;
 UINT&		CRendererRH::ms_nNoOfVisibleLods = *(UINT*)0xB76840;
 UINT&		CRendererRH::ms_nNoOfInVisibleEntities = *(UINT*)0xB7683C;
-UINT&		CRendererRH::m_loadingPriority = *(UINT*)0xB76850;
+unsigned char&	CRendererRH::m_loadingPriority = *(unsigned char*)0xB76850;
 CEntity*	CRendererRH::m_pFirstPersonVehicle = (CEntity*)0xB745D4;
 RwPlane CRendererRH::ms_aShadowCasterBoundingPlanes[4][5] = { {}, {}, {}, {} };
 
@@ -81,10 +81,10 @@ std::vector<CEntity*> CRendererRH::ms_aVisibleReflectionObjects{};
 
 //9654B0     ; CStreaming::ms_disableStreaming
 #define CStreaming__ms_disableStreaming (*(unsigned char *)0x9654B0)
-//8E4CB8     ; CStreaming::ms_numPriorityRequests
+//8E4CB8     ; CStreaming::ms_numModelsRequested
 #define CStreaming__ms_numPriorityRequests (*(int *)0x8E4CB8)
 //8E4CC0     ; CStreamingInfo CStreaming::ms_aInfoForModel
-#define CStreaming__ms_aInfoForModel ((CStreamingInfo *)0x9654B0)
+#define CStreaming__ms_aInfoForModel ((CStreamingInfo *)0x8E4CC0)
 
 #define CRenderer__SetupEntityVisibility(a1,a2) ((int (__cdecl *)(CEntity *, float *))0x554230)(a1,a2)
 #define CRenderer__ProcessLodRenderLists() ((void (__cdecl *)())0x553770)() // CStreaming::RequestModel in ProcessLodRenderLists Loop 2
@@ -110,7 +110,8 @@ enum : unsigned
     VISIBLE_ARRAY_COUNT_WRAPS  = 1u << 2,
     VISIBLE_ARRAY_NOT_READABLE = 1u << 3,
     VISIBLE_ARRAY_TOO_SMALL    = 1u << 4,
-    VISIBLE_ARRAY_HEAD_JUNK    = 1u << 5
+    VISIBLE_ARRAY_HEAD_JUNK    = 1u << 5,
+    VISIBLE_ARRAY_BASE_MOVED   = 1u << 6
 };
 
 // Capacity of a list this code did not allocate: unknown, so the run being walked is the only extent to check.
@@ -168,6 +169,9 @@ static bool ReportVisibleArrayRefusal( const char *pName, unsigned refusal, unsi
     else if ( refusal == VISIBLE_ARRAY_HEAD_JUNK )
         pBecause = "its first entry is not a pointer to readable memory, so it does not hold the entities it is being "
                    "read as holding";
+    else if ( refusal == VISIBLE_ARRAY_BASE_MOVED )
+        pBecause = "the base this frame reads is not the base an earlier frame adopted, so the adopted one is not the "
+                   "list the game is filling this frame";
     // States the walk, since a count past capacity is walked to capacity rather than past it.
     char szNote[384];
     _snprintf_s( szNote, sizeof( szNote ), _TRUNCATE,
@@ -216,7 +220,11 @@ void CRendererRH::UpdateVisibleListPointers()
             g_nVisibleEntityWalk = 0;
     }
     else
+    {
+        // Recorded so a walk of zero is never silent about why it is zero.
+        ulEntityKeptRefusal = VISIBLE_ARRAY_BASE_MOVED;
         g_nVisibleEntityWalk = 0;
+    }
     if ( ulLodRefusal == 0 )
     {
         ms_aVisibleLodPtrs = pLodPtrs;
@@ -236,12 +244,22 @@ void CRendererRH::UpdateVisibleListPointers()
             g_nVisibleLodWalk = 0;
     }
     else
+    {
+        // Recorded so a walk of zero is never silent about why it is zero.
+        ulLodKeptRefusal = VISIBLE_ARRAY_BASE_MOVED;
         g_nVisibleLodWalk = 0;
-    // One note per frame: the first unreported condition takes it and the rest wait. The kept base isnt a second one.
+    }
+    // Note once per frame: the first unreported condition takes it, the rest wait, so the moved and kept bases are offered last.
     (void)ReportVisibleArrayRefusal( "Visible entity list", ulEntityRefusal, ulEntityListRefusals, pEntityPtrs,
                                      g_nVisibleEntityWalk );
     (void)ReportVisibleArrayRefusal( "Visible lod list", ulLodRefusal, ulLodListRefusals, pLodPtrs,
                                      g_nVisibleLodWalk );
+    if ( ulEntityKeptRefusal != 0 )
+        (void)ReportVisibleArrayRefusal( "Visible entity list", ulEntityKeptRefusal, ulEntityListRefusals,
+                                         ms_aVisibleEntityPtrs, g_nVisibleEntityWalk );
+    if ( ulLodKeptRefusal != 0 )
+        (void)ReportVisibleArrayRefusal( "Visible lod list", ulLodKeptRefusal, ulLodListRefusals, ms_aVisibleLodPtrs,
+                                         g_nVisibleLodWalk );
 }
 
 void CRendererRH::RenderRoads()
@@ -326,6 +344,23 @@ void CRendererRH::RenderEverythingBarRoads()
     // The game lowers camera zShift by 100 across its LOD loop, and only a camera begin reads that field, so
     // reproducing it needs a second begin inside this pass. That begin re-binds the game framebuffer over the deferred
     // targets, and this frame's projection is built and uploaded before the pass starts, so LODs draw without it.
+    // The view-space offset becomes a rasterizer depth bias: the same fragments pushed back, targets and
+    // projection untouched. It must be constant, since a slope scaled term is multiplied by a depth slope an LOD
+    // shares with the geometry under it and cancels. 1 unit is 2^(exponent-23) of the depth value, hence thousands.
+    constexpr int kLodDepthBias = 4096;
+    const int   nSavedDepthBias = g_pStateMgr->GetDepthBias();
+    const float fSavedSlopeBias = g_pStateMgr->GetSlopeScaledDepthBias();
+    // Restores on every way out of this scope, so a bail-out added to the walk below cannot leave the bias
+    // applied to the passes that follow.
+    struct RasterBiasRestore
+    {
+        int   nBias;
+        float fSlopeBias;
+        RasterBiasRestore( int nSaved, float fSavedSlope ) : nBias( nSaved ), fSlopeBias( fSavedSlope ) {}
+        ~RasterBiasRestore() { g_pStateMgr->SetDepthBias( nBias, fSlopeBias ); }
+    } biasRestore( nSavedDepthBias, fSavedSlopeBias );
+    g_pStateMgr->SetDepthBias( nSavedDepthBias + ( g_pStateMgr->IsReversedZ() ? -kLodDepthBias : kLodDepthBias ),
+                              fSavedSlopeBias );
     for ( size_t i = 0; i < g_nVisibleLodWalk; ++i )
     {
         CEntity *entity = ms_aVisibleLodPtrs[i];
