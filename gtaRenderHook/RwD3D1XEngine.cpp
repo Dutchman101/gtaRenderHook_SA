@@ -190,31 +190,59 @@ bool CRwD3D1XEngine::Stop()
 // VIDEOMODE FUNCTIONS, handle video adapter modes(screen size, refresh rate etc.)
 
 // Returns video adapter mode count
+// Zero is a failure: the game walks this list and would walk one a failed enumeration left empty.
 bool CRwD3D1XEngine::GetNumModes( int& n )
 {
-    n = m_pRenderer->getAdapterModeCount();
-    return true;
+    n = 0;
+    if ( m_pRenderer == nullptr )
+        return false;
+    n = static_cast<int>( m_pRenderer->getAdapterModeCount() );
+    return n > 0;
 }
 
 // Returns video mode information
+// Whole hertz, from the same description the swap chain is built from, so the dialog shows what renders.
 bool CRwD3D1XEngine::GetModeInfo( RwVideoMode& mode, int n )
 {
-    DXGI_MODE_DESC desc = m_pRenderer->getAdapterModeDesc( n );
+    // Cleared first, so a refusal leaves no stale mode behind.
+    mode = {};
+
+    if ( m_pRenderer == nullptr || n < 0 || static_cast<UINT>( n ) >= m_pRenderer->getAdapterModeCount() )
+        return false;
+
+    DXGI_MODE_DESC desc = m_pRenderer->getAdapterModeDesc( static_cast<UINT>( n ) );
     mode = { static_cast<RwInt32>( desc.Width ), static_cast<RwInt32>( desc.Height ), 32, rwVIDEOMODEEXCLUSIVE, static_cast<RwInt32>( desc.RefreshRate.Numerator ), rwRASTERFORMATDEFAULT };
     return true;
 }
 
 // Selects current adapter mode.
+// False when the index is refused; the game hook ignores it, so a refused index leaves the old mode up.
 bool CRwD3D1XEngine::UseMode( int n )
 {
-    m_pRenderer->setCurrentAdapterMode( n );
+    if ( m_pRenderer == nullptr || n < 0 )
+        return false;
+    if ( !m_pRenderer->setCurrentAdapterMode( static_cast<UINT>( n ) ) )
+        return false;
+    // The only place a host asks for a mode, and no host hands it back, so record it or it is lost on restart.
+    const DXGI_MODE_DESC chosen = m_pRenderer->getAdapterModeDesc( static_cast<UINT>( n ) );
+    if ( chosen.Width != 0 && chosen.Height != 0 )
+    {
+        gDebugSettings.SetInt( "ModeWidth", static_cast<int>( chosen.Width ) );
+        gDebugSettings.SetInt( "ModeHeight", static_cast<int>( chosen.Height ) );
+        gDebugSettings.SetInt( "ModeRefresh", static_cast<int>( chosen.RefreshRate.Numerator ) );
+        if ( !SettingsHolder::Instance()->SaveSettings() )
+            g_pDebug->printError( "Failed to write the settings file; this video mode will not be restored on the next launch." );
+    }
     return true;
 }
 
 // Returns current adapter mode.
 bool CRwD3D1XEngine::GetMode( int& n )
 {
-    n = m_pRenderer->getCurrentAdapterMode();
+    n = 0;
+    if ( m_pRenderer == nullptr )
+        return false;
+    n = static_cast<int>( m_pRenderer->getCurrentAdapterMode() );
     return true;
 }
 
@@ -274,25 +302,38 @@ bool CRwD3D1XEngine::Standards( int* fnPtrArray, int )
 
 bool CRwD3D1XEngine::GetNumSubSystems( int& n )
 {
-    n = m_pRenderer->getAdapterCount();
-    return true;
+    n = 0;
+    if ( m_pRenderer == nullptr )
+        return false;
+    n = static_cast<int>( m_pRenderer->getAdapterCount() );
+    return n > 0;
 }
 
 bool CRwD3D1XEngine::GetSubSystemInfo( RwSubSystemInfo& info, int n )
 {
-    strncpy_s( info.name, m_pRenderer->getAdapterInfo( n ), 80 );
+    info.name[0] = '\0';
+    if ( m_pRenderer == nullptr || n < 0 || static_cast<UINT>( n ) >= m_pRenderer->getAdapterCount() )
+        return false;
+
+    // Checked above, not in the call: getAdapterInfo answers an unknown index with the literal text null.
+    strncpy_s( info.name, m_pRenderer->getAdapterInfo( static_cast<UINT>( n ) ), 80 );
     return true;
 }
 
 bool CRwD3D1XEngine::GetCurrentSubSystem( int& n )
 {
-    n = m_pRenderer->getCurrentAdapter();
+    n = 0;
+    if ( m_pRenderer == nullptr )
+        return false;
+    n = static_cast<int>( m_pRenderer->getCurrentAdapter() );
     return true;
 }
 
 bool CRwD3D1XEngine::SetSubSystem( int n )
 {
-    m_pRenderer->setCurrentAdapter( n );
+    if ( m_pRenderer == nullptr || n < 0 || static_cast<UINT>( n ) >= m_pRenderer->getAdapterCount() )
+        return false;
+    m_pRenderer->setCurrentAdapter( static_cast<UINT>( n ) );
     return true;
 }
 
@@ -300,12 +341,21 @@ bool CRwD3D1XEngine::SetSubSystem( int n )
 
 bool CRwD3D1XEngine::GetTexMemSize( int& memSize )
 {
+    // Reached through the event switch before the device exists, so the renderer is tested. Zero means no size.
+    memSize = 0;
+    if ( m_pRenderer == nullptr )
+        return false;
+
     memSize = m_pRenderer->getAvaliableTextureMemory();
     return true;
 }
 
 bool CRwD3D1XEngine::GetMaxTextureSize( int& texSize )
 {
+    texSize = 0;
+    if ( m_pRenderer == nullptr )
+        return false;
+
     auto featureLevel = m_pRenderer->getFeatureLevel();
     // DX11 has concrete maximum texture dimensions that depends on hardware feature level
     switch ( featureLevel )
@@ -1060,10 +1110,16 @@ bool CRwD3D1XEngine::CameraBeginUpdate( RwCamera *camera )
     bool bResized = false;
     // compare adapter mode dimensions against renderer and camera raster dimensions
     DXGI_MODE_DESC currModeDesc = m_pRenderer->getCurrentAdapterModeDesc();
+    if ( currModeDesc.Width == 0 || currModeDesc.Height == 0 )
+    {
+        // Nothing renders into a zero sized swap chain, and this size goes to the camera and post rasters.
+        currModeDesc = m_pRenderer->getDesktopModeDesc();
+    }
     if ( camera->frameBuffer && RwRasterGetType( camera->frameBuffer ) != rwRASTERTYPECAMERATEXTURE )
     {
         // If we have different client window sizes we must resize it.
-        if ( m_pRenderer->getWidth() != currModeDesc.Width || m_pRenderer->getHeight() != currModeDesc.Height )
+        if ( currModeDesc.Width != 0 && currModeDesc.Height != 0 &&
+             ( m_pRenderer->getWidth() != currModeDesc.Width || m_pRenderer->getHeight() != currModeDesc.Height ) )
         {
             auto swapChain = m_pRenderer->getSwapChain();
             m_pRenderer->setSize( currModeDesc.Width, currModeDesc.Height );

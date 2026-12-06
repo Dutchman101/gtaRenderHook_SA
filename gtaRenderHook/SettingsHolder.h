@@ -28,7 +28,8 @@ public:
     /// Resets settings blocks to their default values
     void ResetSettings();
     /// Saves settings to default settings file
-    void SaveSettings();
+    /// False when the file could not be written.
+    bool SaveSettings();
     /// Reloads settings from xml file
     void ReloadFile();
     /// Reloads shaders binded to settings blocks
@@ -108,6 +109,15 @@ public:
         return field != nullptr ? field->GetValue() : 0;
     }
     /*
+        Writes value of integer settings field, ignoring an unknown name.
+    */
+    void SetInt( const std::string& name, int nValue )
+    {
+        IntSField* field = dynamic_cast<IntSField*>( m_aFields[name] );
+        if ( field != nullptr )
+            field->SetValue( nValue );
+    }
+    /*
         Returns value of unsigned integer settings field if this value exists 0 otherwise.
     */
     unsigned int GetUInt( const std::string& name )
@@ -168,6 +178,10 @@ public:
         m_aFields["DebugMessaging"] = new ToggleSField( "DebugMessaging", false, false, false, m_sName, true );
         m_aFields["DebugRenderTarget"] = new ToggleSField( "DebugRenderTarget", false, true, false, m_sName );
         m_aFields["DebugLevel"] = new IntSField( "DebugLevel", true, false, false, m_sName, 0, 0, 2 );
+        // Display mode the host last asked for, so the next launch can restore it. Zero size means none recorded.
+        m_aFields["ModeWidth"] = new IntSField( "ModeWidth", true, false, false, m_sName, 0, 0, 16384 );
+        m_aFields["ModeHeight"] = new IntSField( "ModeHeight", true, false, false, m_sName, 0, 0, 16384 );
+        m_aFields["ModeRefresh"] = new IntSField( "ModeRefresh", true, false, false, m_sName, 0, 0, 240 );
         Reset();
     }
     virtual void Reset() override;

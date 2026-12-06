@@ -12,6 +12,22 @@
 #include "RwD3D1XEngine.h"
 #include "MtaBridge.h"
 
+// Single place the rate gets rounded, so the filter, the swap chain and the video mode cant disagree.
+static UINT DisplayModeRefreshHz( const DXGI_MODE_DESC& mode )
+{
+    if ( mode.RefreshRate.Denominator == 0 )
+        return mode.RefreshRate.Numerator;
+    // Rounded, not truncated: 60000/1001 is 59.94 and truncating would report 59.
+    return ( mode.RefreshRate.Numerator + mode.RefreshRate.Denominator / 2 ) / mode.RefreshRate.Denominator;
+}
+
+// A scaled or virtual display often reports nothing for one format and a full list for another.
+static const DXGI_FORMAT kDisplayModeFormats[] = {
+    DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R10G10B10A2_UNORM,
+};
+
 CD3DRenderer::CD3DRenderer( HWND& window )
 {
     SetProcessDPIAware();
@@ -53,38 +69,137 @@ CD3DRenderer::CD3DRenderer( HWND& window )
     if ( !CALL_D3D_API( m_vAdapters[m_uiCurrentAdapter]->EnumOutputs( 0, &pOutput ),
                         "Failed to enumerate adapter output #0." ) ) return;
 
-    DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
-
-    // retrieve avaliable display mode count.
-    UINT modeCount = 0;
-    if ( !CALL_D3D_API( pOutput->GetDisplayModeList( format, 0, &modeCount, nullptr ),
-                        "Failed to get display mode count." ) )
+    // Read before the mode list: this rect survives an empty list, and it is real device pixels.
+    DXGI_OUTPUT_DESC outputDesc{};
+    if ( SUCCEEDED( pOutput->GetDesc( &outputDesc ) ) )
     {
-        pOutput->Release();
-        return;
+        const RECT& desktop = outputDesc.DesktopCoordinates;
+        if ( desktop.right > desktop.left && desktop.bottom > desktop.top )
+        {
+            m_desktopMode.Width                   = static_cast<UINT>( desktop.right - desktop.left );
+            m_desktopMode.Height                  = static_cast<UINT>( desktop.bottom - desktop.top );
+            m_desktopMode.Format                  = kDisplayModeFormats[0];
+            // Fallback only, for a scaled or cloned desktop that reports no mode at the desktop size.
+            m_desktopMode.RefreshRate.Numerator   = 60;
+            m_desktopMode.RefreshRate.Denominator = 1;
+        }
     }
 
-    std::vector<DXGI_MODE_DESC> modeDescriptions{ modeCount };
-    // get display mode list
-    if ( !CALL_D3D_API( pOutput->GetDisplayModeList( format, 0, &modeCount, modeDescriptions.data() ),
-                        "Failed to retrieve display mode list." ) )
+    std::vector<DXGI_MODE_DESC> modeDescriptions;
+    for ( DXGI_FORMAT format : kDisplayModeFormats )
     {
-        pOutput->Release();
-        return;
+        UINT modeCount = 0;
+        if ( FAILED( pOutput->GetDisplayModeList( format, 0, &modeCount, nullptr ) ) || modeCount == 0 )
+            continue;
+
+        // Parentheses, not braces: a brace init is read as an element list wherever the element builds from it.
+        std::vector<DXGI_MODE_DESC> descriptions( modeCount );
+        if ( FAILED( pOutput->GetDisplayModeList( format, 0, &modeCount, descriptions.data() ) ) || modeCount == 0 )
+            continue;
+
+        // Clamped: the count is what was written and can be short of the buffer, and entries past it stay zeroed.
+        descriptions.resize( std::min<size_t>( modeCount, descriptions.size() ) );
+        modeDescriptions.insert( modeDescriptions.end(), descriptions.begin(), descriptions.end() );
+        if ( m_desktopMode.Width != 0 )
+            m_desktopMode.Format = format;
+        break;
     }
 
-    // populate adapter mode list, if mode description has refresh rate less than 60 Hz
-    // TODO: perhaps max refresh rate should be choosen seperatly, maybe from settings file
-    // GetDisplayModeList reports how many entries it wrote, which can be fewer than the list was sized for; the leftover
-    // entries stay zeroed and must not become display modes.
-    for ( UINT i = 0; i < modeCount && i < modeDescriptions.size(); i++ )
+    if ( modeDescriptions.empty() )
     {
-        // Some outputs report a zero refresh-rate denominator; keep those entries instead of
-        // dividing by zero.
-        if ( modeDescriptions[i].RefreshRate.Denominator == 0 ||
-             modeDescriptions[i].RefreshRate.Numerator / modeDescriptions[i].RefreshRate.Denominator <= 60 )
-            m_vAdapterModes.push_back( modeDescriptions[i] );
+        // Once per attempt, not per format: one unsupported format is ordinary and would bury the real case.
+        char message[192];
+        snprintf( message, sizeof( message ),
+                  "No display modes were reported for adapter %u output 0 across %zu format(s); the desktop size will be used instead.",
+                  m_uiCurrentAdapter, sizeof( kDisplayModeFormats ) / sizeof( kDisplayModeFormats[0] ) );
+        g_pDebug->printError( message );
     }
+
+    for ( DXGI_MODE_DESC& mode : modeDescriptions )
+    {
+        // Definite rate per entry, since the game reads whole hertz: DXGI's 0 as native is given up.
+        const UINT hz = DisplayModeRefreshHz( mode );
+        mode.RefreshRate.Numerator   = hz == 0 ? 60 : hz;
+        mode.RefreshRate.Denominator = 1;
+    }
+
+    // Ordered by size then rate, so the list is the same on every driver, not in the output's own order.
+    std::sort( modeDescriptions.begin(), modeDescriptions.end(), []( const DXGI_MODE_DESC& a, const DXGI_MODE_DESC& b )
+    {
+        if ( a.Width != b.Width ) return a.Width < b.Width;
+        if ( a.Height != b.Height ) return a.Height < b.Height;
+        return a.RefreshRate.Numerator < b.RefreshRate.Numerator;
+    } );
+
+    // Sixty or below first, since a swap chain presents best at the desktop rate. Nothing below sixty survives.
+    std::vector<DXGI_MODE_DESC> preferredModes;
+    for ( const DXGI_MODE_DESC& mode : modeDescriptions )
+    {
+        if ( mode.RefreshRate.Numerator <= 60 )
+            preferredModes.push_back( mode );
+    }
+    if ( !preferredModes.empty() )
+        modeDescriptions.swap( preferredModes );
+
+    // No current rate in the output description, so the highest left at the desktop size is taken after the filter.
+    if ( m_desktopMode.Width != 0 && m_desktopMode.Height != 0 )
+    {
+        UINT desktopHz = 0;
+        for ( const DXGI_MODE_DESC& mode : modeDescriptions )
+        {
+            if ( mode.Width == m_desktopMode.Width && mode.Height == m_desktopMode.Height )
+                // Explicit args because windows.h defines max as a macro; matches the std::min<size_t> above.
+                desktopHz = std::max<UINT>( desktopHz, mode.RefreshRate.Numerator );
+        }
+        if ( desktopHz != 0 )
+        {
+            m_desktopMode.RefreshRate.Numerator   = desktopHz;
+            m_desktopMode.RefreshRate.Denominator = 1;
+        }
+    }
+
+    // No desktop rect leaves index zero the smallest mode, so the largest stands in for it and is reported.
+    if ( ( m_desktopMode.Width == 0 || m_desktopMode.Height == 0 ) && !modeDescriptions.empty() )
+    {
+        m_desktopMode = modeDescriptions.back();
+
+        char message[192];
+        snprintf( message, sizeof( message ),
+                  "The desktop rectangle was not reported, so the %ux%u mode is treated as the desktop.",
+                  m_desktopMode.Width, m_desktopMode.Height );
+        g_pDebug->printError( message );
+    }
+
+    // RenderWare reports mode zero as the desktop and the game measures every resolution against it. Do not re-sort.
+    if ( m_desktopMode.Width != 0 && m_desktopMode.Height != 0 )
+    {
+        // Rotated, not erased: several rates share a size, so the match carries the rate to pin the fastest.
+        auto sameDesktopSize = [this]( const DXGI_MODE_DESC& mode )
+        {
+            return mode.Width == m_desktopMode.Width && mode.Height == m_desktopMode.Height;
+        };
+        auto desktopMode = std::find_if( modeDescriptions.begin(), modeDescriptions.end(),
+                                         [this, &sameDesktopSize]( const DXGI_MODE_DESC& mode )
+        {
+            return sameDesktopSize( mode ) && mode.RefreshRate.Numerator == m_desktopMode.RefreshRate.Numerator;
+        } );
+        if ( desktopMode == modeDescriptions.end() )
+            desktopMode = std::find_if( modeDescriptions.begin(), modeDescriptions.end(), sameDesktopSize );
+        if ( desktopMode != modeDescriptions.end() )
+            std::rotate( modeDescriptions.begin(), desktopMode, desktopMode + 1 );
+        else
+        {
+            // Nothing matched, so the desktop entry is synthesized and reported like the cases above.
+            char message[192];
+            snprintf( message, sizeof( message ),
+                      "No reported mode matched the %ux%u desktop; a %u Hz entry was inserted for it.",
+                      m_desktopMode.Width, m_desktopMode.Height, m_desktopMode.RefreshRate.Numerator );
+            g_pDebug->printError( message );
+            modeDescriptions.insert( modeDescriptions.begin(), m_desktopMode );
+        }
+    }
+
+    m_vAdapterModes = modeDescriptions;
 
     pOutput->Release();
 }
@@ -108,13 +223,94 @@ CD3DRenderer::~CD3DRenderer()
 bool CD3DRenderer::InitDevice()
 {
     HRESULT hr = S_OK;
-    // return if something is wrong, e.g. we have set some wrong parameters.
-    // TODO: try to avoid these errors, for example reset current adapter mode to 0 or something like that, but perhaps this is just a garbage thought
-    // A single available display mode is perfectly usable, so only an empty list is fatal, and
-    // the index test has to reject the value equal to the size rather than one past it.
-    if ( m_vAdapterModes.empty() ||
-         m_uiCurrentAdapterMode >= m_vAdapterModes.size() ||
-         m_uiCurrentAdapter >= m_vAdapters.size() )
+    // A device is creatable with no enumerated mode, so size comes from the desktop rect, else the client area.
+    if ( m_vAdapterModes.empty() )
+    {
+        if ( m_desktopMode.Width != 0 && m_desktopMode.Height != 0 )
+        {
+            m_vAdapterModes.push_back( m_desktopMode );
+        }
+        else
+        {
+            RECT clientRect{};
+            if ( GetClientRect( m_hWnd, &clientRect ) && clientRect.right > 0 && clientRect.bottom > 0 )
+            {
+                DXGI_MODE_DESC windowMode{};
+                windowMode.Width                   = static_cast<UINT>( clientRect.right );
+                windowMode.Height                  = static_cast<UINT>( clientRect.bottom );
+                windowMode.Format                  = kDisplayModeFormats[0];
+                // No rate can be derived here: this branch runs only when the desktop record holds no size either.
+                windowMode.RefreshRate.Numerator   = 60;
+                windowMode.RefreshRate.Denominator = 1;
+                m_vAdapterModes.push_back( windowMode );
+            }
+        }
+    }
+
+    // Hosts save the resolution but never hand it back, so the last mode applied is restored, else the window size.
+    if ( m_uiCurrentAdapterMode == 0 && m_vAdapterModes.size() > 1 )
+    {
+        const int storedWidth = gDebugSettings.GetInt( "ModeWidth" );
+        const int storedHeight = gDebugSettings.GetInt( "ModeHeight" );
+        const int storedRefresh = gDebugSettings.GetInt( "ModeRefresh" );
+        UINT restoreIndex = 0;
+        bool bRestored = false;
+
+        if ( storedWidth > 0 && storedHeight > 0 )
+        {
+            for ( UINT i = 0; i < m_vAdapterModes.size(); i++ )
+            {
+                const DXGI_MODE_DESC& mode = m_vAdapterModes[i];
+                if ( static_cast<int>( mode.Width ) == storedWidth && static_cast<int>( mode.Height ) == storedHeight )
+                {
+                    restoreIndex = i;
+                    bRestored = true;
+                    if ( storedRefresh > 0 && static_cast<int>( mode.RefreshRate.Numerator ) == storedRefresh )
+                        break;
+                }
+            }
+        }
+
+        if ( !bRestored )
+        {
+            RECT windowRect{};
+            if ( GetClientRect( m_hWnd, &windowRect ) && windowRect.right > 0 && windowRect.bottom > 0 )
+            {
+                const UINT windowWidth = static_cast<UINT>( windowRect.right );
+                const UINT windowHeight = static_cast<UINT>( windowRect.bottom );
+                if ( windowWidth < m_desktopMode.Width || windowHeight < m_desktopMode.Height )
+                {
+                    for ( UINT i = 1; i < m_vAdapterModes.size(); i++ )
+                    {
+                        if ( m_vAdapterModes[i].Width == windowWidth && m_vAdapterModes[i].Height == windowHeight )
+                        {
+                            restoreIndex = i;
+                            bRestored = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if ( bRestored )
+        {
+            m_uiCurrentAdapterMode = restoreIndex;
+            char message[192];
+            snprintf( message, sizeof( message ), "Restored display mode %ux%u, mode index %u, from the previous session.",
+                      m_vAdapterModes[restoreIndex].Width, m_vAdapterModes[restoreIndex].Height, restoreIndex );
+            g_pDebug->printMsg( message, 1 );
+        }
+    }
+
+    // Past-the-end index is a bookkeeping slip, not a reason to refuse to start. Must run after the fill.
+    if ( !m_vAdapterModes.empty() && m_uiCurrentAdapterMode >= m_vAdapterModes.size() )
+        m_uiCurrentAdapterMode = 0;
+
+    // Fatal, no fallback: no adapter enumerated, the stored index past the end, or no display mode for it.
+    if ( m_vAdapters.empty() ||
+         m_uiCurrentAdapter >= m_vAdapters.size() ||
+         m_vAdapterModes.empty() )
     {
         // Same reason as the enumeration report above: this is the device-failure path.
         char message[224];
@@ -263,7 +459,8 @@ bool CD3DRenderer::InitDevice()
         sd.SampleDesc.Quality = 0;
         sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         sd.BufferCount = 1;
-        sd.Flags = isWindowed ? DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH : 0;
+        // Lets ResizeTarget change the display mode; ResizeBuffers drops it, so the resize site passes it back.
+        sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
         sd.SwapEffect = DXGI_SWAP_EFFECT_SEQUENTIAL;
         DXGI_SWAP_CHAIN_FULLSCREEN_DESC fsd;
         ZeroMemory( &fsd, sizeof( fsd ) );
@@ -296,7 +493,7 @@ bool CD3DRenderer::InitDevice()
         sd.SampleDesc.Count = 1;
         sd.SampleDesc.Quality = 0;
         sd.Windowed = isWindowed;
-        sd.Flags = isWindowed ? DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH : 0;
+        sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
         CALL_D3D_API( m_pdxgiFactory->CreateSwapChain( m_pd3dDevice, &sd, &m_pSwapChain ), "Failed to create swap chain using DX11 API" );
     }
 
@@ -508,7 +705,10 @@ unsigned int CD3DRenderer::getAvaliableTextureMemory()
     // this line would be a constant false. The return 0 above answers a different question and stays: an adapter index this
     // renderer holds no adapter for is a state that does happen.
     CALL_D3D_API( m_vAdapters[m_uiCurrentAdapter]->GetDesc( &desc ), "Failed to retrieve adapter description." );
-    return desc.DedicatedVideoMemory;
+    // SIZE_T is 32 bit on Win32 so nothing is lost here; the int engine event is what turns a 2 GB card negative.
+    const SIZE_T reportableMax = static_cast<SIZE_T>( ( std::numeric_limits<int>::max )() );
+    return static_cast<unsigned int>( desc.DedicatedVideoMemory < reportableMax ? desc.DedicatedVideoMemory
+                                                                               : reportableMax );
 }
 
 const char* CD3DRenderer::getAdapterInfo( UINT n )

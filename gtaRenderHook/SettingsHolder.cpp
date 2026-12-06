@@ -41,14 +41,37 @@ void SettingsHolder::LoadSettings( const tinyxml2::XMLDocument &file )
         block->Load( file );
 }
 
-void SettingsHolder::SaveSettings()
+bool SettingsHolder::SaveSettings()
 {
     tinyxml2::XMLDocument newSettings;
     // Save each settings block
     for ( auto block : m_aSettingsBlocks )
         newSettings.InsertEndChild( block->Save( &newSettings ) );
 
-    newSettings.SaveFile( m_sSettingsFileName.c_str() );
+    // Unknown elements are carried over, because this save also runs on a mode change and would drop them.
+    tinyxml2::XMLDocument existingSettings;
+    if ( existingSettings.LoadFile( m_sSettingsFileName.c_str() ) == tinyxml2::XML_SUCCESS )
+    {
+        for ( const tinyxml2::XMLElement *existingBlock = existingSettings.FirstChildElement();
+              existingBlock != nullptr; existingBlock = existingBlock->NextSiblingElement() )
+        {
+            tinyxml2::XMLElement *knownBlock = newSettings.FirstChildElement( existingBlock->Name() );
+            if ( knownBlock == nullptr )
+            {
+                newSettings.InsertEndChild( existingBlock->DeepClone( &newSettings ) );
+                continue;
+            }
+            for ( const tinyxml2::XMLElement *existingField = existingBlock->FirstChildElement();
+                  existingField != nullptr; existingField = existingField->NextSiblingElement() )
+            {
+                if ( knownBlock->FirstChildElement( existingField->Name() ) == nullptr )
+                    knownBlock->InsertEndChild( existingField->DeepClone( &newSettings ) );
+            }
+        }
+    }
+
+    // A read-only directory or full volume fails this write while memory stays correct, so the result is returned.
+    return newSettings.SaveFile( m_sSettingsFileName.c_str() ) == tinyxml2::XML_SUCCESS;
 }
 
 void SettingsHolder::ReloadFile()
@@ -57,7 +80,9 @@ void SettingsHolder::ReloadFile()
     if ( mSettingsFile.LoadFile( m_sSettingsFileName.c_str() ) == tinyxml2::XMLError::XML_ERROR_FILE_NOT_FOUND )
     {
         ResetSettings();
-        SaveSettings();
+        // A failed write leaves no file, so the read-back below builds every settings-driven shader on defaults.
+        if ( !SaveSettings() && g_pDebug )
+            g_pDebug->printError( "Failed to create the settings file; this session will run on built-in defaults." );
         // Read back as well as written. Every shader define list is built inside a block's Load, so a first run that
         // stopped at SaveSettings would compile each settings-driven shader with none of its defines set.
         mSettingsFile.LoadFile( m_sSettingsFileName.c_str() );
@@ -76,7 +101,9 @@ void SettingsHolder::ReloadShadersIfRequired()
 }
 void TW_CALL SaveDataCallBack( void *value )
 {
-    SettingsHolder::Instance()->SaveSettings();
+    // The Save button is the one write the user asked for, so its failure is reported rather than dropped.
+    if ( !SettingsHolder::Instance()->SaveSettings() && g_pDebug )
+        g_pDebug->printError( "Failed to write the settings file; the changes made in the settings bar were not saved." );
 }
 
 void TW_CALL ReloadDataCallBack( void *value )

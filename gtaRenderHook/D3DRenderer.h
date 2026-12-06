@@ -81,8 +81,15 @@ public:
     void					setCurrentAdapter( UINT n ) { if ( n < getAdapterCount() ) m_uiCurrentAdapter = n; }
     /*!
        Changes selected adapter mode id.
+       False when the index is past the end, so a rejected selection is not read back as if it had applied.
      */
-    void					setCurrentAdapterMode( UINT n ) { if ( n < getAdapterModeCount() ) m_uiCurrentAdapterMode = n; }
+    bool					setCurrentAdapterMode( UINT n )
+    {
+        if ( n >= getAdapterModeCount() )
+            return false;
+        m_uiCurrentAdapterMode = n;
+        return true;
+    }
     /*!
        Returns avaliable adapter mode count.
      */
@@ -92,20 +99,25 @@ public:
      */
     DXGI_MODE_DESC			getAdapterModeDesc( UINT n )
     {
-        if ( m_vAdapterModes.empty() ) return DXGI_MODE_DESC{};
         if ( n < getAdapterModeCount() ) return m_vAdapterModes[n];
-        else	return m_vAdapterModes[0];
+        // The game reads a zeroed description as a zero size, so an empty list reports the desktop instead.
+        if ( m_vAdapterModes.empty() ) return m_desktopMode;
+        return m_vAdapterModes[0];
     }
     /*!
        Returns selected adapter mode description.
      */
     DXGI_MODE_DESC			getCurrentAdapterModeDesc()
     {
-        // The mode list stays empty when adapter or output enumeration failed, and the render path
-        // reads this every frame, so an unpopulated list has to yield a defined description.
-        if ( m_uiCurrentAdapterMode >= m_vAdapterModes.size() ) return DXGI_MODE_DESC{};
-        return m_vAdapterModes[m_uiCurrentAdapterMode];
+        // The list comes back empty when enumeration failed, and the render path reads this every frame.
+        if ( m_uiCurrentAdapterMode < m_vAdapterModes.size() ) return m_vAdapterModes[m_uiCurrentAdapterMode];
+        if ( m_vAdapterModes.empty() ) return m_desktopMode;
+        return m_vAdapterModes[0];
     }
+    /*!
+       Returns the desktop mode of the selected output, else the largest mode it reported, else zeroed.
+     */
+    DXGI_MODE_DESC			getDesktopModeDesc() { return m_desktopMode; }
     /*!
        Returns selected adapter name.
      */
@@ -155,6 +167,8 @@ private:
         m_uiCurrentAdapterMode = 0;
     std::vector <IDXGIAdapter*>	m_vAdapters{};
     std::vector <DXGI_MODE_DESC>	m_vAdapterModes{};
+    // Desktop size of the selected output, or its largest mode. Survives the mode list coming back empty.
+    DXGI_MODE_DESC			m_desktopMode{};
     char					m_sAdapterInfo[80]{};
     // Null unless MTA's 9 device exists, in which case that device presents and this renderer doesnt.
     CMtaBridge*				m_pMtaBridge = nullptr;

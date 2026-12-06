@@ -132,6 +132,12 @@ int IntSField::GetValue()
     return m_nValue;
 }
 
+void IntSField::SetValue( int nValue )
+{
+    // Kept inside the declared range, or the file would hold a value the field can never be read back with.
+    m_nValue = nValue < m_nMinValue ? m_nMinValue : ( nValue > m_nMaxValue ? m_nMaxValue : nValue );
+}
+
 
 FloatSField::FloatSField( const std::string & name, bool unchangeable, bool inGameOnly,
                           bool shaderDependant, const std::string & groupName, float defaultValue, float minValue, float maxValue, float step ) :

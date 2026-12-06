@@ -91,6 +91,10 @@ public:
         Returns value of field.
     */
     int GetValue();
+    /*
+        Writes value of field, held inside the range the field was declared with.
+    */
+    void SetValue( int nValue );
 private:
     /// Current value
   int m_nValue{};
