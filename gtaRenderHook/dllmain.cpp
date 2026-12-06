@@ -77,7 +77,8 @@ static bool ReportPatchNoteToLog( const char *operation, const char *note )
 {
     if ( !g_pDebug || !operation || !note )
         return false;
-    char report[512];
+    // Sized from both producers, not this line's parts, so a full note plus separator plus the longest operation fits.
+    char report[LATCHED_NOTE_OPERATION_LENGTH + 1 + LATCHED_NOTE_TEXT_LENGTH];
     _snprintf_s( report, sizeof( report ), _TRUNCATE, "%s %s", operation, note );
     return g_pDebug->printRecord( report );
 }

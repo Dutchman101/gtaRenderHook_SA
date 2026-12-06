@@ -23,6 +23,7 @@
 #include "AmbientOcclusion.h"
 #include "CloudRendering.h"
 #include "ChainHook.h"
+#include "MemoryFuncs.h"
 #include <game_sa\CPointLights.h> 
 #include <game_sa\CFont.h>
 #include <game_sa\CWorld.h>
@@ -1233,6 +1234,59 @@ void CSAIdleHook::RenderInGame()
         CFont::PrintString( FontXPos, FontYPos - 150.0f, (char*)scanTimer.GetTimerResult().c_str() );
         CFont::PrintString( FontXPos, FontYPos - 100.0f, (char*)shadowTimer.GetTimerResult().c_str() );
         CFont::PrintString( FontXPos, FontYPos - 50.0f, (char*)deferredTimer.GetTimerResult().c_str() );
+    }
+
+    // Counts separate a stage which never ran from one which ran over nothing. Taken early they mean nothing: the first
+    // seconds are the intro camera high above, so the 6 samples wait for ground level, and run past 3000 for night.
+    {
+        static const unsigned s_anSampleFrame[] = { 90, 600, 1800, 3600, 4200, 6000 };
+        static size_t s_nNextSample = 0;
+        static unsigned s_nFrames = 0;
+
+        if ( s_nNextSample < _countof( s_anSampleFrame ) )
+        {
+            ++s_nFrames;
+
+            const auto& vecCamera = TheCamera.GetPosition();
+            if ( s_nFrames >= s_anSampleFrame[s_nNextSample] && vecCamera.z <= 200.0f && CGame::currArea == 0 )
+            {
+                char szPipelineNote[LATCHED_NOTE_TEXT_LENGTH]{};
+                RwV3d vecPlayer{};
+                FindPlayerCoorsInto( &vecPlayer, 0 );
+                // Null until the deferred renderer builds its shadow renderer, so a sample landing there reads 0.
+                const auto *pShadow = ( g_pDeferredRenderer != nullptr ) ? g_pDeferredRenderer->m_pShadowRenderer : nullptr;
+                const int nShadowsRendered = ( pShadow != nullptr && pShadow->m_bShadowsRendered ) ? 1 : 0;
+                const int nShadowHistoryValid = ( pShadow != nullptr && pShadow->m_bShadowHistoryValid ) ? 1 : 0;
+                _snprintf_s( szPipelineNote, sizeof( szPipelineNote ), _TRUNCATE,
+                             "sample %u frame %u tog(shadows,ssr,pcss,sampleShadows,sampleCubemap,pbr)=%d%d%d%d%d%d world=%u lod=%u draws=%u refl=%u sc=%u,%u,%u,%u shRendered=%d shHistory=%d dn=%.2f clk=%02u:%02u cam=%.1f,%.1f,%.1f plr=%.1f,%.1f,%.1f",
+                             static_cast<unsigned>( s_nNextSample + 1 ), s_nFrames,
+                             gShadowSettings.GetToggleField( "Enable" ),
+                             gDeferredSettings.GetToggleField( "UseSSR" ),
+                             gDeferredSettings.GetToggleField( "UsePCSS" ),
+                             gDeferredSettings.GetToggleField( "SampleShadows" ),
+                             gDeferredSettings.GetToggleField( "SampleCubemap" ),
+                             gShaderDefineSettings.GetToggleField( "UsePBR" ),
+                             static_cast<unsigned>( CRendererRH::ms_nNoOfVisibleEntities ),
+                             static_cast<unsigned>( CRendererRH::ms_nNoOfVisibleLods ),
+                             static_cast<unsigned>( drawCallCount ),
+                             static_cast<unsigned>( CRendererRH::ms_aVisibleReflectionObjects.size() ),
+                             static_cast<unsigned>( CRendererRH::ms_aVisibleShadowCasters[0].size() ),
+                             static_cast<unsigned>( CRendererRH::ms_aVisibleShadowCasters[1].size() ),
+                             static_cast<unsigned>( CRendererRH::ms_aVisibleShadowCasters[2].size() ),
+                             static_cast<unsigned>( CRendererRH::ms_aVisibleShadowCasters[3].size() ),
+                             nShadowsRendered,
+                             nShadowHistoryValid,
+                             m_fShadowDNBalance,
+                             static_cast<unsigned>( CClock::ms_nGameClockHours ),
+                             static_cast<unsigned>( CClock::ms_nGameClockMinutes ),
+                             vecCamera.x, vecCamera.y, vecCamera.z,
+                             vecPlayer.x, vecPlayer.y, vecPlayer.z );
+
+                // Advance only on a delivered note, so a frame that couldnt deliver retries instead of burning it.
+                if ( LatchPatchNote( ELatchedNoteSlot::Pipeline, "Pipeline report", szPipelineNote ) )
+                    ++s_nNextSample;
+            }
+        }
     }
 
 }

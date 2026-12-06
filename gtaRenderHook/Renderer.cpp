@@ -24,11 +24,207 @@
 #include "DebugBBox.h"
 #include <algorithm>
 #include <unordered_set>
-// GetSector clamps a sector index into the game's 120x120 sector grid, so this count is both the
-// grid extent and the range the index has to stay inside. The 60 and 50 literals that place a
-// sector in world space are this grid's half extent and its cell size, so they have to stay in
-// step with this count.
-constexpr int kSectorGridSize = 120;
+// The map grid isnt a compile time quantity: Limit adjusters resize the world, and it mirrors
+// only the world pair back into the game's globals, so the LOD pair falls back to the 4 to 1 ratio.
+namespace
+{
+    // Sanity band for a resolved grid value; an inverse sits near 0.005 and a half count near 30.
+    constexpr float kGridValueMinimum = 0.0f;
+    constexpr float kGridValueMaximum = 1.0e6f;
+
+    // Source flags separate a failed read from a value never resized; bRepointed says the adjuster has run.
+    struct SGridProbe
+    {
+        float fValue;
+        bool bFromOperand;
+        bool bFromGlobal;
+        bool bRepointed;
+    };
+
+    SGridProbe ProbeGridFloat( DWORD ulOperandSite, DWORD ulGlobalAddress, float fShippedDefault )
+    {
+        // `fmul ds:[disp32]` and `fadd ds:[disp32]` are 6 bytes, so the displacement holds the live float's address.
+        SGridProbe probe = { fShippedDefault, false, false, false };
+        if ( IsReadableRangeAcrossRegions( reinterpret_cast<const void *>( ulOperandSite ), 6 ) )
+        {
+            const DWORD ulDisplacement = *reinterpret_cast<const DWORD *>( ulOperandSite + 2 );
+            probe.bRepointed = ( ulDisplacement != ulGlobalAddress );
+            if ( IsReadableRangeAcrossRegions( reinterpret_cast<const void *>( ulDisplacement ), sizeof( float ) ) )
+            {
+                const float fOperand = *reinterpret_cast<const float *>( ulDisplacement );
+                if ( fOperand > kGridValueMinimum && fOperand < kGridValueMaximum )
+                {
+                    probe.fValue = fOperand;
+                    probe.bFromOperand = true;
+                    return probe;
+                }
+            }
+        }
+        if ( IsReadableRangeAcrossRegions( reinterpret_cast<const void *>( ulGlobalAddress ), sizeof( float ) ) )
+        {
+            const float fGlobal = *reinterpret_cast<const float *>( ulGlobalAddress );
+            if ( fGlobal > kGridValueMinimum && fGlobal < kGridValueMaximum )
+            {
+                probe.fValue = fGlobal;
+                probe.bFromGlobal = true;
+            }
+        }
+        return probe;
+    }
+
+    const char *ProbeSource( const SGridProbe &probe )
+    {
+        if ( probe.bFromOperand )
+            return "operand";
+        return probe.bFromGlobal ? "global" : "default";
+    }
+
+    struct SMapGrid
+    {
+        float fWorldSectorSizeInverse;
+        float fWorldSectorHalfCount;
+        float fLodSectorSizeInverse;
+        float fLodSectorHalfCount;
+    };
+
+    constexpr SMapGrid kShippedMapGrid = { 0.02f, 60.0f, 0.005f, 15.0f };
+
+    // Fallback only: world and LOD scaling are separate adjuster decisions, and the game sectors its lists by the LOD one.
+    constexpr float kLodSectorRatio = 4.0f;
+
+    // GetLodPtrList indexes a literal 30 by 30 array with no clamp, so a wider grid cant be read back.
+    constexpr int kLodSectorGridSize = 30;
+
+    // Time, not call count: a frame issues hundreds of calls, so a counted budget would shut this window in frame 1.
+    constexpr DWORD kMapGridResolveMilliseconds = 5000;
+
+    // Frequent enough to adopt a repoint quickly, sparse enough to cost a few dozen probes rather than one per call.
+    constexpr DWORD kMapGridReprobeMilliseconds = 250;
+
+    // Roles come from each site's instruction, not the values: a live LOD operand wins over the 4 to 1 ratio.
+    SMapGrid ResolveMapGrid( char *pNote, size_t uiNoteSize, bool *pbRepointed )
+    {
+        const SGridProbe worldInverse = ProbeGridFloat( 0x554DED, 0x858B38, kShippedMapGrid.fWorldSectorSizeInverse );
+        const SGridProbe worldHalf = ProbeGridFloat( 0x554DFF, 0x858B34, kShippedMapGrid.fWorldSectorHalfCount );
+        const SGridProbe lodInverse = ProbeGridFloat( 0x534870, 0x858B4C, kShippedMapGrid.fLodSectorSizeInverse );
+        const SGridProbe lodHalf = ProbeGridFloat( 0x534876, 0x858B48, kShippedMapGrid.fLodSectorHalfCount );
+
+        SMapGrid grid = kShippedMapGrid;
+        const char *pVerdict = "kept the shipped grid";
+        if ( worldInverse.fValue > kGridValueMinimum && worldHalf.fValue > kGridValueMinimum )
+        {
+            grid.fWorldSectorSizeInverse = worldInverse.fValue;
+            grid.fWorldSectorHalfCount = worldHalf.fValue;
+
+            // The 4 to 1 ratio is the fallback for a LOD operand that couldnt be read, not a rule that overrides one.
+            const float fRatioInverse = worldInverse.fValue / kLodSectorRatio;
+            const float fRatioHalf = worldHalf.fValue / kLodSectorRatio;
+            const bool bLodInverseLive = lodInverse.bFromOperand && lodInverse.fValue > kGridValueMinimum;
+            const bool bLodHalfLive = lodHalf.bFromOperand && lodHalf.fValue > kGridValueMinimum;
+
+            grid.fLodSectorSizeInverse = bLodInverseLive ? lodInverse.fValue : fRatioInverse;
+            grid.fLodSectorHalfCount = bLodHalfLive ? lodHalf.fValue : fRatioHalf;
+
+            if ( bLodInverseLive && bLodHalfLive )
+                pVerdict = "both lod operands are live";
+            else if ( bLodInverseLive )
+                pVerdict = "lod inverse is live and the lod half count was derived from the world pair";
+            else if ( bLodHalfLive )
+                pVerdict = "lod half count is live and the lod inverse was derived from the world pair";
+            else
+                pVerdict = "lod operands unavailable, derived from the world pair by the four to one ratio";
+        }
+        if ( pNote != nullptr && uiNoteSize != 0 )
+        {
+            _snprintf_s( pNote, uiNoteSize, _TRUNCATE,
+                         "world %.5f/%s %.2f/%s lod %.5f/%s %.2f/%s, %s",
+                         worldInverse.fValue, ProbeSource( worldInverse ),
+                         worldHalf.fValue, ProbeSource( worldHalf ),
+                         lodInverse.fValue, ProbeSource( lodInverse ),
+                         lodHalf.fValue, ProbeSource( lodHalf ),
+                         pVerdict );
+        }
+        if ( pbRepointed != nullptr )
+            *pbRepointed = worldInverse.bRepointed;
+        return grid;
+    }
+
+    // Resolved on first use, as the adjuster may patch after load; final once repointed or the settle window closes.
+    const SMapGrid &MapGrid()
+    {
+        static SMapGrid s_grid = kShippedMapGrid;
+        static DWORD s_ulDeadline = 0;
+        static DWORD s_ulNextProbe = 0;
+        static bool s_bResolved = false;
+        // Held so the announce below can be retried after the resolve has run, which happens once.
+        static char s_szResolvedNote[LATCHED_NOTE_TEXT_LENGTH]{};
+        static bool s_bAnnounced = false;
+        if ( !s_bResolved )
+        {
+            const DWORD ulNow = GetTickCount( );
+            if ( s_ulDeadline == 0 )
+                s_ulDeadline = ulNow + kMapGridResolveMilliseconds;
+            // Throttled; the deadline is tested after the probe, so one landing past it still resolves then.
+            if ( s_ulNextProbe == 0 || static_cast<int>( ulNow - s_ulNextProbe ) >= 0 )
+            {
+                s_ulNextProbe = ulNow + kMapGridReprobeMilliseconds;
+                char szNote[LATCHED_NOTE_TEXT_LENGTH];
+                bool bRepointed = false;
+                const SMapGrid candidate = ResolveMapGrid( szNote, sizeof( szNote ), &bRepointed );
+                if ( bRepointed || static_cast<int>( ulNow - s_ulDeadline ) >= 0 )
+                {
+                    s_grid = candidate;
+                    _snprintf_s( s_szResolvedNote, sizeof( s_szResolvedNote ), _TRUNCATE, "%s", szNote );
+                    s_bResolved = true;
+                    s_bAnnounced = LatchPatchNote( ELatchedNoteSlot::MapGrid, "Map grid", s_szResolvedNote );
+                }
+            }
+        }
+        // Retried: the resolve above never runs again, so a refused latch would lose the only line naming the grid.
+        if ( s_bResolved && !s_bAnnounced )
+            s_bAnnounced = LatchPatchNote( ELatchedNoteSlot::MapGrid, "Map grid", s_szResolvedNote );
+        return s_grid;
+    }
+
+    inline float WorldSectorSize() { return 1.0f / MapGrid().fWorldSectorSizeInverse; }
+    inline float LodSectorSize() { return 1.0f / MapGrid().fLodSectorSizeInverse; }
+
+    // GetSector clamps and GetRepeatSector wraps modulo its own grid, so a wider count is no memory safety bound.
+    inline int WorldSectorCount() { return static_cast<int>( MapGrid().fWorldSectorHalfCount * 2.0f ); }
+    inline int LodSectorCount()
+    {
+        const int nLiveCount = static_cast<int>( MapGrid().fLodSectorHalfCount * 2.0f );
+        if ( nLiveCount <= kLodSectorGridSize )
+            return nLiveCount;
+        // Every index in the camera window lands past the last row, so the gather scans nothing with no other trace.
+        static bool s_bCapReported = false;
+        if ( !s_bCapReported )
+            s_bCapReported = LatchPatchNote( ELatchedNoteSlot::MapGrid, "LOD sector grid",
+                                             "live LOD sector grid is wider than the engine LOD pointer table, so the "
+                                             "shadow caster gather scans no sector" );
+        return kLodSectorGridSize;
+    }
+
+    inline float WorldSectorToMapCoord( int iSector )
+    {
+        const float fSize = WorldSectorSize();
+        return ( iSector - MapGrid().fWorldSectorHalfCount ) * fSize + fSize * 0.5f;
+    }
+    inline float LodSectorToMapCoord( int iSector )
+    {
+        const float fSize = LodSectorSize();
+        return ( iSector - MapGrid().fLodSectorHalfCount ) * fSize + fSize * 0.5f;
+    }
+
+    inline float MapCoordToWorldSector( float fCoord )
+    {
+        return fCoord * MapGrid().fWorldSectorSizeInverse + MapGrid().fWorldSectorHalfCount;
+    }
+    inline float MapCoordToLodSector( float fCoord )
+    {
+        return fCoord * MapGrid().fLodSectorSizeInverse + MapGrid().fLodSectorHalfCount;
+    }
+}
 
 // The game's low lod scale: ramp from camera height 80 to 250, ceiling 2.2. Area code 0 is the normal world.
 constexpr float kLowLodCameraHeightThreshold = 80.0f;
@@ -83,8 +279,37 @@ std::vector<CEntity*> CRendererRH::ms_aVisibleReflectionObjects{};
 #define CStreaming__ms_disableStreaming (*(unsigned char *)0x9654B0)
 //8E4CB8     ; CStreaming::ms_numModelsRequested
 #define CStreaming__ms_numPriorityRequests (*(int *)0x8E4CB8)
-//8E4CC0     ; CStreamingInfo CStreaming::ms_aInfoForModel
-#define CStreaming__ms_aInfoForModel ((CStreamingInfo *)0x8E4CC0)
+
+// A model limit adjuster moves CStreaming::ms_aInfoForModel off 0x8E4CC0 into its own heap and repoints what indexed
+// it, leaving this binding on unrelated memory. ms_pArrayBase follows that move, and lands after this module loads.
+static constexpr DWORD kStreamingTableReprobeMilliseconds = 250;
+
+CStreamingInfo *LiveStreamingInfoTable()
+{
+    // Only a confirmed live base is stored: caching the shipped address would settle the session before the move.
+    static CStreamingInfo *pTable = nullptr;
+    static DWORD ulNextProbe = 0;
+
+    if ( pTable != nullptr )
+        return pTable;
+
+    // One probe per interval or the scan loop pays a VirtualQuery per entity. The unset tick is tested first because
+    // while ulNextProbe is 0 the difference below is the raw tick, which reads negative past 2^31 ms and never probes.
+    const DWORD ulNow = GetTickCount( );
+    if ( ulNextProbe != 0 && static_cast<int>( ulNow - ulNextProbe ) < 0 )
+        return CStreaming::ms_aInfoForModel;
+    ulNextProbe = ulNow + kStreamingTableReprobeMilliseconds;
+
+    // One element, deliberately: sizing to the shipped count would refuse a table an adjuster made smaller.
+    CStreamingInfo *pLive = CStreamingInfo::ms_pArrayBase;
+    if ( pLive != nullptr && IsReadableRangeAcrossRegions( pLive, sizeof( CStreamingInfo ) ) )
+        pTable = pLive;
+
+    // The shipped table answers every caller so none indexes a null, and a failed probe records nothing, so it reruns.
+    return pTable != nullptr ? pTable : CStreaming::ms_aInfoForModel;
+}
+
+#define CStreaming__ms_aInfoForModel ( ::LiveStreamingInfoTable() )
 
 #define CRenderer__SetupEntityVisibility(a1,a2) ((int (__cdecl *)(CEntity *, float *))0x554230)(a1,a2)
 #define CRenderer__ProcessLodRenderLists() ((void (__cdecl *)())0x553770)() // CStreaming::RequestModel in ProcessLodRenderLists Loop 2
@@ -98,11 +323,8 @@ std::vector<CEntity*> CRendererRH::ms_aVisibleReflectionObjects{};
 //56E0D0     ; CVehicle *__cdecl FindPlayerVehicle(int playerNum, char includeRemote)
 //#define FindPlayerVehicle(playerNum, includeRemote) ((CVehicle* (__cdecl *)(int, bool))0x56E0D0)(playerNum,includeRemote)
 
-// Limit adjusters (e.g. "VisibleEntityPtrs = unlimited") move the visible entity/lod lists to a bigger buffer once
-// they pass 1000 entries and patch the list address used by CRenderer::AddEntityToRenderList, so read it from there
-// instead of assuming the original arrays.
-// Displacements inside the game's instructions, not loader symbols: a build whose bytes differ hands back an arbitrary
-// address. A base is adopted only when aligned, fully readable, in capacity, and with a readable first entry.
+// Limit adjusters ("VisibleEntityPtrs = unlimited") move these lists and patch the address AddEntityToRenderList
+// reads, so read it from there. It is an instruction displacement, not a symbol, so different bytes mean garbage.
 enum : unsigned
 {
     VISIBLE_ARRAY_EMPTY        = 1u << 0,
@@ -136,7 +358,11 @@ static unsigned ClassifyVisibleEntityArray( CEntity** pArray, SIZE_T elementCoun
     // From the capacity, not the range test below: an overrun reads the globals behind the array back as pointers.
     if ( elementCount > nCapacity )
         return VISIBLE_ARRAY_TOO_SMALL;
-    if ( !IsReadableRange( pArray, elementsToCheck * sizeof( CEntity * ) ) )
+    // The linked list is that list by identity, so a run crossing a region is still it. Any other base is a candidate
+    // only: one region ties its slots to one allocation, else a recycled one hands the passes another owner's pointers.
+    const bool bKnownBase = nCapacity != kAdoptedListCapacity;
+    if ( bKnownBase ? !IsReadableRangeAcrossRegions( pArray, elementsToCheck * sizeof( CEntity * ) )
+                    : !IsReadableRange( pArray, elementsToCheck * sizeof( CEntity * ) ) )
         return VISIBLE_ARRAY_NOT_READABLE;
     // First entry only. A recycled block passes every region test above while holding its next owner's data.
     if ( elementCount != 0 )
@@ -163,7 +389,7 @@ static bool ReportVisibleArrayRefusal( const char *pName, unsigned refusal, unsi
     else if ( refusal == VISIBLE_ARRAY_COUNT_WRAPS )
         pBecause = "the element count is long enough that its byte span wraps before it can be checked";
     else if ( refusal == VISIBLE_ARRAY_NOT_READABLE )
-        pBecause = "it does not sit in one committed readable region for the whole run the loop walks";
+        pBecause = "part of its run is not committed readable memory, or its slots are not all in one allocation";
     else if ( refusal == VISIBLE_ARRAY_TOO_SMALL )
         pBecause = "the count is past the entries this address was built to hold";
     else if ( refusal == VISIBLE_ARRAY_HEAD_JUNK )
@@ -182,6 +408,43 @@ static bool ReportVisibleArrayRefusal( const char *pName, unsigned refusal, unsi
         return false;
     ulReported |= refusal;
     return true;
+}
+
+// Only these 2 leave the base in doubt; the rest say it isnt the list, so a prefix walk would hand passes bad entries.
+static bool PrefixWalkEligible( unsigned ulRefusal )
+{
+    return ulRefusal == VISIBLE_ARRAY_NOT_READABLE || ulRefusal == VISIBLE_ARRAY_TOO_SMALL;
+}
+
+// How many leading entries are readable: a refused list costs the entries it cant hold rather than the whole frame.
+static SIZE_T ReadableEntryPrefix( CEntity** pArray, SIZE_T elementCount, SIZE_T nCapacity )
+{
+    if ( pArray == nullptr || elementCount == 0 )
+        return 0;
+    SIZE_T nLimit = elementCount;
+    if ( nCapacity != kAdoptedListCapacity && nLimit > nCapacity )
+        nLimit = nCapacity;
+    // The same distinction the classifier draws: a known base is the list by identity, an adopted one only within a region.
+    if ( nCapacity != kAdoptedListCapacity )
+    {
+        SIZE_T nReadable = 0;
+        while ( nReadable < nLimit && IsReadableRangeAcrossRegions( pArray + nReadable, sizeof( CEntity * ) ) )
+            ++nReadable;
+        return nReadable;
+    }
+    // Cut at the end of the first slot's region: a 4 byte slot never straddles one, so a per-slot test steps past it.
+    MEMORY_BASIC_INFORMATION headRegion{};
+    if ( !IsSingleCommittedRegion( pArray, sizeof( CEntity * ), headRegion ) )
+        return 0;
+    const SIZE_T nSlotsToRegionEnd =
+        ( reinterpret_cast<UINT_PTR>( headRegion.BaseAddress ) + headRegion.RegionSize -
+          reinterpret_cast<UINT_PTR>( pArray ) ) / sizeof( CEntity * );
+    if ( nLimit > nSlotsToRegionEnd )
+        nLimit = nSlotsToRegionEnd;
+    SIZE_T nReadable = 0;
+    while ( nReadable < nLimit && IsReadableRange( pArray + nReadable, sizeof( CEntity * ) ) )
+        ++nReadable;
+    return nReadable;
 }
 
 void CRendererRH::UpdateVisibleListPointers()
@@ -214,8 +477,10 @@ void CRendererRH::UpdateVisibleListPointers()
         if ( ulEntityKeptRefusal == 0 )
             g_nVisibleEntityWalk = ms_nNoOfVisibleEntities;
         else if ( ulEntityKeptRefusal == VISIBLE_ARRAY_TOO_SMALL &&
-                  IsReadableRange( ms_aVisibleEntityPtrs, nKeptCapacity * sizeof( CEntity * ) ) )
+                  IsReadableRangeAcrossRegions( ms_aVisibleEntityPtrs, nKeptCapacity * sizeof( CEntity * ) ) )
             g_nVisibleEntityWalk = nKeptCapacity;
+        else if ( PrefixWalkEligible( ulEntityKeptRefusal ) )
+            g_nVisibleEntityWalk = ReadableEntryPrefix( ms_aVisibleEntityPtrs, ms_nNoOfVisibleEntities, nKeptCapacity );
         else
             g_nVisibleEntityWalk = 0;
     }
@@ -238,8 +503,10 @@ void CRendererRH::UpdateVisibleListPointers()
         if ( ulLodKeptRefusal == 0 )
             g_nVisibleLodWalk = ms_nNoOfVisibleLods;
         else if ( ulLodKeptRefusal == VISIBLE_ARRAY_TOO_SMALL &&
-                  IsReadableRange( ms_aVisibleLodPtrs, nLodKeptCapacity * sizeof( CEntity * ) ) )
+                  IsReadableRangeAcrossRegions( ms_aVisibleLodPtrs, nLodKeptCapacity * sizeof( CEntity * ) ) )
             g_nVisibleLodWalk = nLodKeptCapacity;
+        else if ( PrefixWalkEligible( ulLodKeptRefusal ) )
+            g_nVisibleLodWalk = ReadableEntryPrefix( ms_aVisibleLodPtrs, ms_nNoOfVisibleLods, nLodKeptCapacity );
         else
             g_nVisibleLodWalk = 0;
     }
@@ -458,6 +725,30 @@ void CRendererRH::ConstructRenderList()
     UpdateVisibleListPointers();
 
     CStreaming::StartRenderEntities();
+
+    // One report per process: a walk that found entries with nothing on screen faults the draw, finding none faults the scan.
+    static bool     s_bVisibleWalkReported = false;
+    static unsigned s_ulVisibleWalkFrames = 0;
+    constexpr unsigned kVisibleWalkSettleFrames = 120;
+    constexpr unsigned kVisibleWalkSampleFrames = 600;
+    if ( !s_bVisibleWalkReported )
+    {
+        ++s_ulVisibleWalkFrames;
+        if ( s_ulVisibleWalkFrames >= kVisibleWalkSettleFrames &&
+             ( g_nVisibleEntityWalk > 0 || s_ulVisibleWalkFrames >= kVisibleWalkSampleFrames ) )
+        {
+            char szWalkNote[LATCHED_NOTE_TEXT_LENGTH];
+            _snprintf_s( szWalkNote, sizeof( szWalkNote ), _TRUNCATE,
+                         "frame %u: world list holds %u entries and walks %u, lod list holds %u entries and walks %u,"
+                         " camera %.2f %.2f %.2f",
+                         s_ulVisibleWalkFrames, static_cast<unsigned>( ms_nNoOfVisibleEntities ),
+                         static_cast<unsigned>( g_nVisibleEntityWalk ),
+                         static_cast<unsigned>( ms_nNoOfVisibleLods ),
+                         static_cast<unsigned>( g_nVisibleLodWalk ),
+                         ms_vecCameraPosition.x, ms_vecCameraPosition.y, ms_vecCameraPosition.z );
+            s_bVisibleWalkReported = LatchPatchNote( ELatchedNoteSlot::WorldWalk, "Visible list", szWalkNote );
+        }
+    }
 }
 
 void CRendererRH::RenderFadingInEntities()
@@ -1061,17 +1352,15 @@ void CRendererRH::ScanSectorList( int x, int y )
     //return;
 
     bool loadIfRequired = false;
-    // GetSector clamps the index into the grid and GetRepeatSector wraps it, so neither can read
-    // past its table. An index outside the grid still names a sector, just not its own, so the
-    // walk is limited to in-grid indices.
-    if ( x < 0 || y < 0 || x >= kSectorGridSize || y >= kSectorGridSize )
+    // Off-grid indices alias onto another sector rather than reading past a table, but the walk stays in grid.
+    if ( x < 0 || y < 0 || x >= WorldSectorCount() || y >= WorldSectorCount() )
         return;
     CSector*	  sector = GetSector( x, y );
     CRepeatSector* repeatSector = GetRepeatSector( x, y );
-    // Calculate sector world space position, there are 120 sectors with size of 50 units 
+    // Calculate sector world space position on the live grid
     // TODO: move it out of this method
-    float sectorPosX = ( x - 60 ) * 50.0f + 25.0f;
-    float sectorPosY = ( y - 60 ) * 50.0f + 25.0f;
+    float sectorPosX = WorldSectorToMapCoord( x );
+    float sectorPosY = WorldSectorToMapCoord( y );
 
     // Calculate distance to camera
     float camDistX = sectorPosX - ms_vecCameraPosition.x;
@@ -1129,7 +1418,7 @@ void CRendererRH::ScanPtrList( CPtrList* ptrList, bool loadIfRequired )
             if ( CStreaming::ms_disableStreaming || !entity->GetIsOnScreen() || ms_bInTheSky )
                 break;
             // if model is loaded and loading priority is 0 or there is no priority requests
-            if ( ( CStreaming::ms_aInfoForModel[modelID].m_nLoadState == eStreamingLoadState::LOADSTATE_LOADED )
+            if ( ( CStreaming__ms_aInfoForModel[modelID].m_nLoadState == eStreamingLoadState::LOADSTATE_LOADED )
                  &&
                  ( loadIfRequired || m_loadingPriority == 0 || CStreaming::ms_numPriorityRequests < 1 ) )
             {
@@ -1266,12 +1555,12 @@ void CRendererRH::ScanBigBuildingList( int x, int y )
     //CRenderer__ScanBigBuildingList(x, y);
     //return;
     bool loadIfRequired = false;
-    if ( x < 0 || y < 0 || x >= 30 || y >= 30 )
+    if ( x < 0 || y < 0 || x >= LodSectorCount() || y >= LodSectorCount() )
         return;
 
     auto lodPtrList = GetLodPtrList( x, y );
-    auto camDistX = ( x - 15 ) * 200.0f + 100.0f - ms_vecCameraPosition.x;
-    auto camDistY = ( y - 15 ) * 200.0f + 100.0f - ms_vecCameraPosition.y;
+    auto camDistX = LodSectorToMapCoord( x ) - ms_vecCameraPosition.x;
+    auto camDistY = LodSectorToMapCoord( y ) - ms_vecCameraPosition.y;
     if ( camDistX * camDistX + camDistY * camDistY < 80000.0f
          || fabs( CGeneral::LimitRadianAngle( atan2( -camDistX, camDistY ) - ms_fCameraHeading ) ) <= 0.7f )
     {
@@ -1338,17 +1627,20 @@ void CRendererRH::ScanBigBuildingsForShadowCasters()
     static std::unordered_set<CEntity *> seen;
     seen.clear();
     const int lodSectorRange = 3; // 200 m sectors: about 700 m around the camera
-    const int camSectorX = (int)floorf( ms_vecCameraPosition.x / 200.0f + 15.0f );
-    const int camSectorY = (int)floorf( ms_vecCameraPosition.y / 200.0f + 15.0f );
+    // Exact division rather than MapCoordToLodSector's reciprocal form, so the index doesnt depend on how that rounds.
+    const float fLodSectorSize = LodSectorSize( );
+    const float fLodSectorHalfCount = MapGrid( ).fLodSectorHalfCount;
+    const int camSectorX = (int)floorf( ms_vecCameraPosition.x / fLodSectorSize + fLodSectorHalfCount );
+    const int camSectorY = (int)floorf( ms_vecCameraPosition.y / fLodSectorSize + fLodSectorHalfCount );
     for ( int x = camSectorX - lodSectorRange; x <= camSectorX + lodSectorRange; x++ )
     {
         for ( int y = camSectorY - lodSectorRange; y <= camSectorY + lodSectorRange; y++ )
         {
-            if ( x < 0 || y < 0 || x >= 30 || y >= 30 )
+            if ( x < 0 || y < 0 || x >= LodSectorCount() || y >= LodSectorCount() )
                 continue;
-            const float minX = ( x - 15 ) * 200.0f;
-            const float minY = ( y - 15 ) * 200.0f;
-            RW::BBox sectorBBox = { { minX, minY, -3000 }, { minX + 200.0f, minY + 200.0f, 3000 } };
+            const float minX = LodSectorToMapCoord( x ) - LodSectorSize() * 0.5f;
+            const float minY = LodSectorToMapCoord( y ) - LodSectorSize() * 0.5f;
+            RW::BBox sectorBBox = { { minX, minY, -3000 }, { minX + LodSectorSize(), minY + LodSectorSize(), 3000 } };
             bool isInsideLightBBox = false;
             for ( int i = 0; i < gShadowSettings.ShadowCascadeCount && !isInsideLightBBox; i++ )
                 isInsideLightBBox = IsAABBInsideBoundingVolume( ms_aShadowCasterBoundingPlanes[i], 5, sectorBBox );
@@ -1363,9 +1655,6 @@ void CRendererRH::ScanBigBuildingsForShadowCasters()
                     continue;
                 if ( !CanEntityCastShadow( entity ) )
                     continue;
-                // depth already computed in candidates above
-                // depth loop removed
-                // depth increment removed
                 int depth = 0;
                 for ( const CEntity *lod = entity->m_pLod; lod != nullptr && depth < 16; lod = lod->m_pLod )
                     ++depth;
@@ -1374,13 +1663,7 @@ void CRendererRH::ScanBigBuildingsForShadowCasters()
         }
     }
 
-    // depth precomputed per candidate above
-        // depth already computed in candidates above
-        // depth loop removed
-        // depth increment removed
-        /* unused lambda removed:
-    };
-    */ std::stable_sort( candidates.begin(), candidates.end(),
+    std::stable_sort( candidates.begin(), candidates.end(),
                       []( const std::pair<CEntity *, int> &a, const std::pair<CEntity *, int> &b ) { return a.second > b.second; } );
 
     for ( const auto &cand : candidates )
@@ -1396,9 +1679,6 @@ void CRendererRH::ScanBigBuildingsForShadowCasters()
         }
         if ( !CanEntityCastShadow( resolvedTarget ) )
             continue;
-        // use resolvedTarget directly below
-        // target assigned above
-        // target assigned above
         if ( casters.count( entity ) != 0 || replacedLods.count( entity ) != 0 ||
              casters.count( resolvedTarget ) != 0 || replacedLods.count( resolvedTarget ) != 0 )
             continue;
@@ -1418,9 +1698,8 @@ void CRendererRH::ScanBigBuildingsForShadowCasters()
 
 void CRendererRH::ScanSectorListForReflections( int x, int y )
 {
-    // Same rule as ScanSectorList: an index outside the grid still names a sector, just not its
-    // own, so only in-grid indices are walked.
-    if ( x < 0 || y < 0 || x >= kSectorGridSize || y >= kSectorGridSize )
+    // Same rule as ScanSectorList: an off-grid index aliases onto another sector, so only in-grid ones are walked.
+    if ( x < 0 || y < 0 || x >= WorldSectorCount() || y >= WorldSectorCount() )
         return;
 
     CSector*      sector = GetSector( x, y );
@@ -1432,9 +1711,8 @@ void CRendererRH::ScanSectorListForReflections( int x, int y )
 
 void CRendererRH::ScanSectorListForShadowCasters( int x, int y )
 {
-    // Same rule as ScanSectorList: an index outside the grid still names a sector, just not its
-    // own, so it is dropped before either lookup.
-    if ( x < 0 || y < 0 || x >= kSectorGridSize || y >= kSectorGridSize )
+    // Same rule again: dropped before either lookup, because an off-grid index aliases onto another sector.
+    if ( x < 0 || y < 0 || x >= WorldSectorCount() || y >= WorldSectorCount() )
         return;
     CSector*	  sector = GetSector( x, y );
     // TODO: Add sector skip to improve performance
@@ -1804,8 +2082,8 @@ void CRendererRH::ScanWorld()
         for ( int i = 0; i < gShadowSettings.ShadowCascadeCount; i++ )
             CalculateShadowBoundingPlanes( i );
     }
-    int currentSectorX = (int)ceil( ( ms_vecCameraPosition.x - 25.0f ) / 50.0f + 60.0f );
-    int currentSectorY = (int)ceil( ( ms_vecCameraPosition.y - 25.0f ) / 50.0f + 60.0f );
+    int currentSectorX = (int)ceil( MapCoordToWorldSector( ms_vecCameraPosition.x - WorldSectorSize() * 0.5f ) );
+    int currentSectorY = (int)ceil( MapCoordToWorldSector( ms_vecCameraPosition.y - WorldSectorSize() * 0.5f ) );
     // TODO: Add reflections culling
     // Resets scan codes if it exceeds 2^16
     SetNextScanCode();
@@ -1824,30 +2102,31 @@ void CRendererRH::ScanWorld()
     SetNextScanCode();
     m_loadingPriority = 0;
     CVisibilityPlugins::InitAlphaEntityList();
+    // The scan works in grid units, so a frustum point already in world space converts back through the live grid.
     RwV2d sector[5];
-    sector[0].x = points[0].x * 0.02f + 60.0f;
-    sector[0].y = points[0].y * 0.02f + 60.0f;
-    sector[1].x = points[5].x * 0.02f + 60.0f;
-    sector[1].y = points[5].y * 0.02f + 60.0f;
-    sector[2].x = points[6].x * 0.02f + 60.0f;
-    sector[2].y = points[6].y * 0.02f + 60.0f;
-    sector[3].x = points[9].x * 0.02f + 60.0f;
-    sector[3].y = points[9].y * 0.02f + 60.0f;
-    sector[4].x = points[10].x * 0.02f + 60.0f;
-    sector[4].y = points[10].y * 0.02f + 60.0f;
+    sector[0].x = MapCoordToWorldSector( points[0].x );
+    sector[0].y = MapCoordToWorldSector( points[0].y );
+    sector[1].x = MapCoordToWorldSector( points[5].x );
+    sector[1].y = MapCoordToWorldSector( points[5].y );
+    sector[2].x = MapCoordToWorldSector( points[6].x );
+    sector[2].y = MapCoordToWorldSector( points[6].y );
+    sector[3].x = MapCoordToWorldSector( points[9].x );
+    sector[3].y = MapCoordToWorldSector( points[9].y );
+    sector[4].x = MapCoordToWorldSector( points[10].x );
+    sector[4].y = MapCoordToWorldSector( points[10].y );
 
     CWorldScan__ScanWorld( sector, 5, CRendererRH::ScanSectorList );
 
-    sector[0].x = points[0].x * 0.005f + 15.0f;
-    sector[0].y = points[0].y * 0.005f + 15.0f;
-    sector[1].x = points[1].x * 0.005f + 15.0f;
-    sector[1].y = points[1].y * 0.005f + 15.0f;
-    sector[2].x = points[2].x * 0.005f + 15.0f;
-    sector[2].y = points[2].y * 0.005f + 15.0f;
-    sector[3].x = points[3].x * 0.005f + 15.0f;
-    sector[3].y = points[3].y * 0.005f + 15.0f;
-    sector[4].x = points[4].x * 0.005f + 15.0f;
-    sector[4].y = points[4].y * 0.005f + 15.0f;
+    sector[0].x = MapCoordToLodSector( points[0].x );
+    sector[0].y = MapCoordToLodSector( points[0].y );
+    sector[1].x = MapCoordToLodSector( points[1].x );
+    sector[1].y = MapCoordToLodSector( points[1].y );
+    sector[2].x = MapCoordToLodSector( points[2].x );
+    sector[2].y = MapCoordToLodSector( points[2].y );
+    sector[3].x = MapCoordToLodSector( points[3].x );
+    sector[3].y = MapCoordToLodSector( points[3].y );
+    sector[4].x = MapCoordToLodSector( points[4].x );
+    sector[4].y = MapCoordToLodSector( points[4].y );
 
     CWorldScan__ScanWorld( sector, 5, CRendererRH::ScanBigBuildingList );
     // Scan for shadowcasters
@@ -1857,16 +2136,16 @@ void CRendererRH::ScanWorld()
     float maxX = ms_vecCameraPosition.x + farPlane / 2;
     float minY = ms_vecCameraPosition.y - farPlane / 2;
     float maxY = ms_vecCameraPosition.y + farPlane / 2;
-    sector[0].x = points[13].x * 0.005f + 15.0f;
-    sector[0].y = points[13].y * 0.005f + 15.0f;
-    sector[1].x = points[1].x * 0.005f + 15.0f;
-    sector[1].y = points[1].y * 0.005f + 15.0f;
-    sector[2].x = points[2].x * 0.005f + 15.0f;
-    sector[2].y = points[2].y * 0.005f + 15.0f;
-    sector[3].x = points[3].x * 0.005f + 15.0f;
-    sector[3].y = points[3].y * 0.005f + 15.0f;
-    sector[4].x = points[4].x * 0.005f + 15.0f;
-    sector[4].y = points[4].y * 0.005f + 15.0f;
+    sector[0].x = MapCoordToLodSector( points[13].x );
+    sector[0].y = MapCoordToLodSector( points[13].y );
+    sector[1].x = MapCoordToLodSector( points[1].x );
+    sector[1].y = MapCoordToLodSector( points[1].y );
+    sector[2].x = MapCoordToLodSector( points[2].x );
+    sector[2].y = MapCoordToLodSector( points[2].y );
+    sector[3].x = MapCoordToLodSector( points[3].x );
+    sector[3].y = MapCoordToLodSector( points[3].y );
+    sector[4].x = MapCoordToLodSector( points[4].x );
+    sector[4].y = MapCoordToLodSector( points[4].y );
 
     if ( !gShadowSettings.GetToggleField( "Enable" ) || CGame::currArea != 0 || ( CSAIdleHook::m_fShadowDNBalance >= 1.0 ) || !gShadowSettings.GetToggleField( "ScanShadowsBehindPlayer" ) )
         return;
@@ -1879,15 +2158,15 @@ void CRendererRH::ScanWorld()
     }*/
     for ( int x = -sectorCount; x < sectorCount + 1; x++ )
     {
-        float sectorPosX = ( ( currentSectorX + x ) - 60 ) * 50.0f + 25.0f;
-        float sectorBoundXMin = min( sectorPosX - 25.0f, sectorPosX + 25.0f );
-        float sectorBoundXMax = max( sectorPosX - 25.0f, sectorPosX + 25.0f );
+        float sectorPosX = WorldSectorToMapCoord( currentSectorX + x );
+        float sectorBoundXMin = min( sectorPosX - WorldSectorSize() * 0.5f, sectorPosX + WorldSectorSize() * 0.5f );
+        float sectorBoundXMax = max( sectorPosX - WorldSectorSize() * 0.5f, sectorPosX + WorldSectorSize() * 0.5f );
 
         for ( int y = -sectorCount; y < sectorCount + 1; y++ )
         {
-            float sectorPosY = ( ( currentSectorY + y ) - 60 ) * 50.0f + 25.0f;
-            float sectorBoundYMin = min( sectorPosY - 25.0f, sectorPosY + 25.0f );
-            float sectorBoundYMax = max( sectorPosY - 25.0f, sectorPosY + 25.0f );
+            float sectorPosY = WorldSectorToMapCoord( currentSectorY + y );
+            float sectorBoundYMin = min( sectorPosY - WorldSectorSize() * 0.5f, sectorPosY + WorldSectorSize() * 0.5f );
+            float sectorBoundYMax = max( sectorPosY - WorldSectorSize() * 0.5f, sectorPosY + WorldSectorSize() * 0.5f );
 
             RW::BBox	 sectorBBox = { { sectorBoundXMin , sectorBoundYMin, -3000 },
                                         { sectorBoundXMax , sectorBoundYMax, 3000 } };
@@ -2027,17 +2306,17 @@ void CRendererRH::CalculateShadowBoundingPlanes( int shadowCascade )
 
 void CRendererRH::ScanShadowsMT( const int& x, const int& cs_y )
 {
-    int currentSectorX = (int)ceil( ( ms_vecCameraPosition.x - 25.0f ) / 50.0f + 60.0f );
-    int currentSectorY = (int)ceil( ( ms_vecCameraPosition.y - 25.0f ) / 50.0f + 60.0f );
-    float sectorPosX = ( ( currentSectorX + x ) - 60 ) * 50.0f + 25.0f;
-    float sectorBoundXMin = min( sectorPosX - 25.0f, sectorPosX + 25.0f );
-    float sectorBoundXMax = max( sectorPosX - 25.0f, sectorPosX + 25.0f );
+    int currentSectorX = (int)ceil( MapCoordToWorldSector( ms_vecCameraPosition.x - WorldSectorSize() * 0.5f ) );
+    int currentSectorY = (int)ceil( MapCoordToWorldSector( ms_vecCameraPosition.y - WorldSectorSize() * 0.5f ) );
+    float sectorPosX = WorldSectorToMapCoord( currentSectorX + x );
+    float sectorBoundXMin = min( sectorPosX - WorldSectorSize() * 0.5f, sectorPosX + WorldSectorSize() * 0.5f );
+    float sectorBoundXMax = max( sectorPosX - WorldSectorSize() * 0.5f, sectorPosX + WorldSectorSize() * 0.5f );
     int sectorCount = gShadowSettings.GetUInt( "MaxSectorsAroundPlayer" );
     for ( int y = -sectorCount; y < sectorCount + 1; y++ )
     {
-        float sectorPosY = ( ( currentSectorY + y ) - 60 ) * 50.0f + 25.0f;
-        float sectorBoundYMin = min( sectorPosY - 25.0f, sectorPosY + 25.0f );
-        float sectorBoundYMax = max( sectorPosY - 25.0f, sectorPosY + 25.0f );
+        float sectorPosY = WorldSectorToMapCoord( currentSectorY + y );
+        float sectorBoundYMin = min( sectorPosY - WorldSectorSize() * 0.5f, sectorPosY + WorldSectorSize() * 0.5f );
+        float sectorBoundYMax = max( sectorPosY - WorldSectorSize() * 0.5f, sectorPosY + WorldSectorSize() * 0.5f );
 
         RW::BBox	 sectorBBox = { { sectorBoundXMin , sectorBoundYMin, -3000 },
         { sectorBoundXMax , sectorBoundYMax, 3000 } };

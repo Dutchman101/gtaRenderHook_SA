@@ -6,6 +6,7 @@
 #include "CustomSeabedPipeline.h"
 #include "D3DRenderer.h"
 #include "RwD3D1XEngine.h"
+#include "MemoryFuncs.h"
 
 #include <game_sa\CCamera.h>
 #include <game_sa\CGame.h>
@@ -56,6 +57,65 @@ void CWaterLevel::UpdateOutsideWorldBlockPointers()
 {
     m_BlocksToBeRenderedOutsideWorldX = *reinterpret_cast<SHORT**>( 0x6E6CF2 ); // mov [eax*2+m_BlocksToBeRenderedOutsideWorldX], si
     m_BlocksToBeRenderedOutsideWorldY = *reinterpret_cast<SHORT**>( 0x6E6CFA ); // mov [eax*2+m_BlocksToBeRenderedOutsideWorldY], di
+}
+
+namespace
+{
+    // Limit adjusters resize the water map, so the ring reads the live size: a stock origin draws the wrong stretch.
+    constexpr size_t kWaterMapSizeCompareSite = 0x6E7D0C; // cmp eax, 6000
+    constexpr unsigned int kStockWaterMapSize = 6000;
+    constexpr unsigned int kWaterBlockSize = 500;          // a 12000 map over 24 blocks per side, per the test-case adjuster. TODO: handle dynamically
+
+    struct SWaterGrid
+    {
+        unsigned int nMapSize = kStockWaterMapSize;
+        unsigned int nOrigin = kStockWaterMapSize / 2;
+        unsigned int nBlocksPerSide = kStockWaterMapSize / kWaterBlockSize;
+        unsigned int nOpcode = 0;
+        bool bLive = false;
+    };
+
+    const SWaterGrid &ResolveWaterGrid()
+    {
+        static SWaterGrid grid;
+        static bool bResolved = false;
+        static bool bAnnounced = false;
+        if ( !bResolved )
+        {
+            // Set first so a re-entry cannot rerun the probe; a .text read that fails cannot start working later.
+            bResolved = true;
+            const unsigned char *pSite = reinterpret_cast<const unsigned char*>( kWaterMapSizeCompareSite );
+            // cmp eax, imm32 is 3D <imm32>; only the immediate is patched, so the opcode still identifies this site.
+            if ( IsReadableRange( pSite, sizeof( unsigned char ) + sizeof( unsigned int ) ) )
+            {
+                grid.nOpcode = pSite[0];
+                if ( pSite[0] == 0x3D )
+                {
+                    unsigned int nMapSize = *reinterpret_cast<const unsigned int*>( pSite + 1 );
+                    // Block count is note-only; half this size is the origin. The range is wide so a real size isnt refused.
+                    const unsigned int nBlocksPerSide = nMapSize / kWaterBlockSize;
+                    if ( nMapSize >= 1000 && nMapSize <= 48000 )
+                    {
+                        grid.nMapSize = nMapSize;
+                        grid.nBlocksPerSide = nBlocksPerSide;
+                        grid.nOrigin = nMapSize / 2;
+                        grid.bLive = true;
+                    }
+                }
+            }
+        }
+        // LatchPatchNote holds the slot only while a note is pending, so a refused delivery is worth retrying.
+        if ( !bAnnounced )
+        {
+            char szNote[LATCHED_NOTE_TEXT_LENGTH];
+            _snprintf_s( szNote, sizeof( szNote ), _TRUNCATE,
+                "map %u opcode 0x%02X origin %u blocks per side %u %s",
+                grid.nMapSize, grid.nOpcode, grid.nOrigin, grid.nBlocksPerSide,
+                grid.bLive ? "live" : "kept the shipped grid" );
+            bAnnounced = LatchPatchNote( ELatchedNoteSlot::WaterGrid, "Water grid", szNote );
+        }
+        return grid;
+    }
 }
 
 void CWaterLevel::RenderWater()
@@ -148,6 +208,9 @@ void CWaterLevel::RenderWater()
     renderer->EndDebugEvent();
     // water rectangles
     renderer->BeginDebugEvent( L"Water quads outside" );
+    const int waterOrigin = static_cast<int>( ResolveWaterGrid().nOrigin );
+    // Signed, unlike its source: the block index is a SHORT, and a negative one times an unsigned wraps positive.
+    const int waterBlockSize = static_cast<int>( kWaterBlockSize );
     for ( UINT k = 0; k < m_NumBlocksOutsideWorldToBeRendered; ++k )
     {
         /*
@@ -160,7 +223,7 @@ void CWaterLevel::RenderWater()
         SHORT y = m_BlocksToBeRenderedOutsideWorldY[k];
 
         RenderWaterRectangle(
-            ( x * 500 - 3000 ), ( ( x + 1 ) * 500 - 3000 ), ( y * 500 - 3000 ), ( ( y + 1 ) * 500 - 3000 ),
+            ( x * waterBlockSize - waterOrigin ), ( ( x + 1 ) * waterBlockSize - waterOrigin ), ( y * waterBlockSize - waterOrigin ), ( ( y + 1 ) * waterBlockSize - waterOrigin ),
             { 0.0,	1.0,	0.0,	0,0,0 }, { 0.0,	1.0,	0.0,	0,0,0 },
             { 0.0,	1.0,	0.0,	0,0,0 }, { 0.0,	1.0,	0.0,	0,0,0 } );
 

@@ -93,7 +93,11 @@ enum class ELatchedNoteSlot : size_t
 {
     ArrayRefusal = 0,
     Streaming = 1,
-    Count = 2
+    MapGrid = 2,
+    WorldWalk = 3,
+    Pipeline = 4,
+    WaterGrid = 5,
+    Count = 6
 };
 
 constexpr size_t LATCHED_NOTE_SLOT_COUNT = static_cast<size_t>( ELatchedNoteSlot::Count );
@@ -148,7 +152,7 @@ inline void DeliverLatchedPatchNote()
         {
             char abandonedOperation[LATCHED_NOTE_OPERATION_LENGTH]{};
             char abandonedNote[LATCHED_NOTE_TEXT_LENGTH]{};
-            char composedNote[LATCHED_NOTE_TEXT_LENGTH + 96]{};
+            char composedNote[LATCHED_NOTE_TEXT_LENGTH]{};
             {
                 std::lock_guard<std::mutex> guard( LatchedNoteMutex() );
                 _snprintf_s( abandonedOperation, sizeof( abandonedOperation ), _TRUNCATE, "%s",
@@ -156,8 +160,9 @@ inline void DeliverLatchedPatchNote()
                 _snprintf_s( abandonedNote, sizeof( abandonedNote ), _TRUNCATE, "%s",
                              g_aLatchedNoteAbandonedText[nSlot] );
             }
+            // Classification leads: the sink truncates the tail, and one reading as delivered is worse than none.
             _snprintf_s( composedNote, sizeof( composedNote ), _TRUNCATE,
-                         "%s (dropped: the host refused every delivery attempt)", abandonedNote );
+                         "dropped, the host refused every delivery attempt: %s", abandonedNote );
             ReportPatchNote( abandonedOperation, composedNote );
         }
         // Unchecked first so a frame with nothing waiting costs one load and no lock.
@@ -290,6 +295,34 @@ inline bool IsCommittedRange( const void *address, SIZE_T size, EMemoryAccess ac
 inline bool IsReadableRange( const void *address, SIZE_T size )
 {
     return IsCommittedRange( address, size, EMemoryAccess::Readable );
+}
+
+// True when every byte of the range is committed, unguarded and readable, across the regions it crosses: the bytes
+// can be read, not what they mean. A site dereferencing pointers needs IsReadableRange, which ties slots to one region.
+inline bool IsReadableRangeAcrossRegions( const void *address, SIZE_T size )
+{
+    if ( address == nullptr || size == 0 )
+        return false;
+    const UINT_PTR start = reinterpret_cast<UINT_PTR>( address );
+    const UINT_PTR lastByte = start + ( size - 1 );
+    if ( lastByte < start )
+        return false;
+    UINT_PTR cursor = start;
+    while ( cursor <= lastByte )
+    {
+        MEMORY_BASIC_INFORMATION info{};
+        if ( VirtualQuery( reinterpret_cast<const void *>( cursor ), &info, sizeof( info ) ) == 0 )
+            return false;
+        if ( info.State != MEM_COMMIT || ( info.Protect & PAGE_GUARD ) != 0 || !IsReadableProtection( info.Protect ) )
+            return false;
+        const UINT_PTR regionEnd = reinterpret_cast<UINT_PTR>( info.BaseAddress ) + info.RegionSize;
+        if ( regionEnd <= cursor )
+            return false;
+        if ( regionEnd > lastByte )
+            return true;
+        cursor = regionEnd;
+    }
+    return true;
 }
 
 inline bool IsExecutableRange( const void *address, SIZE_T size )
