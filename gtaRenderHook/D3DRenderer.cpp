@@ -42,28 +42,26 @@ static UINT s_DesktopModeRestoreHeight = 0;
 
 // Carries the panel's own rate into the switch: a size-only switch leaves Windows on the mode default for that
 // size, usually 60 Hz, and the host reads the desktop rate back into its frame limiter.
-static DWORD DesktopRateForSize( const DEVMODEW& desktop, UINT modeWidth, UINT modeHeight )
+static DWORD DesktopRateForSize( UINT modeWidth, UINT modeHeight )
 {
-    // The rate in use is the ceiling: used when the size offers it, else the best rate below it. Under 2 is the driver default.
-    const bool bRateInUse = desktop.dmDisplayFrequency >= 2;
+    // The fastest rate the display offers at that size. Deliberately not capped by the rate already in use: a desktop
+    // sitting at 60 Hz composites at 60 however fast the swap chain asks to present, so a ceiling there reinstates the
+    // cap this exists to remove. A rate the display refuses is dropped by the caller, which then asks for the size on
+    // its own where the size differs, and reports the refusal where the size already matched.
     DWORD highestRate = 0;
-    bool bDesktopRateOffered = false;
-    // The DXGI list further down is rate filtered and cant describe this panel, so this asks the display itself.
+    // Asks the display itself rather than reusing a mode list, because this runs before the renderer enumerates one.
     DEVMODEW candidate{};
     candidate.dmSize = sizeof( candidate );
     for ( DWORD index = 0; EnumDisplaySettingsExW( nullptr, index, &candidate, 0 ); index++ )
     {
-        if ( candidate.dmPelsWidth != modeWidth || candidate.dmPelsHeight != modeHeight || candidate.dmDisplayFrequency < 2 )
-            continue;
-        if ( candidate.dmDisplayFrequency == desktop.dmDisplayFrequency )
-            bDesktopRateOffered = true;
-        if ( bRateInUse && candidate.dmDisplayFrequency > desktop.dmDisplayFrequency )
+        // An interlaced mode reports twice the field rate and is not what the panel presents at, so it is never the rate
+        // to carry. A driver that reports no flags leaves this false and every mode stays usable.
+        if ( candidate.dmPelsWidth != modeWidth || candidate.dmPelsHeight != modeHeight || candidate.dmDisplayFrequency < 2 ||
+             ( candidate.dmDisplayFlags & DM_INTERLACED ) != 0 )
             continue;
         if ( candidate.dmDisplayFrequency > highestRate )
             highestRate = candidate.dmDisplayFrequency;
     }
-    if ( bDesktopRateOffered )
-        return desktop.dmDisplayFrequency;
     return highestRate;
 }
 
@@ -71,8 +69,26 @@ static DWORD DesktopRateForSize( const DEVMODEW& desktop, UINT modeWidth, UINT m
 // window where it was, which is the behaviour that shipped before this existed.
 static void ApplyDesktopMode( UINT modeWidth, UINT modeHeight )
 {
+    // Every branch that declines reports once, because a silent one reads in the log exactly like a run where this was
+    // never called, and the two need opposite answers. One shot per process keeps a per-reset repeat out of the log.
+    static bool s_bRefusalReported = false;
     if ( s_bDesktopModeSwitched || modeWidth == 0 || modeHeight == 0 )
+    {
+        if ( !s_bRefusalReported )
+        {
+            char message[224];
+            if ( s_bDesktopModeSwitched )
+                snprintf( message, sizeof( message ),
+                          "Desktop mode check skipped: a switch to %ux%u was already applied in this session.", modeWidth, modeHeight );
+            else
+                snprintf( message, sizeof( message ),
+                          "Desktop mode check skipped: the mode the window will use reports no size, so there is nothing to match "
+                          "against the display." );
+            g_pDebug->printRecord( message );
+            s_bRefusalReported = true;
+        }
         return;
+    }
 
     DEVMODEW current{};
     current.dmSize = sizeof( current );
@@ -85,14 +101,33 @@ static void ApplyDesktopMode( UINT modeWidth, UINT modeHeight )
         return;
     }
 
-    // Already the size the window will be, so there is nothing to cover and nothing to restore.
-    if ( current.dmPelsWidth == modeWidth && current.dmPelsHeight == modeHeight )
+    // Read before the size test below, not after it: a desktop already at the size the window will be still presents at
+    // whatever rate it is running at, and every present waits for that rate. A matched size is therefore not a reason to
+    // skip the carry, and testing the size first skipped it for every desktop that already matched the game.
+    const DWORD wantedRate = DesktopRateForSize( modeWidth, modeHeight );
+
+    // A matched size is only nothing to do when the rate already reaches the fastest the display offers at that size.
+    const bool bSizeMatches = current.dmPelsWidth == modeWidth && current.dmPelsHeight == modeHeight;
+    if ( bSizeMatches && ( wantedRate == 0 || current.dmDisplayFrequency >= wantedRate ) )
+    {
+        // Reported rather than returned on: this is the one outcome a reader cannot tell apart from the function never
+        // running, and it is the outcome that decides whether the panel is the frame ceiling.
+        char message[224];
+        if ( wantedRate == 0 )
+            snprintf( message, sizeof( message ),
+                      "Desktop mode left alone: the desktop is already %ux%u and the display reports no rate for that size, so "
+                      "there is no faster one to carry.", modeWidth, modeHeight );
+        else
+            snprintf( message, sizeof( message ),
+                      "Desktop mode left alone: the desktop is already %ux%u at %lu Hz, which reaches the %lu Hz the display "
+                      "offers at that size.", modeWidth, modeHeight, current.dmDisplayFrequency, wantedRate );
+        g_pDebug->printRecord( message );
         return;
+    }
 
     DEVMODEW wanted = current;
     wanted.dmPelsWidth = modeWidth;
     wanted.dmPelsHeight = modeHeight;
-    const DWORD wantedRate = DesktopRateForSize( current, modeWidth, modeHeight );
     wanted.dmDisplayFrequency = wantedRate;
     wanted.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | ( wantedRate != 0 ? DM_DISPLAYFREQUENCY : 0 );
     // The read does not carry driver private data, so the record restored later must not claim any.
@@ -101,8 +136,9 @@ static void ApplyDesktopMode( UINT modeWidth, UINT modeHeight )
     // CDS_FULLSCREEN is what makes the switch temporary, and a session that dies never reaches RestoreDesktopMode.
     LONG result = ChangeDisplaySettingsExW( nullptr, &wanted, nullptr, CDS_FULLSCREEN, nullptr );
     // The size is what has to cover the window, so a refused rate is dropped and the size is asked for again alone.
+    // Only when the size differs: a matched size leaves nothing to ask for alone, because the rate was the whole switch.
     const bool bRateRefused = result != DISP_CHANGE_SUCCESSFUL && wantedRate != 0;
-    if ( bRateRefused )
+    if ( bRateRefused && !bSizeMatches )
     {
         wanted.dmDisplayFrequency = 0;
         wanted.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
@@ -146,7 +182,14 @@ static void ApplyDesktopMode( UINT modeWidth, UINT modeHeight )
     }
     else
     {
-        snprintf( message, sizeof( message ), "Desktop mode left alone: the switch to %ux%u was refused with %ld.", modeWidth, modeHeight, result );
+        // Named by what was actually asked for: with a matched size the switch was the rate alone, and reporting a size
+        // switch there would describe a change that was never requested.
+        if ( bSizeMatches )
+            snprintf( message, sizeof( message ), "Desktop mode left alone: the rate change to %lu Hz at %ux%u was refused with %ld.",
+                      wantedRate, modeWidth, modeHeight, result );
+        else
+            snprintf( message, sizeof( message ), "Desktop mode left alone: the switch to %ux%u was refused with %ld.", modeWidth, modeHeight,
+                      result );
         g_pDebug->printError( message );
     }
 }
@@ -285,17 +328,10 @@ CD3DRenderer::CD3DRenderer( HWND& window )
         return a.RefreshRate.Numerator < b.RefreshRate.Numerator;
     } );
 
-    // At 60 Hz: the fastest a swap chain presents at here.
-    std::vector<DXGI_MODE_DESC> preferredModes;
-    for ( const DXGI_MODE_DESC& mode : modeDescriptions )
-    {
-        if ( mode.RefreshRate.Numerator <= 60 )
-            preferredModes.push_back( mode );
-    }
-    if ( !preferredModes.empty() )
-        modeDescriptions.swap( preferredModes );
+    // Every reported rate is kept. Discarding the modes above 60 left the desktop rate and every selectable mode at 60
+    // or below, so a panel running faster was recorded as 60 and presented at 60 with no way to ask for more.
 
-    // No current rate in the output description, so the highest left at the desktop size is taken after the filter.
+    // No current rate in the output description, so the highest reported at the desktop size stands in for it.
     if ( m_desktopMode.Width != 0 && m_desktopMode.Height != 0 )
     {
         UINT desktopHz = 0;
@@ -435,21 +471,48 @@ bool CD3DRenderer::InitDevice()
 
         if ( storedWidth > 0 && storedHeight > 0 )
         {
+            // The host offers no rate anywhere in its settings, so a stored rate records what an earlier build picked
+            // rather than a choice made by the player. The fastest rate at the stored size is taken and the stored value
+            // is only reported, never used to pick.
+            UINT bestRate = 0;
             for ( UINT i = 0; i < m_vAdapterModes.size(); i++ )
             {
                 const DXGI_MODE_DESC& mode = m_vAdapterModes[i];
-                if ( static_cast<int>( mode.Width ) == storedWidth && static_cast<int>( mode.Height ) == storedHeight )
-                {
-                    restoreIndex = i;
-                    bRestored = true;
-                    restoreSource = "the previous session";
-                    if ( storedRefresh > 0 && static_cast<int>( mode.RefreshRate.Numerator ) == storedRefresh )
-                        break;
-                }
+                if ( static_cast<int>( mode.Width ) != storedWidth || static_cast<int>( mode.Height ) != storedHeight )
+                    continue;
+                if ( bRestored && mode.RefreshRate.Numerator <= bestRate )
+                    continue;
+                bestRate = mode.RefreshRate.Numerator;
+                restoreIndex = i;
+                bRestored = true;
+                restoreSource = "the previous session, at the fastest rate it offered";
             }
         }
 
         const UINT hostModeIndex = *reinterpret_cast<const DWORD*>( 0xBA681C );
+
+        // Modes of one size differ only by rate, and the summary line below reports the size and index but never the
+        // rate, so a session pinned to the wrong rate is indistinguishable from a correct one. Recorded while it is known,
+        // and recorded with no stored size too, because the host index is what decides the mode when nothing is stored.
+        char modeRecord[224];
+        snprintf( modeRecord, sizeof( modeRecord ),
+                  "Display mode record: desktop %ux%u at %u Hz, stored %dx%d at %d Hz, host index %u, %u modes listed.",
+                  m_desktopMode.Width, m_desktopMode.Height, m_desktopMode.RefreshRate.Numerator, storedWidth, storedHeight,
+                  storedRefresh, hostModeIndex, static_cast<unsigned>( m_vAdapterModes.size() ) );
+        g_pDebug->printRecord( modeRecord );
+        if ( storedWidth > 0 && storedHeight > 0 )
+        {
+            for ( UINT i = 0; i < m_vAdapterModes.size(); i++ )
+            {
+                const DXGI_MODE_DESC& candidate = m_vAdapterModes[i];
+                if ( static_cast<int>( candidate.Width ) != storedWidth || static_cast<int>( candidate.Height ) != storedHeight )
+                    continue;
+                snprintf( modeRecord, sizeof( modeRecord ), "Display mode candidate [%u] %ux%u at %u Hz.", i, candidate.Width,
+                          candidate.Height, candidate.RefreshRate.Numerator );
+                g_pDebug->printRecord( modeRecord );
+            }
+        }
+
         if ( !bRestored && hostModeIndex > 0 && hostModeIndex < m_vAdapterModes.size() )
         {
             restoreIndex = hostModeIndex;

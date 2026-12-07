@@ -192,7 +192,9 @@ public:
         // Display mode the host last asked for, so the next launch can restore it. Zero size means none recorded.
         m_aFields["ModeWidth"] = new IntSField( "ModeWidth", true, false, false, m_sName, 0, 0, 16384 );
         m_aFields["ModeHeight"] = new IntSField( "ModeHeight", true, false, false, m_sName, 0, 0, 16384 );
-        m_aFields["ModeRefresh"] = new IntSField( "ModeRefresh", true, false, false, m_sName, 0, 0, 240 );
+        // Max is above any panel rate, not the rate a common panel offers: a clamped value would record a rate the mode
+        // does not run at and would never compare equal to the rate the host reported.
+        m_aFields["ModeRefresh"] = new IntSField( "ModeRefresh", true, false, false, m_sName, 0, 0, 1000 );
         Reset();
     }
     virtual void Reset() override;
