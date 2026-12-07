@@ -25,6 +25,11 @@ public:
     static int  GetBestRefreshRate( int width, int height, int depth );
 
     /*
+        Answers whether the mode the game put up is exclusive, standing in for the game's own reader.
+    */
+    static bool IsVideoModeExclusive();
+
+    /*
         Original rw raster destructor.
         TODO: Probably should be moved to CRwGameHooks
     */

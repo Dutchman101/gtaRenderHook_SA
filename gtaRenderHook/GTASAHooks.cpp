@@ -8,6 +8,7 @@
 #include "SAIdleHook.h"
 #include "RwD3D1XEngine.h"
 #include "D3DRenderer.h"
+#include "MtaBridge.h"
 #include "D3D1XStateManager.h"
 #include <game_sa\CRadar.h>
 #include <game_sa\CHud.h>
@@ -45,6 +46,10 @@ void CGTASAHooks::Patch()
     RedirectJump( 0x730A00, ShutdownD3DCacheSystem );
 
     RedirectJump( 0x7460A0, GetBestRefreshRate );
+
+    // 0xA1 covers the leading mov eax, ds:[0x8D6220] whole, so the jump re-executes nothing.
+    if ( CMtaBridge::IsManagedHost() )
+        RedirectJump( 0x745CA0, IsVideoModeExclusive, nullptr, nullptr, true, nullptr, 0xA1 );
 
     RedirectJump( 0x7000E0, AddLight );
     InstallCall( 0x6E27E6, AddLightNoSpot );// fix for original car spotlights
@@ -140,6 +145,12 @@ void CGTASAHooks::ShutdownD3DCacheSystem()
 int CGTASAHooks::GetBestRefreshRate( int width, int height, int depth )
 {
     return -1;
+}
+
+// 0x745CA0 gates mouse capture. A host always presents, so true here; singleplayer would trap the pointer.
+bool CGTASAHooks::IsVideoModeExclusive()
+{
+    return true;
 }
 
 void* CGTASAHooks::RwD3D11RasterDestructor( void* raster, RwInt32 offset, RwInt32 size )

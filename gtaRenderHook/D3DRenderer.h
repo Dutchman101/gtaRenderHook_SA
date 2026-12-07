@@ -43,6 +43,8 @@ public:
        Shows image on the screen
      */
     void Present( bool VSync );
+    // Records the host's mode each frame so a boot echo can be told from a request.
+    void ObserveHostMode();
     /*!
        Draws indexed primitive.
      */
@@ -75,28 +77,30 @@ public:
        Returns selected adapter mode id.
      */
     UINT					getCurrentAdapterMode() { return m_uiCurrentAdapterMode; }
+    // True once the mode the next device renders at is decided.
+    static bool				isModeDecided() { return s_bModeDecided; }
     /*!
        Changes selected adapter id.
      */
     void					setCurrentAdapter( UINT n ) { if ( n < getAdapterCount() ) m_uiCurrentAdapter = n; }
-    /*!
-       Changes selected adapter mode id.
-       False when the index is past the end, so a rejected selection is not read back as if it had applied.
-     */
+    // False past the end. Decides the mode only when a device exists: the game applies boot mode first.
     bool					setCurrentAdapterMode( UINT n )
     {
         if ( n >= getAdapterModeCount() )
             return false;
         m_uiCurrentAdapterMode = n;
+        if ( m_pd3dDevice != nullptr )
+        {
+            s_bModeDecided = true;
+            s_bModeDecidedByRestore = false;
+        }
         return true;
     }
     /*!
        Returns avaliable adapter mode count.
      */
     UINT					getAdapterModeCount() { return m_vAdapterModes.size(); }
-    /*!
-       Returns adapter mode description.
-     */
+    // Past the end, the first entry, or the desktop when the list is empty.
     DXGI_MODE_DESC			getAdapterModeDesc( UINT n )
     {
         if ( n < getAdapterModeCount() ) return m_vAdapterModes[n];
@@ -167,6 +171,11 @@ private:
         m_uiCurrentAdapterMode = 0;
     std::vector <IDXGIAdapter*>	m_vAdapters{};
     std::vector <DXGI_MODE_DESC>	m_vAdapterModes{};
+    // Last host index seen; zero is unset, and is what the host holds before settings load.
+    UINT					m_uiObservedHostMode = 0;
+    // Set by the restore and setCurrentAdapterMode; the second names which. Cleared with the renderer.
+    static bool				s_bModeDecided;
+    static bool				s_bModeDecidedByRestore;
     // Desktop size of the selected output, or its largest mode. Survives the mode list coming back empty.
     DXGI_MODE_DESC			m_desktopMode{};
     char					m_sAdapterInfo[80]{};

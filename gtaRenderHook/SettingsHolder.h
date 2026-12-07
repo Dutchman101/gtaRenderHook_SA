@@ -28,8 +28,9 @@ public:
     /// Resets settings blocks to their default values
     void ResetSettings();
     /// Saves settings to default settings file
-    /// False when the file could not be written.
-    bool SaveSettings();
+    /// False when the write failed. pUnreadable, when given, reports a file that could not be read, and
+    /// that refusal leaves it untouched.
+    bool SaveSettings( bool *pUnreadable = nullptr );
     /// Reloads settings from xml file
     void ReloadFile();
     /// Reloads shaders binded to settings blocks
@@ -105,7 +106,7 @@ public:
     */
     int GetInt( const std::string& name )
     {
-        IntSField* field = dynamic_cast<IntSField*>( m_aFields[name] );
+        IntSField* field = dynamic_cast<IntSField*>( FindField( name ) );
         return field != nullptr ? field->GetValue() : 0;
     }
     /*
@@ -113,7 +114,7 @@ public:
     */
     void SetInt( const std::string& name, int nValue )
     {
-        IntSField* field = dynamic_cast<IntSField*>( m_aFields[name] );
+        IntSField* field = dynamic_cast<IntSField*>( FindField( name ) );
         if ( field != nullptr )
             field->SetValue( nValue );
     }
@@ -122,7 +123,7 @@ public:
     */
     unsigned int GetUInt( const std::string& name )
     {
-        UIntSField* field = dynamic_cast<UIntSField*>( m_aFields[name] );
+        UIntSField* field = dynamic_cast<UIntSField*>( FindField( name ) );
         return field != nullptr ? field->GetValue() : 0;
     }
     /*
@@ -130,7 +131,7 @@ public:
     */
     float GetFloat( const std::string& name )
     {
-        FloatSField* field = dynamic_cast<FloatSField*>( m_aFields[name] );
+        FloatSField* field = dynamic_cast<FloatSField*>( FindField( name ) );
         return field != nullptr ? field->GetValue() : 0.0f;
     }
     /*
@@ -138,7 +139,7 @@ public:
     */
     bool GetToggleField( const std::string& name )
     {
-        ToggleSField* field = dynamic_cast<ToggleSField*>( m_aFields[name] );
+        ToggleSField* field = dynamic_cast<ToggleSField*>( FindField( name ) );
         return field != nullptr ? field->GetValue() : false;
     }
     /// Name of settings block
@@ -150,6 +151,13 @@ public:
 
     bool m_bShaderReloadRequired = false;
 protected:
+    // Looks a field up without creating one. A miss has to stay a miss: Save, Load, Reset and InitGUI walk this map and
+    // call through every value without a null check, so an inserting lookup would leave a null for them to dereference.
+    SettingsField* FindField( const std::string& name ) const
+    {
+        const auto field = m_aFields.find( name );
+        return field != m_aFields.end() ? field->second : nullptr;
+    }
     std::unordered_map<std::string, SettingsField*> m_aFields;
 };
 
@@ -172,6 +180,9 @@ public:
     {
         m_sName = "Debug";
         m_aFields["Windowed"] = new ToggleSField( "Windowed", true, false, false, m_sName, true );
+        // Set by hand for one launch when a display refuses the switch. Not drawn, because it is read during device
+        // initialization, before any bar exists.
+        m_aFields["SkipDesktopModeSwitch"] = new ToggleSField( "SkipDesktopModeSwitch", true, false, false, m_sName, false );
         m_aFields["UseDefaultAdapter"] = new ToggleSField( "UseDefaultAdapter", true, false, false, m_sName, true );
         m_aFields["UseIdleHook"] = new ToggleSField( "UseIdleHook", false, true, false, m_sName, true );
         m_aFields["ShowPreformanceCounters"] = new ToggleSField( "ShowPreformanceCounters", false, false, false, m_sName );

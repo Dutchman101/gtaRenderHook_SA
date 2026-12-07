@@ -12,6 +12,8 @@
 #include "D3D1XSkinPipeline.h"
 #include "D3D1XEnumParser.h"
 #include "D3DRenderer.h"
+#include "MtaBridge.h"
+#include "CDebug.h"
 #include "D3D1XIm2DPipeline.h"
 #include "D3D1XIm3DPipeline.h"
 #include "CustomBuildingPipeline.h"
@@ -47,6 +49,11 @@ CRwD3D1XEngine::CRwD3D1XEngine( CDebug *d ) : CIRwRenderEngine{ d }
 }
 
 // MAIN FUNCTIONS, handle initialization and deinitialization
+
+// The game repeats its boot mode once a device exists, which the host record cant mark.
+static bool s_bBootModeSeen = false;
+static UINT s_uiBootModeIndex = 0;
+static bool s_bBootModeConsumed = false;
 
 bool CRwD3D1XEngine::Open( HWND window )
 {
@@ -92,6 +99,10 @@ bool CRwD3D1XEngine::Close()
     // would otherwise reach an object that no longer exists.
     delete m_pRenderer;
     m_pRenderer = nullptr;
+    // Cleared with the renderer so the next lifetime starts fresh.
+    s_bBootModeSeen = false;
+    s_bBootModeConsumed = false;
+    s_uiBootModeIndex = 0;
     return true;
 }
 
@@ -112,6 +123,12 @@ bool CRwD3D1XEngine::Start()
         // enumerated nothing, where no device creation was attempted. This line reports only what it can establish here.
         g_pDebug->printError( "RenderHook startup aborted: the device was not initialized, so the render pipelines were not created." );
         return false;
+    }
+    // Rasters, viewports and screen passes size from these.
+    {
+        const DXGI_MODE_DESC appliedMode = m_pRenderer->getCurrentAdapterModeDesc();
+        RsGlobal.maximumWidth  = appliedMode.Width;
+        RsGlobal.maximumHeight = appliedMode.Height;
     }
     g_pGlobalShaderDefines = new CD3D1XShaderDefineList();
     const auto featureLevel = GET_D3D_FEATURE_LVL;
@@ -211,28 +228,69 @@ bool CRwD3D1XEngine::GetModeInfo( RwVideoMode& mode, int n )
         return false;
 
     DXGI_MODE_DESC desc = m_pRenderer->getAdapterModeDesc( static_cast<UINT>( n ) );
-    mode = { static_cast<RwInt32>( desc.Width ), static_cast<RwInt32>( desc.Height ), 32, rwVIDEOMODEEXCLUSIVE, static_cast<RwInt32>( desc.RefreshRate.Numerator ), rwRASTERFORMATDEFAULT };
+    // Under a host index 0 is the desktop entry, read as no selection, so no flag goes there.
+    const RwVideoModeFlag flags = ( CMtaBridge::IsManagedHost() && n == 0 )
+                                  ? static_cast<RwVideoModeFlag>( 0 ) : rwVIDEOMODEEXCLUSIVE;
+    mode = { static_cast<RwInt32>( desc.Width ), static_cast<RwInt32>( desc.Height ), 32, flags, static_cast<RwInt32>( desc.RefreshRate.Numerator ), rwRASTERFORMATDEFAULT };
     return true;
 }
 
+// True while the index still repeats this lifetime's boot mode.
+bool CRwD3D1XEngine::IsBootModeEcho( unsigned int modeIndex )
+{
+    return s_bBootModeSeen && s_uiBootModeIndex == modeIndex;
+}
+
 // Selects current adapter mode.
-// False when the index is refused; the game hook ignores it, so a refused index leaves the old mode up.
+// False when the index is refused; the game hook ignores it, so a refused index leaves the old mode up. The boot-mode
+// echo inside is the one path that leaves the mode unapplied and still reports success, because the latch that
+// suppressed it is already spent and a caller seeing false would retry into the resize it exists to prevent.
 bool CRwD3D1XEngine::UseMode( int n )
 {
     if ( m_pRenderer == nullptr || n < 0 )
         return false;
+    // Applying the echo would resize back to the boot size, which the restore produces.
+    if ( !s_bBootModeConsumed &&
+         IsBootModeEcho( static_cast<unsigned int>( n ) ) && CD3DRenderer::isModeDecided() )
+    {
+        // One shot: an echo matching the stored size is applied below and would leave this armed.
+        s_bBootModeConsumed = true;
+        const int storedWidth = gDebugSettings.GetInt( "ModeWidth" );
+        const int storedHeight = gDebugSettings.GetInt( "ModeHeight" );
+        if ( storedWidth > 0 && storedHeight > 0 && m_pRenderer->getAdapterModeCount() > 1 )
+        {
+            const DXGI_MODE_DESC requested = m_pRenderer->getAdapterModeDesc( static_cast<UINT>( n ) );
+            if ( static_cast<int>( requested.Width ) != storedWidth ||
+                 static_cast<int>( requested.Height ) != storedHeight )
+            {
+                char message[224]{};
+                snprintf( message, sizeof( message ),
+                          "Mode request %u left unapplied: it is the boot mode coming back while %dx%d is stored.",
+                          static_cast<UINT>( n ), storedWidth, storedHeight );
+                // The echo is the normal request of every launch, so it goes to the record channel and the error count
+                // keeps meaning faults.
+                g_pDebug->printRecord( message );
+                return true;
+            }
+        }
+    }
     if ( !m_pRenderer->setCurrentAdapterMode( static_cast<UINT>( n ) ) )
         return false;
-    // The only place a host asks for a mode, and no host hands it back, so record it or it is lost on restart.
-    const DXGI_MODE_DESC chosen = m_pRenderer->getAdapterModeDesc( static_cast<UINT>( n ) );
-    if ( chosen.Width != 0 && chosen.Height != 0 )
+    // After the mode is up: a refused index was never this lifetime's boot mode.
+    if ( !s_bBootModeSeen )
     {
-        gDebugSettings.SetInt( "ModeWidth", static_cast<int>( chosen.Width ) );
-        gDebugSettings.SetInt( "ModeHeight", static_cast<int>( chosen.Height ) );
-        gDebugSettings.SetInt( "ModeRefresh", static_cast<int>( chosen.RefreshRate.Numerator ) );
-        if ( !SettingsHolder::Instance()->SaveSettings() )
-            g_pDebug->printError( "Failed to write the settings file; this video mode will not be restored on the next launch." );
+        s_bBootModeSeen = true;
+        s_uiBootModeIndex = static_cast<UINT>( n );
     }
+    // Flushes earlier writes. The mode isnt written here: the host records it from the presented frame.
+    bool bUnreadable = false;
+    const bool bSaved = SettingsHolder::Instance()->SaveSettings( &bUnreadable );
+    if ( bUnreadable )
+        g_pDebug->printError( "The settings file could not be read, so it was left unchanged and this video mode is in "
+                              "effect for this session only." );
+    else if ( !bSaved )
+        g_pDebug->printError( "Failed to write the settings file; this video mode is in effect for this session only." );
+    // Applied, never recorded: the superseded boot mode; the host choice is recorded instead.
     return true;
 }
 

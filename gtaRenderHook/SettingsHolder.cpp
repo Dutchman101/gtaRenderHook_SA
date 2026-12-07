@@ -41,8 +41,10 @@ void SettingsHolder::LoadSettings( const tinyxml2::XMLDocument &file )
         block->Load( file );
 }
 
-bool SettingsHolder::SaveSettings()
+bool SettingsHolder::SaveSettings( bool *pUnreadable )
 {
+    if ( pUnreadable != nullptr )
+        *pUnreadable = false;
     tinyxml2::XMLDocument newSettings;
     // Save each settings block
     for ( auto block : m_aSettingsBlocks )
@@ -50,7 +52,19 @@ bool SettingsHolder::SaveSettings()
 
     // Unknown elements are carried over, because this save also runs on a mode change and would drop them.
     tinyxml2::XMLDocument existingSettings;
-    if ( existingSettings.LoadFile( m_sSettingsFileName.c_str() ) == tinyxml2::XML_SUCCESS )
+    const tinyxml2::XMLError readResult = existingSettings.LoadFile( m_sSettingsFileName.c_str() );
+    // A missing file is a first run; any other failure leaves the file as it stands.
+    if ( readResult != tinyxml2::XML_SUCCESS && readResult != tinyxml2::XML_ERROR_FILE_NOT_FOUND )
+    {
+        if ( pUnreadable != nullptr )
+            *pUnreadable = true;
+        else if ( g_pDebug )
+            g_pDebug->printError( ( "The settings file could not be read, so it was left unchanged rather than rewritten "
+                                    "without the settings this build doesnt model: " + m_sSettingsFileName +
+                                    ". Delete it to start from defaults." ).c_str() );
+        return false;
+    }
+    if ( readResult == tinyxml2::XML_SUCCESS )
     {
         for ( const tinyxml2::XMLElement *existingBlock = existingSettings.FirstChildElement();
               existingBlock != nullptr; existingBlock = existingBlock->NextSiblingElement() )
@@ -64,9 +78,22 @@ bool SettingsHolder::SaveSettings()
             for ( const tinyxml2::XMLElement *existingField = existingBlock->FirstChildElement();
                   existingField != nullptr; existingField = existingField->NextSiblingElement() )
             {
-                if ( knownBlock->FirstChildElement( existingField->Name() ) == nullptr )
+                tinyxml2::XMLElement *knownField = knownBlock->FirstChildElement( existingField->Name() );
+                if ( knownField == nullptr )
+                {
                     knownBlock->InsertEndChild( existingField->DeepClone( &newSettings ) );
+                    continue;
+                }
+                // Fields are stored as attributes, so they carry over the same way.
+                for ( const tinyxml2::XMLAttribute *existingAttribute = existingField->FirstAttribute();
+                      existingAttribute != nullptr; existingAttribute = existingAttribute->Next() )
+                    if ( knownField->FindAttribute( existingAttribute->Name() ) == nullptr )
+                        knownField->SetAttribute( existingAttribute->Name(), existingAttribute->Value() );
             }
+            for ( const tinyxml2::XMLAttribute *blockAttribute = existingBlock->FirstAttribute();
+                  blockAttribute != nullptr; blockAttribute = blockAttribute->Next() )
+                if ( knownBlock->FindAttribute( blockAttribute->Name() ) == nullptr )
+                    knownBlock->SetAttribute( blockAttribute->Name(), blockAttribute->Value() );
         }
     }
 
@@ -76,6 +103,30 @@ bool SettingsHolder::SaveSettings()
 
 void SettingsHolder::ReloadFile()
 {
+    // Resolved once, before the working dir moves. A failure isnt recorded, so a later load retries.
+    static bool s_bPathResolved = false;
+    if ( !s_bPathResolved )
+    {
+        char resolved[ MAX_PATH ];
+        DWORD length = GetFullPathNameA( m_sSettingsFileName.c_str(), MAX_PATH, resolved, nullptr );
+        if ( length > 0 && length < MAX_PATH )
+        {
+            m_sSettingsFileName.assign( resolved, length );
+            s_bPathResolved = true;
+        }
+        else if ( g_pDebug )
+        {
+            // Out of buffer room reports the needed size, not an error, so each shape names its own reading.
+            std::string reason;
+            if ( length == 0 )
+                reason = "Error " + std::to_string( GetLastError() ) + ".";
+            else
+                reason = "The name needs " + std::to_string( length ) + " characters, past the " +
+                         std::to_string( MAX_PATH ) + " this build allows.";
+            g_pDebug->printError( ( "Settings file name could not be resolved to an absolute path; it stays relative, so "
+                                    "a save taken after the working directory changes may land elsewhere. " + reason ).c_str() );
+        }
+    }
     // Try to find settings file, if not found create default.
     if ( mSettingsFile.LoadFile( m_sSettingsFileName.c_str() ) == tinyxml2::XMLError::XML_ERROR_FILE_NOT_FOUND )
     {
@@ -101,9 +152,17 @@ void SettingsHolder::ReloadShadersIfRequired()
 }
 void TW_CALL SaveDataCallBack( void *value )
 {
-    // The Save button is the one write the user asked for, so its failure is reported rather than dropped.
-    if ( !SettingsHolder::Instance()->SaveSettings() && g_pDebug )
-        g_pDebug->printError( "Failed to write the settings file; the changes made in the settings bar were not saved." );
+    // The one save the user asked for, so both reasons are reported apart.
+    bool bUnreadable = false;
+    const bool bSaved = SettingsHolder::Instance()->SaveSettings( &bUnreadable );
+    if ( !bSaved && g_pDebug )
+    {
+        if ( bUnreadable )
+            g_pDebug->printError( "The settings file could not be read, so it was left unchanged and the changes made in "
+                                  "the settings bar were not saved." );
+        else
+            g_pDebug->printError( "Failed to write the settings file; the changes made in the settings bar were not saved." );
+    }
 }
 
 void TW_CALL ReloadDataCallBack( void *value )

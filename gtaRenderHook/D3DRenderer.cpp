@@ -12,6 +12,9 @@
 #include "RwD3D1XEngine.h"
 #include "MtaBridge.h"
 
+bool CD3DRenderer::s_bModeDecided = false;
+bool CD3DRenderer::s_bModeDecidedByRestore = false;
+
 // Single place the rate gets rounded, so the filter, the swap chain and the video mode cant disagree.
 static UINT DisplayModeRefreshHz( const DXGI_MODE_DESC& mode )
 {
@@ -27,6 +30,90 @@ static const DXGI_FORMAT kDisplayModeFormats[] = {
     DXGI_FORMAT_B8G8R8A8_UNORM,
     DXGI_FORMAT_R10G10B10A2_UNORM,
 };
+
+// Under a managing host the game never takes the display itself, so the window is a popup sized to the chosen
+// mode while the desktop keeps its own size, and the difference is what stays uncovered. These two switch the
+// desktop to the chosen mode and back, and both run where no swap chain exists: the chain below is the blt
+// model, which has no surface to present once the display is reconfigured underneath it.
+static bool s_bDesktopModeSwitched = false;
+static DEVMODEW s_DesktopModeOriginal{};
+static UINT s_DesktopModeRestoreWidth = 0;
+static UINT s_DesktopModeRestoreHeight = 0;
+
+// Reports at most once per call and never refuses to continue: a display that will not switch leaves the
+// window where it was, which is the behaviour that shipped before this existed.
+static void ApplyDesktopMode( UINT modeWidth, UINT modeHeight )
+{
+    if ( s_bDesktopModeSwitched || modeWidth == 0 || modeHeight == 0 )
+        return;
+
+    // Only the two pel sizes are taken from here. The enumerated list is filtered by rate and cannot describe
+    // the desktop, so a mode built from it would ask for a rate the panel may not hold.
+    DEVMODEW current{};
+    current.dmSize = sizeof( current );
+    if ( !EnumDisplaySettingsExW( nullptr, ENUM_CURRENT_SETTINGS, &current, 0 ) )
+    {
+        char message[192];
+        snprintf( message, sizeof( message ), "Desktop mode left alone: the display settings could not be read, for %ux%u.",
+                  modeWidth, modeHeight );
+        g_pDebug->printError( message );
+        return;
+    }
+
+    // Already the size the window will be, so there is nothing to cover and nothing to restore.
+    if ( current.dmPelsWidth == modeWidth && current.dmPelsHeight == modeHeight )
+        return;
+
+    DEVMODEW wanted = current;
+    wanted.dmPelsWidth = modeWidth;
+    wanted.dmPelsHeight = modeHeight;
+    wanted.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+    // The read does not carry driver private data, so the record restored later must not claim any.
+    wanted.dmDriverExtra = 0;
+
+    const LONG result = ChangeDisplaySettingsExW( nullptr, &wanted, nullptr, CDS_FULLSCREEN, nullptr );
+    char message[224];
+    if ( result == DISP_CHANGE_SUCCESSFUL )
+    {
+        current.dmDriverExtra = 0;
+        s_DesktopModeOriginal = current;
+        s_DesktopModeRestoreWidth = current.dmPelsWidth;
+        s_DesktopModeRestoreHeight = current.dmPelsHeight;
+        s_bDesktopModeSwitched = true;
+        snprintf( message, sizeof( message ), "Desktop mode switched from %ux%u to %ux%u, before the swap chain exists.", s_DesktopModeRestoreWidth,
+                  s_DesktopModeRestoreHeight, modeWidth, modeHeight );
+        g_pDebug->printRecord( message );
+    }
+    else
+    {
+        snprintf( message, sizeof( message ), "Desktop mode left alone: the switch to %ux%u was refused with %ld.", modeWidth, modeHeight, result );
+        g_pDebug->printError( message );
+    }
+}
+
+// Nothing to do unless the switch above succeeded, so a refused switch is never answered with a restore that
+// would put the desktop somewhere the user never chose.
+static void RestoreDesktopMode()
+{
+    if ( !s_bDesktopModeSwitched )
+        return;
+
+    const LONG result = ChangeDisplaySettingsExW( nullptr, &s_DesktopModeOriginal, nullptr, CDS_FULLSCREEN, nullptr );
+    char message[192];
+    if ( result != DISP_CHANGE_SUCCESSFUL )
+    {
+        // The flag stays set because the desktop is still at the game mode: clearing it here would let a later switch
+        // read the game mode back as the desktop's own and restore that instead, losing the size the user chose. The
+        // retry is bounded because only Close and the destructor reach this, and the error is claimed once either way.
+        snprintf( message, sizeof( message ), "Desktop mode restore to %ux%u was refused with %ld.", s_DesktopModeRestoreWidth,
+                  s_DesktopModeRestoreHeight, result );
+        g_pDebug->printError( message );
+        return;
+    }
+    s_bDesktopModeSwitched = false;
+    snprintf( message, sizeof( message ), "Desktop mode restored to %ux%u.", s_DesktopModeRestoreWidth, s_DesktopModeRestoreHeight );
+    g_pDebug->printRecord( message );
+}
 
 CD3DRenderer::CD3DRenderer( HWND& window )
 {
@@ -131,7 +218,7 @@ CD3DRenderer::CD3DRenderer( HWND& window )
         return a.RefreshRate.Numerator < b.RefreshRate.Numerator;
     } );
 
-    // Sixty or below first, since a swap chain presents best at the desktop rate. Nothing below sixty survives.
+    // At 60 Hz: the fastest a swap chain presents at here.
     std::vector<DXGI_MODE_DESC> preferredModes;
     for ( const DXGI_MODE_DESC& mode : modeDescriptions )
     {
@@ -171,7 +258,7 @@ CD3DRenderer::CD3DRenderer( HWND& window )
     }
 
     // RenderWare reports mode zero as the desktop and the game measures every resolution against it. Do not re-sort.
-    if ( m_desktopMode.Width != 0 && m_desktopMode.Height != 0 )
+    if ( CMtaBridge::IsManagedHost() && m_desktopMode.Width != 0 && m_desktopMode.Height != 0 )
     {
         // Rotated, not erased: several rates share a size, so the match carries the rate to pin the fastest.
         auto sameDesktopSize = [this]( const DXGI_MODE_DESC& mode )
@@ -194,12 +281,30 @@ CD3DRenderer::CD3DRenderer( HWND& window )
             snprintf( message, sizeof( message ),
                       "No reported mode matched the %ux%u desktop; a %u Hz entry was inserted for it.",
                       m_desktopMode.Width, m_desktopMode.Height, m_desktopMode.RefreshRate.Numerator );
-            g_pDebug->printError( message );
+            g_pDebug->printRecord( message );
             modeDescriptions.insert( modeDescriptions.begin(), m_desktopMode );
         }
     }
 
+    // The client reads mode 0 as no selection, so the desktop is appended too.
+    const bool bAppendedNativeCopy = CMtaBridge::IsManagedHost() && m_desktopMode.Width != 0 &&
+                                     m_desktopMode.Height != 0 && !modeDescriptions.empty();
+    if ( bAppendedNativeCopy )
+        modeDescriptions.push_back( m_desktopMode );
+
     m_vAdapterModes = modeDescriptions;
+
+    char modeMessage[192];
+    if ( bAppendedNativeCopy )
+        snprintf( modeMessage, sizeof( modeMessage ),
+                  "Display modes: %u listed, desktop %ux%u at index 0, native copy at index %u.",
+                  static_cast<unsigned int>( modeDescriptions.size() ), m_desktopMode.Width, m_desktopMode.Height,
+                  static_cast<unsigned int>( modeDescriptions.size() - 1 ) );
+    else
+        snprintf( modeMessage, sizeof( modeMessage ),
+                  "Display modes: %u listed, desktop %ux%u, no native copy appended.",
+                  static_cast<unsigned int>( modeDescriptions.size() ), m_desktopMode.Width, m_desktopMode.Height );
+    g_pDebug->printRecord( modeMessage );
 
     pOutput->Release();
 }
@@ -218,6 +323,10 @@ CD3DRenderer::~CD3DRenderer()
         m_pdxgiFactory->Release();
         m_pdxgiFactory = nullptr;
     }
+
+    // Both describe m_uiCurrentAdapterMode, so neither may survive.
+    s_bModeDecided = false;
+    s_bModeDecidedByRestore = false;
 }
 
 bool CD3DRenderer::InitDevice()
@@ -247,14 +356,15 @@ bool CD3DRenderer::InitDevice()
         }
     }
 
-    // Hosts save the resolution but never hand it back, so the last mode applied is restored, else the window size.
-    if ( m_uiCurrentAdapterMode == 0 && m_vAdapterModes.size() > 1 )
+    // Hosts save the resolution but dont hand it back; index 0 keeps the smallest mode.
+    if ( !s_bModeDecided && m_vAdapterModes.size() > 1 )
     {
         const int storedWidth = gDebugSettings.GetInt( "ModeWidth" );
         const int storedHeight = gDebugSettings.GetInt( "ModeHeight" );
         const int storedRefresh = gDebugSettings.GetInt( "ModeRefresh" );
         UINT restoreIndex = 0;
         bool bRestored = false;
+        const char* restoreSource = "no recorded source";
 
         if ( storedWidth > 0 && storedHeight > 0 )
         {
@@ -265,10 +375,19 @@ bool CD3DRenderer::InitDevice()
                 {
                     restoreIndex = i;
                     bRestored = true;
+                    restoreSource = "the previous session";
                     if ( storedRefresh > 0 && static_cast<int>( mode.RefreshRate.Numerator ) == storedRefresh )
                         break;
                 }
             }
+        }
+
+        const UINT hostModeIndex = *reinterpret_cast<const DWORD*>( 0xBA681C );
+        if ( !bRestored && hostModeIndex > 0 && hostModeIndex < m_vAdapterModes.size() )
+        {
+            restoreIndex = hostModeIndex;
+            bRestored = true;
+            restoreSource = "the host's recorded mode index";
         }
 
         if ( !bRestored )
@@ -286,6 +405,7 @@ bool CD3DRenderer::InitDevice()
                         {
                             restoreIndex = i;
                             bRestored = true;
+                            restoreSource = "the window size";
                             break;
                         }
                     }
@@ -296,11 +416,41 @@ bool CD3DRenderer::InitDevice()
         if ( bRestored )
         {
             m_uiCurrentAdapterMode = restoreIndex;
+            // Armed after the choice: the gate above reads it.
+            s_bModeDecided = true;
+            s_bModeDecidedByRestore = true;
             char message[192];
-            snprintf( message, sizeof( message ), "Restored display mode %ux%u, mode index %u, from the previous session.",
-                      m_vAdapterModes[restoreIndex].Width, m_vAdapterModes[restoreIndex].Height, restoreIndex );
-            g_pDebug->printMsg( message, 1 );
+            snprintf( message, sizeof( message ), "Restored display mode %ux%u, mode index %u, from %s.",
+                      m_vAdapterModes[restoreIndex].Width, m_vAdapterModes[restoreIndex].Height, restoreIndex, restoreSource );
+            g_pDebug->printRecord( message );
         }
+        else
+        {
+            // printError: printMsg needs DebugMessaging, which doesnt hold this early.
+            char message[192];
+            snprintf( message, sizeof( message ),
+                      "No display mode matched: host index %u, stored size %dx%d, across %u modes.",
+                      hostModeIndex, storedWidth, storedHeight, static_cast<unsigned>( m_vAdapterModes.size() ) );
+            g_pDebug->printError( message );
+        }
+    }
+    else
+    {
+        char message[224];
+        if ( s_bModeDecidedByRestore )
+            snprintf( message, sizeof( message ),
+                      "Display mode restore skipped: this renderer's own restore already chose a mode, across %u modes.",
+                      static_cast<unsigned>( m_vAdapterModes.size() ) );
+        else if ( s_bModeDecided )
+            snprintf( message, sizeof( message ),
+                      "Display mode restore skipped: a mode request already decided it, across %u modes.",
+                      static_cast<unsigned>( m_vAdapterModes.size() ) );
+        else
+            snprintf( message, sizeof( message ),
+                      "Display mode restore skipped: %u modes are listed, nothing to choose between.",
+                      static_cast<unsigned>( m_vAdapterModes.size() ) );
+        // By design on every reset, so it goes to the record channel and the error count keeps meaning faults.
+        g_pDebug->printRecord( message );
     }
 
     // Past-the-end index is a bookkeeping slip, not a reason to refuse to start. Must run after the fill.
@@ -324,7 +474,16 @@ bool CD3DRenderer::InitDevice()
     auto currentAdapterMode = m_vAdapterModes[m_uiCurrentAdapterMode];
     auto currentAdapter = m_vAdapters[m_uiCurrentAdapter];
     bool isWindowed = gDebugSettings.GetToggleField( "Windowed" );
+    // Runs here because this is the first point where the mode is settled and the last one before the swap chain
+    // is created. SkipDesktopModeSwitch is the way out if a display refuses the switch or the result is unwanted.
+    if ( CMtaBridge::IsManagedHost() && !gDebugSettings.GetToggleField( "SkipDesktopModeSwitch" ) )
+        ApplyDesktopMode( currentAdapterMode.Width, currentAdapterMode.Height );
     g_pDebug->printMsg( "Device initialization: start", 1 );
+    // Stamps which tree built this binary so a log proves it. A stamp is not a fault, so it goes to the record
+    // channel rather than spending the error count on a line every launch writes.
+    char buildMessage[192];
+    snprintf( buildMessage, sizeof( buildMessage ), "Mode restore build: compiled %s %s.", __DATE__, __TIME__ );
+    g_pDebug->printRecord( buildMessage );
     // resize and reposition rendering window if required
     // TODO: add ability to choose wether to center it if we are in windowed mode
     // GetClientRect reports whether it wrote the rectangle, and the members keep their cleared value when it didnt, which the
@@ -543,6 +702,9 @@ void CD3DRenderer::DeInitDevice()
         m_pSwapChain->Release();
         m_pSwapChain = nullptr;
     }
+    // Deliberately after the chain is released and before the device is: the display goes back while nothing
+    // here can present, which is the only place the reverse switch is safe.
+    RestoreDesktopMode();
     if ( m_pImmediateContext )
     {
         m_pImmediateContext->Release();
@@ -667,6 +829,69 @@ void CD3DRenderer::Clear( RwCamera *camera, RwRGBA& color, RwInt32 flags )
     }
 }
 
+// The host never reaches UseMode, so this carries its choice to next start.
+void CD3DRenderer::ObserveHostMode()
+{
+    if ( m_vAdapterModes.empty() )
+        return;
+    const UINT hostModeIndex = *reinterpret_cast<const DWORD*>( 0xBA681C );
+    if ( hostModeIndex == m_uiObservedHostMode )
+        return;
+    // Zero is both unset and the entry the host dialog refuses, so it records nothing.
+    if ( hostModeIndex == 0 )
+        return;
+    if ( hostModeIndex >= m_vAdapterModes.size() )
+    {
+        // printError so the skip isnt read as recorded; no index kept so a later frame retries.
+        char message[192];
+        snprintf( message, sizeof( message ), "Host mode index %u is past the %u enumerated modes; nothing recorded.",
+                  hostModeIndex, static_cast<unsigned>( m_vAdapterModes.size() ) );
+        g_pDebug->printError( message );
+        return;
+    }
+    // The echo repeats what the host already held, so it is skipped once.
+    if ( CRwD3D1XEngine::IsBootModeEcho( hostModeIndex ) && m_uiObservedHostMode == 0 )
+    {
+        char message[192];
+        snprintf( message, sizeof( message ),
+                  "Boot mode index %u left unrecorded: it is the value the host already held before a mode was chosen.",
+                  hostModeIndex );
+        // The echo is the normal first observation, so it goes to the record channel rather than the error channel.
+        g_pDebug->printRecord( message );
+        m_uiObservedHostMode = hostModeIndex;
+        return;
+    }
+    const DXGI_MODE_DESC& chosen = m_vAdapterModes[hostModeIndex];
+    if ( chosen.Width == 0 || chosen.Height == 0 )
+        return;
+    // Kept only after every test passed, so a refused value retries next frame.
+    m_uiObservedHostMode = hostModeIndex;
+    if ( gDebugSettings.GetInt( "ModeWidth" ) == static_cast<int>( chosen.Width )
+        && gDebugSettings.GetInt( "ModeHeight" ) == static_cast<int>( chosen.Height )
+        && gDebugSettings.GetInt( "ModeRefresh" ) == static_cast<int>( chosen.RefreshRate.Numerator ) )
+        return;
+    gDebugSettings.SetInt( "ModeWidth", static_cast<int>( chosen.Width ) );
+    gDebugSettings.SetInt( "ModeHeight", static_cast<int>( chosen.Height ) );
+    gDebugSettings.SetInt( "ModeRefresh", static_cast<int>( chosen.RefreshRate.Numerator ) );
+    bool bUnreadable = false;
+    const bool bSaved = SettingsHolder::Instance()->SaveSettings( &bUnreadable );
+    if ( bUnreadable )
+    {
+        g_pDebug->printError( "The settings file could not be read, so it was left unchanged and the host's video mode is "
+                              "in effect for this session only." );
+        return;
+    }
+    if ( !bSaved )
+    {
+        g_pDebug->printError( "Failed to write the settings file; the host's video mode is in effect for this session only." );
+        return;
+    }
+    char message[192];
+    snprintf( message, sizeof( message ), "Recorded display mode %ux%u, mode index %u, from the host's settings.",
+              chosen.Width, chosen.Height, hostModeIndex );
+    g_pDebug->printMsg( message, 1 );
+}
+
 void CD3DRenderer::Present( bool VSync )
 {
     // Ahead of the bridge check, so a frame the bridge composites is still a frame whose fixed sites were checked.
@@ -674,6 +899,9 @@ void CD3DRenderer::Present( bool VSync )
     // a site afterwards. The idle entry runs the same check before it touches the world, and this is here too because a
     // frame can reach this present without passing one; both call one function, which also runs the one site audit a run.
     RevalidateOwnedSites();
+
+    // Before the bridge check: a composited frame returns below without recording.
+    ObserveHostMode();
 
     // Once MTA's device exists it owns the frame: copy, present, then its interface draw.
     if ( m_pMtaBridge != nullptr && m_pMtaBridge->IsActive() )

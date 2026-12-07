@@ -31,6 +31,9 @@ public:
 
     bool IsActive() const { return m_bActive; }
 
+    // True when a managing host is loaded; the mode-list and stored-mode changes are gated on it.
+    static bool IsManagedHost();
+
     // Copies the frame just rendered and presents it, which also runs MTA's post frame pulse and its
     // interface draw. Returns false when nothing was presented and the caller must present the chain.
     bool Composite( bool bVSync );

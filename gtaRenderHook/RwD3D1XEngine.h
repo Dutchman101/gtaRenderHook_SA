@@ -104,6 +104,8 @@ public:
         Returns true for cameras rendered with reversed Z (near = 1, far = 0) into a float depth buffer.
     */
     static bool IsReversedZCamera( RwCamera *camera );
+    // True for the mode index asked for before the device existed, which the game repeats once up.
+    static bool IsBootModeEcho( unsigned int modeIndex );
     void SetRenderTargetsAndUAVs( RwRaster ** rasters, RwRaster ** uavs, RwRaster *zBuffer, RwUInt32 rasterCount, RwUInt32 uavCount, RwUInt32 uavStart );
     void ReloadTextures();
     RwRaster * CreateD3D9Raster( RwInt32 width, RwInt32 height, D3DFORMAT format, RwInt32 flags );

@@ -116,6 +116,38 @@ void CMtaBridge::Shutdown()
     m_bBackBufferSizeReported = false;
 }
 
+// Resolved once, so the verdict and its record come from the same probe.
+bool CMtaBridge::IsManagedHost()
+{
+    static const bool bManaged = []()
+    {
+        // Each is a host module. d3d9.dll is left out: this plugin loads that runtime, so an overlay would fake a host.
+        static const char *const hostModules[] = { "mtasa.dll", "game_sa.dll", "multiplayer_sa.dll", "netc.dll" };
+        const char *pHostModule = nullptr;
+        for ( const char *pModule : hostModules )
+        {
+            if ( GetModuleHandleA( pModule ) != nullptr )
+            {
+                pHostModule = pModule;
+                break;
+            }
+        }
+        if ( pHostModule != nullptr )
+        {
+            char message[224]{};
+            snprintf( message, sizeof( message ),
+                      "Host check: %s is loaded, so the stored mode, the desktop entry at index 0 and the boot mode "
+                      "refusal all apply.", pHostModule );
+            g_pDebug->printRecord( message );
+        }
+        else
+            g_pDebug->printRecord( "Host check: no managing host is loaded, so the game owns the video mode and the "
+                                   "stored mode, the desktop entry and the boot mode refusal are all left out." );
+        return pHostModule != nullptr;
+    }();
+    return bManaged;
+}
+
 bool CMtaBridge::CreateD3D9Device()
 {
     // The export is only the host's when its module is already loaded, and loading it here cannot make it so.
@@ -147,6 +179,25 @@ bool CMtaBridge::CreateD3D9Device()
     D3DPRESENT_PARAMETERS parameters{};
     FillPresentParameters( parameters );
 
+    // Carried or not, not a count: the create below fails on a size the adapter doesnt list.
+    {
+        const UINT uiModeCount = m_pD3D9->GetAdapterModeCount( D3DADAPTER_DEFAULT, D3DFMT_X8R8G8B8 );
+        UINT uiMatchingModes = 0;
+        for ( UINT i = 0; i < uiModeCount; ++i )
+        {
+            D3DDISPLAYMODE displayMode{};
+            if ( SUCCEEDED( m_pD3D9->EnumAdapterModes( D3DADAPTER_DEFAULT, D3DFMT_X8R8G8B8, i, &displayMode ) ) &&
+                 displayMode.Width == m_uiSourceWidth && displayMode.Height == m_uiSourceHeight )
+                ++uiMatchingModes;
+        }
+        char message[224];
+        snprintf( message, sizeof( message ),
+                  "MTA bridge: the %ux%u the target presented %s in the adapter's %u listed modes.",
+                  m_uiSourceWidth, m_uiSourceHeight,
+                  uiMatchingModes > 0 ? "is carried" : "is not carried", uiModeCount );
+        g_pDebug->printRecord( message );
+    }
+
     // Software vertex processing covers the one screen quad, and FPU preserve keeps the thread on its own precision, else the device drops it to single.
     // Must stay a single create on this factory: MTA's wrapper only fully handles its first call, so a second device would never be wrapped.
     HRESULT hr = m_pD3D9->CreateDevice( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, m_hWnd,
@@ -176,8 +227,9 @@ void CMtaBridge::FillPresentParameters( D3DPRESENT_PARAMETERS& parameters ) cons
     parameters.MultiSampleQuality = 0;
     parameters.SwapEffect = D3DSWAPEFFECT_DISCARD;
     parameters.hDeviceWindow = m_hWnd;
+    // Windowed on every style: exclusive takes the display and the panel goes black.
     parameters.Windowed = TRUE;
-    // MTA's wrapper turns the depth flag on itself, and a device asking for depth without a format is refused, so the format has to be set.
+    // MTA's wrapper turns the depth flag on itself, and depth without a format is refused.
     parameters.EnableAutoDepthStencil = TRUE;
     parameters.AutoDepthStencilFormat = D3DFMT_D24S8;
     parameters.Flags = 0;
