@@ -40,6 +40,33 @@ static DEVMODEW s_DesktopModeOriginal{};
 static UINT s_DesktopModeRestoreWidth = 0;
 static UINT s_DesktopModeRestoreHeight = 0;
 
+// Carries the panel's own rate into the switch: a size-only switch leaves Windows on the mode default for that
+// size, usually 60 Hz, and the host reads the desktop rate back into its frame limiter.
+static DWORD DesktopRateForSize( const DEVMODEW& desktop, UINT modeWidth, UINT modeHeight )
+{
+    // The rate in use is the ceiling: used when the size offers it, else the best rate below it. Under 2 is the driver default.
+    const bool bRateInUse = desktop.dmDisplayFrequency >= 2;
+    DWORD highestRate = 0;
+    bool bDesktopRateOffered = false;
+    // The DXGI list further down is rate filtered and cant describe this panel, so this asks the display itself.
+    DEVMODEW candidate{};
+    candidate.dmSize = sizeof( candidate );
+    for ( DWORD index = 0; EnumDisplaySettingsExW( nullptr, index, &candidate, 0 ); index++ )
+    {
+        if ( candidate.dmPelsWidth != modeWidth || candidate.dmPelsHeight != modeHeight || candidate.dmDisplayFrequency < 2 )
+            continue;
+        if ( candidate.dmDisplayFrequency == desktop.dmDisplayFrequency )
+            bDesktopRateOffered = true;
+        if ( bRateInUse && candidate.dmDisplayFrequency > desktop.dmDisplayFrequency )
+            continue;
+        if ( candidate.dmDisplayFrequency > highestRate )
+            highestRate = candidate.dmDisplayFrequency;
+    }
+    if ( bDesktopRateOffered )
+        return desktop.dmDisplayFrequency;
+    return highestRate;
+}
+
 // Reports at most once per call and never refuses to continue: a display that will not switch leaves the
 // window where it was, which is the behaviour that shipped before this existed.
 static void ApplyDesktopMode( UINT modeWidth, UINT modeHeight )
@@ -47,8 +74,6 @@ static void ApplyDesktopMode( UINT modeWidth, UINT modeHeight )
     if ( s_bDesktopModeSwitched || modeWidth == 0 || modeHeight == 0 )
         return;
 
-    // Only the two pel sizes are taken from here. The enumerated list is filtered by rate and cannot describe
-    // the desktop, so a mode built from it would ask for a rate the panel may not hold.
     DEVMODEW current{};
     current.dmSize = sizeof( current );
     if ( !EnumDisplaySettingsExW( nullptr, ENUM_CURRENT_SETTINGS, &current, 0 ) )
@@ -67,11 +92,23 @@ static void ApplyDesktopMode( UINT modeWidth, UINT modeHeight )
     DEVMODEW wanted = current;
     wanted.dmPelsWidth = modeWidth;
     wanted.dmPelsHeight = modeHeight;
-    wanted.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+    const DWORD wantedRate = DesktopRateForSize( current, modeWidth, modeHeight );
+    wanted.dmDisplayFrequency = wantedRate;
+    wanted.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | ( wantedRate != 0 ? DM_DISPLAYFREQUENCY : 0 );
     // The read does not carry driver private data, so the record restored later must not claim any.
     wanted.dmDriverExtra = 0;
 
-    const LONG result = ChangeDisplaySettingsExW( nullptr, &wanted, nullptr, CDS_FULLSCREEN, nullptr );
+    // CDS_FULLSCREEN is what makes the switch temporary, and a session that dies never reaches RestoreDesktopMode.
+    LONG result = ChangeDisplaySettingsExW( nullptr, &wanted, nullptr, CDS_FULLSCREEN, nullptr );
+    // The size is what has to cover the window, so a refused rate is dropped and the size is asked for again alone.
+    const bool bRateRefused = result != DISP_CHANGE_SUCCESSFUL && wantedRate != 0;
+    if ( bRateRefused )
+    {
+        wanted.dmDisplayFrequency = 0;
+        wanted.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+        result = ChangeDisplaySettingsExW( nullptr, &wanted, nullptr, CDS_FULLSCREEN, nullptr );
+    }
+
     char message[224];
     if ( result == DISP_CHANGE_SUCCESSFUL )
     {
@@ -80,9 +117,32 @@ static void ApplyDesktopMode( UINT modeWidth, UINT modeHeight )
         s_DesktopModeRestoreWidth = current.dmPelsWidth;
         s_DesktopModeRestoreHeight = current.dmPelsHeight;
         s_bDesktopModeSwitched = true;
-        snprintf( message, sizeof( message ), "Desktop mode switched from %ux%u to %ux%u, before the swap chain exists.", s_DesktopModeRestoreWidth,
-                  s_DesktopModeRestoreHeight, modeWidth, modeHeight );
+        // Report the rate the display settled on rather than the one asked for: a driver can accept and still settle elsewhere.
+        char asked[48];
+        if ( wantedRate != 0 )
+            snprintf( asked, sizeof( asked ), "asked for %lu Hz", wantedRate );
+        else
+            snprintf( asked, sizeof( asked ), "with no rate asked for" );
+        DEVMODEW applied{};
+        applied.dmSize = sizeof( applied );
+        if ( EnumDisplaySettingsExW( nullptr, ENUM_CURRENT_SETTINGS, &applied, 0 ) )
+        {
+            snprintf( message, sizeof( message ), "Desktop mode switched from %ux%u to %ux%u at %lu Hz, %s, before the swap chain exists.",
+                      s_DesktopModeRestoreWidth, s_DesktopModeRestoreHeight, modeWidth, modeHeight, applied.dmDisplayFrequency, asked );
+        }
+        else
+        {
+            snprintf( message, sizeof( message ), "Desktop mode switched from %ux%u to %ux%u, %s, before the swap chain exists; the rate "
+                                                  "settled on could not be read back.",
+                      s_DesktopModeRestoreWidth, s_DesktopModeRestoreHeight, modeWidth, modeHeight, asked );
+        }
         g_pDebug->printRecord( message );
+        if ( bRateRefused )
+        {
+            snprintf( message, sizeof( message ), "Desktop mode rate %lu Hz was refused at %ux%u, so the size was switched without it.",
+                      wantedRate, modeWidth, modeHeight );
+            g_pDebug->printError( message );
+        }
     }
     else
     {
@@ -111,7 +171,14 @@ static void RestoreDesktopMode()
         return;
     }
     s_bDesktopModeSwitched = false;
-    snprintf( message, sizeof( message ), "Desktop mode restored to %ux%u.", s_DesktopModeRestoreWidth, s_DesktopModeRestoreHeight );
+    DEVMODEW restored{};
+    restored.dmSize = sizeof( restored );
+    if ( EnumDisplaySettingsExW( nullptr, ENUM_CURRENT_SETTINGS, &restored, 0 ) )
+        snprintf( message, sizeof( message ), "Desktop mode restored to %ux%u at %lu Hz.", s_DesktopModeRestoreWidth, s_DesktopModeRestoreHeight,
+                  restored.dmDisplayFrequency );
+    else
+        snprintf( message, sizeof( message ), "Desktop mode restored to %ux%u; the rate settled on could not be read back.",
+                  s_DesktopModeRestoreWidth, s_DesktopModeRestoreHeight );
     g_pDebug->printRecord( message );
 }
 
