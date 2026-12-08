@@ -35,14 +35,14 @@ float SSRSampleDepth(Texture2D NormalDepth, SamplerState Sampler, float2 uv, flo
         DecodeFloatRG(float2(encZ.z, encW.z)),
         DecodeFloatRG(float2(encZ.x, encW.x)),
         DecodeFloatRG(float2(encZ.y, encW.y)));
-    Depth = rawD <= 0.0f ? fFarClip.xxxx : rawD;
+    Depth = rawD > 0.0f ? rawD : fFarClip.xxxx;
 #else
     [unroll]
     for (int k = 0; k < 4; k++)
     {
         int2 t = clamp(Texel + int2(k & 1, k >> 1), int2(0, 0), int2(Size) - 1);
         float d = DecodeFloatRG(NormalDepth.Load(int3(t, 0)).zw);
-        Depth[k] = d <= 0 ? fFarClip : d;
+        Depth[k] = d > 0 ? d : fFarClip;
     }
 #endif
     float2 horiz = lerp(Depth.xz, Depth.yw, Blend.x);

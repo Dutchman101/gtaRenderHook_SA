@@ -31,7 +31,7 @@ float4 ReflectionPassPS(PSInput_Quad input) : SV_Target
 {
     float4 NormalSpec = txGB1.Sample(samLinear, input.texCoordOut.xy);
     float ViewZ = DecodeFloatRG(NormalSpec.zw);
-    ViewZ = ViewZ <= 0 ? fFarClip : ViewZ;
+    ViewZ = ViewZ > 0 ? ViewZ : fFarClip;
     float3 cameraSpacePos = DepthToViewPos(ViewZ, input.texCoordOut.xy).xyz;
     float3 worldSpacePos = SSRDepthToWorldPos(ViewZ, input.texCoordOut.xy);
     float3 NormalsVS = DecodeNormals(NormalSpec.xy);
@@ -51,7 +51,8 @@ float4 ReflectionPassPS(PSInput_Quad input) : SV_Target
     // perturbed vector for both, otherwise the two reflections disagree.
     float3 SSRColor = SSR(txPrevFrame, txGB1, samLinear, worldSpacePos, ReflDir, Roughness, Fallback);
     
-    float3 LightDir = normalize(vSunLightDir.xyz);
+    // Floored length not normalize, so a zero sun vector cant put NaN in the sky colour.
+    float3 LightDir = vSunLightDir.xyz / max( length( vSunLightDir.xyz ), 1e-4f );
     float3 FullScattering;
     // Only the FullScattering out parameter is wanted here; the returned fog colour is not used.
     CalculateFogColor(float3(0,0,0), ReflDir, LightDir, 1000, 0, FullScattering);

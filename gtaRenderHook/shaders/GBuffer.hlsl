@@ -163,7 +163,8 @@ void GetNormalsAndDepth(Texture2D TexBuffer, SamplerState Sampler, float2 TexCoo
     float4 NormalSpec = TexBuffer.SampleLevel(Sampler, TexCoords, 0);
 
     ViewDepth = DecodeFloatRG(NormalSpec.zw);
-    ViewDepth = ViewDepth <= 0 ? fFarClip : ViewDepth;
+    // NaN compares false to both, so this sends it to fFarClip where `<= 0` let it through.
+    ViewDepth = ViewDepth > 0 ? ViewDepth : fFarClip;
     Normals = DecodeNormals(NormalSpec.xy);
     // transform normals back to world-space
     Normals = mul(Normals, (float3x3) mViewInv);
@@ -177,7 +178,7 @@ void GetDepth(Texture2D TexBuffer, SamplerState Sampler, float2 TexCoords, out f
     float4 NormalSpec = TexBuffer.SampleLevel(Sampler, TexCoords, 0);
 
     ViewDepth = DecodeFloatRG(NormalSpec.zw);
-    ViewDepth = ViewDepth <= 0 ? fFarClip : ViewDepth;
+    ViewDepth = ViewDepth > 0 ? ViewDepth : fFarClip;
 }
 
 /*!
@@ -191,14 +192,14 @@ void GetAvgDepth(Texture2D TexBuffer, SamplerState Sampler, float2 TexCoords, ou
     float4 NormalSpec = TexBuffer.SampleLevel(Sampler, TexCoords, 0);
 
     ViewDepth = DecodeFloatRG(NormalSpec.zw);
-    ViewDepth = ViewDepth <= 0 ? fFarClip : ViewDepth;
+    ViewDepth = ViewDepth > 0 ? ViewDepth : fFarClip;
     AvgDepth = ViewDepth;
     for (int k = 0; k < 8; k++)
     {
         float4 NormalSpec = TexBuffer.SampleLevel(Sampler, TexCoords + NeighborPattern[k] * Offset, 0);
 
         ViewDepth = DecodeFloatRG(NormalSpec.zw);
-        ViewDepth = ViewDepth <= 0 ? fFarClip : ViewDepth;
+        ViewDepth = ViewDepth > 0 ? ViewDepth : fFarClip;
         AvgDepth += ViewDepth;
     }
     AvgDepth /= 9.0f;
@@ -215,7 +216,7 @@ void GetNeighborDepthDiff(Texture2D TexBuffer, SamplerState Sampler, float2 TexC
     float4 NormalSpec = TexBuffer.SampleLevel(Sampler, TexCoords, 0);
 
     ViewDepth = DecodeFloatRG(NormalSpec.zw);
-    ViewDepth = ViewDepth <= 0 ? fFarClip : ViewDepth;
+    ViewDepth = ViewDepth > 0 ? ViewDepth : fFarClip;
     MinDepth = ViewDepth;
     MaxDepth = ViewDepth;
     for (int k = 0; k < 8; k++)
@@ -223,7 +224,7 @@ void GetNeighborDepthDiff(Texture2D TexBuffer, SamplerState Sampler, float2 TexC
         float4 NormalSpec = TexBuffer.SampleLevel(Sampler, TexCoords + NeighborPattern[k] * Offset, 0);
 
         ViewDepth = DecodeFloatRG(NormalSpec.zw);
-        ViewDepth = ViewDepth <= 0 ? fFarClip : ViewDepth;
+        ViewDepth = ViewDepth > 0 ? ViewDepth : fFarClip;
         MinDepth = min(ViewDepth, MinDepth);
         MaxDepth = max(ViewDepth, MaxDepth);
     }

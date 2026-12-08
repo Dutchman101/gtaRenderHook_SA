@@ -58,7 +58,7 @@ void AOLoadNormalsDepth(float2 uv, out float viewZ, out float3 viewNormal)
     const uint2 texel = min(uint2(uv * float2(w, h)), uint2(w - 1, h - 1));
     const float4 nd = txGB1.Load(int3(texel, 0));
     viewZ = DecodeFloatRG(nd.zw);
-    viewZ = viewZ <= 0 ? fFarClip : viewZ;
+    viewZ = viewZ > 0 ? viewZ : fFarClip;
     viewNormal = DecodeNormals(nd.xy);
 }
 
@@ -94,7 +94,7 @@ float AOWideOcclusion(float2 uv, float3 P, float3 N, float viewZ, uint2 pixel)
     // world up in view space; full effect on faces within ~45 degrees of up, none on walls
     const float upness = dot(N, normalize(mView[2].xyz));
     const float receiver = saturate((upness - 0.35f) / 0.35f);
-    const float fade = smoothstep(0.5f, 2.5f, viewZ) * smoothstep(75.0f, 60.0f, viewZ);
+    const float fade = smoothstep(0.5f, 2.5f, viewZ) * (1.0f - smoothstep(60.0f, 75.0f, viewZ));
     if (receiver * fade <= 0)
         return 0;
 
