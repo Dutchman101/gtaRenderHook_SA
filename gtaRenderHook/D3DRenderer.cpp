@@ -61,22 +61,17 @@ static bool ReadHostModeIndex( unsigned int& indexOut )
 }
 
 // Under a managing host the game never takes the display itself, so the window is a popup sized to the chosen
-// mode while the desktop keeps its own size, and the difference is what stays uncovered. These two switch the
-// desktop to the chosen mode and back, and both run where no swap chain exists: the chain below is the blt
-// model, which has no surface to present once the display is reconfigured underneath it.
+// mode while the desktop keeps its own size. Both helpers carry the desktop's rate and put it back, never the size.
 static bool s_bDesktopModeSwitched = false;
 static DEVMODEW s_DesktopModeOriginal{};
 static UINT s_DesktopModeRestoreWidth = 0;
 static UINT s_DesktopModeRestoreHeight = 0;
 
-// Carries the panel's own rate into the switch: a size-only switch leaves Windows on the mode default for that
-// size, usually 60 Hz, and the host reads the desktop rate back into its frame limiter.
+// Carries the panel's own rate into the switch, because the host reads the desktop rate back as its frame ceiling.
 static DWORD DesktopRateForSize( UINT modeWidth, UINT modeHeight )
 {
     // The fastest rate the display offers at that size. Deliberately not capped by the rate already in use: a desktop
-    // sitting at 60 Hz composites at 60 however fast the swap chain asks to present, so a ceiling there reinstates the
-    // cap this exists to remove. A rate the display refuses is dropped by the caller, which then asks for the size on
-    // its own where the size differs, and reports the refusal where the size already matched.
+    // sitting at 60 Hz composites at 60 however fast the swap chain asks to present, so a ceiling here reinstates that cap.
     DWORD highestRate = 0;
     // Asks the display itself rather than reusing a mode list, because this runs before the renderer enumerates one.
     DEVMODEW candidate{};
@@ -107,8 +102,7 @@ static void ApplyDesktopMode( UINT modeWidth, UINT modeHeight )
         {
             char message[224];
             if ( s_bDesktopModeSwitched )
-                snprintf( message, sizeof( message ),
-                          "Desktop mode check skipped: a switch to %ux%u was already applied in this session.", modeWidth, modeHeight );
+                snprintf( message, sizeof( message ), "Desktop mode check skipped: a rate carry was already applied in this session." );
             else
                 snprintf( message, sizeof( message ),
                           "Desktop mode check skipped: the mode the window will use reports no size, so there is nothing to match "
@@ -130,49 +124,35 @@ static void ApplyDesktopMode( UINT modeWidth, UINT modeHeight )
         return;
     }
 
-    // Read before the size test below, not after it: a desktop already at the size the window will be still presents at
-    // whatever rate it is running at, and every present waits for that rate. A matched size is therefore not a reason to
-    // skip the carry, and testing the size first skipped it for every desktop that already matched the game.
-    const DWORD wantedRate = DesktopRateForSize( modeWidth, modeHeight );
+    // Asked at the display's own size, never the game's: a panel driven below its size upscales.
+    const DWORD wantedRate = DesktopRateForSize( current.dmPelsWidth, current.dmPelsHeight );
 
-    // A matched size is only nothing to do when the rate already reaches the fastest the display offers at that size.
-    const bool bSizeMatches = current.dmPelsWidth == modeWidth && current.dmPelsHeight == modeHeight;
-    if ( bSizeMatches && ( wantedRate == 0 || current.dmDisplayFrequency >= wantedRate ) )
+    // wantedRate is 0 when the display reports nothing for its own size.
+    if ( wantedRate == 0 || current.dmDisplayFrequency >= wantedRate )
     {
         // Reported rather than returned on: this is the one outcome a reader cannot tell apart from the function never
         // running, and it is the outcome that decides whether the panel is the frame ceiling.
         char message[224];
         if ( wantedRate == 0 )
             snprintf( message, sizeof( message ),
-                      "Desktop mode left alone: the desktop is already %ux%u and the display reports no rate for that size, so "
-                      "there is no faster one to carry.", modeWidth, modeHeight );
+                      "Desktop mode left alone: the display reports no rate for its own %lux%lu, so there is no faster one to carry.",
+                      current.dmPelsWidth, current.dmPelsHeight );
         else
             snprintf( message, sizeof( message ),
-                      "Desktop mode left alone: the desktop is already %ux%u at %lu Hz, which reaches the %lu Hz the display "
-                      "offers at that size.", modeWidth, modeHeight, current.dmDisplayFrequency, wantedRate );
+                      "Desktop mode left alone: the desktop is already %lux%lu at %lu Hz, which reaches the %lu Hz the display "
+                      "offers at that size.", current.dmPelsWidth, current.dmPelsHeight, current.dmDisplayFrequency, wantedRate );
         g_pDebug->printRecord( message );
         return;
     }
 
     DEVMODEW wanted = current;
-    wanted.dmPelsWidth = modeWidth;
-    wanted.dmPelsHeight = modeHeight;
     wanted.dmDisplayFrequency = wantedRate;
-    wanted.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | ( wantedRate != 0 ? DM_DISPLAYFREQUENCY : 0 );
+    wanted.dmFields = DM_DISPLAYFREQUENCY;
     // The read does not carry driver private data, so the record restored later must not claim any.
     wanted.dmDriverExtra = 0;
 
-    // CDS_FULLSCREEN is what makes the switch temporary, and a session that dies never reaches RestoreDesktopMode.
-    LONG result = ChangeDisplaySettingsExW( nullptr, &wanted, nullptr, CDS_FULLSCREEN, nullptr );
-    // The size is what has to cover the window, so a refused rate is dropped and the size is asked for again alone.
-    // Only when the size differs: a matched size leaves nothing to ask for alone, because the rate was the whole switch.
-    const bool bRateRefused = result != DISP_CHANGE_SUCCESSFUL && wantedRate != 0;
-    if ( bRateRefused && !bSizeMatches )
-    {
-        wanted.dmDisplayFrequency = 0;
-        wanted.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
-        result = ChangeDisplaySettingsExW( nullptr, &wanted, nullptr, CDS_FULLSCREEN, nullptr );
-    }
+    // CDS_FULLSCREEN makes the switch temporary, and a session that dies never reaches RestoreDesktopMode. The size stays the desktop's.
+    const LONG result = ChangeDisplaySettingsExW( nullptr, &wanted, nullptr, CDS_FULLSCREEN, nullptr );
 
     char message[224];
     if ( result == DISP_CHANGE_SUCCESSFUL )
@@ -183,42 +163,34 @@ static void ApplyDesktopMode( UINT modeWidth, UINT modeHeight )
         s_DesktopModeRestoreHeight = current.dmPelsHeight;
         s_bDesktopModeSwitched = true;
         // Report the rate the display settled on rather than the one asked for: a driver can accept and still settle elsewhere.
-        char asked[48];
-        if ( wantedRate != 0 )
-            snprintf( asked, sizeof( asked ), "asked for %lu Hz", wantedRate );
-        else
-            snprintf( asked, sizeof( asked ), "with no rate asked for" );
         DEVMODEW applied{};
         applied.dmSize = sizeof( applied );
         if ( EnumDisplaySettingsExW( nullptr, ENUM_CURRENT_SETTINGS, &applied, 0 ) )
         {
-            snprintf( message, sizeof( message ), "Desktop mode switched from %ux%u to %ux%u at %lu Hz, %s, before the swap chain exists.",
-                      s_DesktopModeRestoreWidth, s_DesktopModeRestoreHeight, modeWidth, modeHeight, applied.dmDisplayFrequency, asked );
+            snprintf( message, sizeof( message ), "Desktop rate carried from %lu Hz to %lu Hz at %lux%lu, asked for %lu Hz, before the swap "
+                                                  "chain exists.",
+                      current.dmDisplayFrequency, applied.dmDisplayFrequency, current.dmPelsWidth, current.dmPelsHeight, wantedRate );
         }
         else
         {
-            snprintf( message, sizeof( message ), "Desktop mode switched from %ux%u to %ux%u, %s, before the swap chain exists; the rate "
-                                                  "settled on could not be read back.",
-                      s_DesktopModeRestoreWidth, s_DesktopModeRestoreHeight, modeWidth, modeHeight, asked );
+            snprintf( message, sizeof( message ), "Desktop rate asked to go from %lu Hz to %lu Hz at %lux%lu, before the swap chain exists; "
+                                                  "the rate settled on could not be read back.",
+                      current.dmDisplayFrequency, wantedRate, current.dmPelsWidth, current.dmPelsHeight );
         }
         g_pDebug->printRecord( message );
-        if ( bRateRefused )
+        // Tells a deliberate skip from a switch that failed.
+        if ( current.dmPelsWidth != modeWidth || current.dmPelsHeight != modeHeight )
         {
-            snprintf( message, sizeof( message ), "Desktop mode rate %lu Hz was refused at %ux%u, so the size was switched without it.",
-                      wantedRate, modeWidth, modeHeight );
-            g_pDebug->printError( message );
+            snprintf( message, sizeof( message ), "Desktop left at its own %lux%lu: %ux%u is a different size, and switching the display to it "
+                                                  "would upscale the screen.",
+                      current.dmPelsWidth, current.dmPelsHeight, modeWidth, modeHeight );
+            g_pDebug->printRecord( message );
         }
     }
     else
     {
-        // Named by what was actually asked for: with a matched size the switch was the rate alone, and reporting a size
-        // switch there would describe a change that was never requested.
-        if ( bSizeMatches )
-            snprintf( message, sizeof( message ), "Desktop mode left alone: the rate change to %lu Hz at %ux%u was refused with %ld.",
-                      wantedRate, modeWidth, modeHeight, result );
-        else
-            snprintf( message, sizeof( message ), "Desktop mode left alone: the switch to %ux%u was refused with %ld.", modeWidth, modeHeight,
-                      result );
+        snprintf( message, sizeof( message ), "Desktop mode left alone: the rate change to %lu Hz at %lux%lu was refused with %ld.", wantedRate,
+                  current.dmPelsWidth, current.dmPelsHeight, result );
         g_pDebug->printError( message );
     }
 }
@@ -234,9 +206,7 @@ static void RestoreDesktopMode()
     char message[192];
     if ( result != DISP_CHANGE_SUCCESSFUL )
     {
-        // The flag stays set because the desktop is still at the game mode: clearing it here would let a later switch
-        // read the game mode back as the desktop's own and restore that instead, losing the size the user chose. The
-        // retry is bounded because only Close and the destructor reach this, and the error is claimed once either way.
+        // Flag stays set: the desktop still holds the carried rate, so a later switch would read it as the user's own.
         snprintf( message, sizeof( message ), "Desktop mode restore to %ux%u was refused with %ld.", s_DesktopModeRestoreWidth,
                   s_DesktopModeRestoreHeight, result );
         g_pDebug->printError( message );
@@ -496,7 +466,7 @@ bool CD3DRenderer::InitDevice()
         }
     }
 
-    // Hosts save the resolution but dont hand it back; index 0 keeps the smallest mode.
+    // Hosts save the resolution but dont hand it back. Index 0 is the desktop under a managing host, else the smallest.
     if ( !s_bModeDecided && m_vAdapterModes.size() > 1 )
     {
         const int storedWidth = gDebugSettings.GetInt( "ModeWidth" );
@@ -558,13 +528,19 @@ bool CD3DRenderer::InitDevice()
             }
         }
 
-        if ( !bRestored && bHostIndexRead && hostModeIndex > 0 && hostModeIndex < m_vAdapterModes.size() )
+        // The host's index is reported, never adopted: it was saved against the adapter's own order and
+        // this list is sorted by width, so the number names a different mode. The stored size is the only way back.
+        if ( bHostIndexRead && hostModeIndex > 0 )
         {
-            restoreIndex = hostModeIndex;
-            bRestored = true;
-            restoreSource = "the host's recorded mode index";
+            char notAdopted[224];
+            snprintf( notAdopted, sizeof( notAdopted ),
+                      "Display mode: the host index %u was not adopted, because it was recorded against a different mode order.",
+                      hostModeIndex );
+            g_pDebug->printRecord( notAdopted );
         }
 
+        // The window rectangle is reported, never adopted: it is whatever the boot path or an earlier run left, so it cant
+        // be told from a size the player chose. Index 0 stays the desktop until the host asks for a mode.
         if ( !bRestored )
         {
             RECT windowRect{};
@@ -574,16 +550,13 @@ bool CD3DRenderer::InitDevice()
                 const UINT windowHeight = static_cast<UINT>( windowRect.bottom );
                 if ( windowWidth < m_desktopMode.Width || windowHeight < m_desktopMode.Height )
                 {
-                    for ( UINT i = 1; i < m_vAdapterModes.size(); i++ )
-                    {
-                        if ( m_vAdapterModes[i].Width == windowWidth && m_vAdapterModes[i].Height == windowHeight )
-                        {
-                            restoreIndex = i;
-                            bRestored = true;
-                            restoreSource = "the window size";
-                            break;
-                        }
-                    }
+                    char windowRecord[256];
+                    snprintf( windowRecord, sizeof( windowRecord ),
+                              "Display mode: the window reports %ux%u under a %ux%u desktop, with a stored size of %dx%d, "
+                              "so it was not adopted.",
+                              windowWidth, windowHeight, m_desktopMode.Width, m_desktopMode.Height, storedWidth,
+                              storedHeight );
+                    g_pDebug->printRecord( windowRecord );
                 }
             }
         }
@@ -601,12 +574,15 @@ bool CD3DRenderer::InitDevice()
         }
         else
         {
-            // printError: printMsg needs DebugMessaging, which doesnt hold this early.
+            // printMsg needs DebugMessaging this early, and a first launch cant match anything, so only a stale stored size errors.
             char message[192];
             snprintf( message, sizeof( message ),
                       "No display mode matched: host index %s, stored size %dx%d, across %u modes.",
                       hostIndexText, storedWidth, storedHeight, static_cast<unsigned>( m_vAdapterModes.size() ) );
-            g_pDebug->printError( message );
+            if ( storedWidth > 0 && storedHeight > 0 )
+                g_pDebug->printError( message );
+            else
+                g_pDebug->printRecord( message );
         }
     }
     else

@@ -1180,46 +1180,223 @@ bool CRwD3D1XEngine::CameraBeginUpdate( RwCamera *camera )
         // Nothing renders into a zero sized swap chain, and this size goes to the camera and post rasters.
         currModeDesc = m_pRenderer->getDesktopModeDesc();
     }
-    if ( camera->frameBuffer && RwRasterGetType( camera->frameBuffer ) != rwRASTERTYPECAMERATEXTURE )
+    // A failed rebuild leaves no raster for the gate below to compare, so the request is held and re-entered.
+    const bool bPendingFrameRebuild =
+        m_bFrameRasterRebuildPending && camera == Scene.m_pRwCamera && camera->frameBuffer == nullptr;
+    // Separate kinds: a raster behind a chain that already presents at the mode shouldn't apply the mode again.
+    const bool bChainDisagrees = m_pRenderer->getWidth() != currModeDesc.Width || m_pRenderer->getHeight() != currModeDesc.Height;
+    const bool bRasterDisagrees = camera->frameBuffer != nullptr &&
+                                  ( static_cast<UINT>( camera->frameBuffer->width ) != m_pRenderer->getWidth() ||
+                                    static_cast<UINT>( camera->frameBuffer->height ) != m_pRenderer->getHeight() );
+    // Zero size is refused here too: rebuilding at it would swap a working camera raster for one that can never present.
+    const bool bRasterOnlyRebuild = !bChainDisagrees && m_pRenderer->getWidth() != 0 && m_pRenderer->getHeight() != 0 &&
+                                    ( bPendingFrameRebuild || bRasterDisagrees );
+    // The flag describes the game camera, so another camera must neither arm it nor clear what that camera still owns.
+    const bool bOwnsRebuildRequest = camera == Scene.m_pRwCamera;
+    if ( bPendingFrameRebuild || ( camera->frameBuffer && RwRasterGetType( camera->frameBuffer ) != rwRASTERTYPECAMERATEXTURE ) )
     {
-        // If we have different client window sizes we must resize it.
-        if ( currModeDesc.Width != 0 && currModeDesc.Height != 0 &&
-             ( m_pRenderer->getWidth() != currModeDesc.Width || m_pRenderer->getHeight() != currModeDesc.Height ) )
+        // The raster has to agree with the chain, not the mode: both are set from each other at device creation, so
+        // they match while the raster still holds the size the game opened at. Retries are spaced.
+        // The delay alone decides, since the flag can be clear while the chain still disagrees. Only its arming camera spends it.
+        if ( m_nFrameRebuildRetryDelay > 0 )
         {
-            auto swapChain = m_pRenderer->getSwapChain();
-            m_pRenderer->setSize( currModeDesc.Width, currModeDesc.Height );
-            g_pStateMgr->SetScreenSize( static_cast<float>( currModeDesc.Width ), static_cast<float>( currModeDesc.Height ) );
+            if ( bOwnsRebuildRequest )
+                --m_nFrameRebuildRetryDelay;
+        }
+        else if ( bRasterOnlyRebuild )
+        {
+            // Only the raster is behind here. Unbind before the release, or the state manager compares against a view thats gone.
+            g_pStateMgr->SetRenderTargets( 0, nullptr, nullptr );
+            g_pStateMgr->FlushRenderTargets();
+            m_pRenderer->getContext()->Flush();
+            if ( camera->frameBuffer )
+                RwRasterDestroy( camera->frameBuffer );
+            camera->frameBuffer          = nullptr;
+            if ( bOwnsRebuildRequest )
+                m_bFrameRasterRebuildPending = true;
+            // The post chain builds its rasters from the published screen size, and only while the change flag is set,
+            // so all of it goes out before the create even when that fails. Skip it and the world reaches this frame stretched.
+            const UINT chainWidth  = m_pRenderer->getWidth();
+            const UINT chainHeight = m_pRenderer->getHeight();
+            g_pStateMgr->SetScreenSize( static_cast<float>( chainWidth ), static_cast<float>( chainHeight ) );
+            RsGlobal.maximumWidth  = static_cast<RwInt32>( chainWidth );
+            RsGlobal.maximumHeight = static_cast<RwInt32>( chainHeight );
             if ( camera->zBuffer )
             {
-                camera->zBuffer->width  = currModeDesc.Width;
-                camera->zBuffer->height = currModeDesc.Height;
+                camera->zBuffer->width  = static_cast<RwInt32>( chainWidth );
+                camera->zBuffer->height = static_cast<RwInt32>( chainHeight );
                 m_pRastersToReload.push_back( camera->zBuffer );
+                // The depth surface is reallocated from that request, so its first use is cleared.
+                bResized = true;
             }
-            RsGlobal.maximumWidth  = currModeDesc.Width;
-            RsGlobal.maximumHeight = currModeDesc.Height;
-#ifdef USE_ANTTWEAKBAR
-            // The frame gate this is reached through is about the managers and pipelines a Start builds, and a Start
-            // publishes it whether or not TwInit succeeded, so it doesnt answer whether the library is up. A window size
-            // only means something to a library that was initialised, so it goes under the settings holder's own record.
-            if ( SettingsHolder::Instance()->IsGUILibraryAvailable() )
-                TwWindowSize( currModeDesc.Width, currModeDesc.Height );
-#endif
-            RwRasterDestroy( camera->frameBuffer );
-            swapChain->ResizeTarget( &currModeDesc );
-            swapChain->ResizeBuffers( 1, currModeDesc.Width, currModeDesc.Height, currModeDesc.Format, DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH );
-            camera->frameBuffer = RwRasterCreate( currModeDesc.Width, currModeDesc.Height, 32, rwRASTERDONTALLOCATE | rwRASTERTYPECAMERA );
+            // Set with the queue push above rather than conditionally, because this flag is what drains that queue.
             m_bScreenSizeChanged = true;
-            bResized             = true;
-
-            if ( gDebugSettings.GetToggleField( "Windowed" ) )
+            camera->frameBuffer = RwRasterCreate( static_cast<RwInt32>( chainWidth ), static_cast<RwInt32>( chainHeight ), 32,
+                                                  rwRASTERDONTALLOCATE | rwRASTERTYPECAMERA );
+            if ( camera->frameBuffer != nullptr )
             {
-                SetWindowLongPtr( m_pRenderer->getHWND(), GWL_STYLE, WS_POPUP | WS_VISIBLE );
-                SetWindowLongPtr( m_pRenderer->getHWND(), GWL_EXSTYLE, 0 );
+                if ( bOwnsRebuildRequest )
+                    m_bFrameRasterRebuildPending = false;
             }
-            SetWindowPos( m_pRenderer->getHWND(), nullptr, 0, 0, currModeDesc.Width, currModeDesc.Height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED );
+            else
+            {
+                g_pDebug->printError( "The camera raster could not be rebuilt at the size the swap chain already presents at." );
+                m_nFrameRebuildRetryDelay = 60;
+            }
+        }
+        else if ( currModeDesc.Width != 0 && currModeDesc.Height != 0 &&
+             ( bPendingFrameRebuild || bChainDisagrees || bRasterDisagrees ) )
+        {
+            auto swapChain = m_pRenderer->getSwapChain();
+            if ( swapChain == nullptr )
+            {
+                // No chain means the device was never completed: nothing below runs, so no freed view is left bound.
+                static bool s_bChainMissingReported = false;
+                if ( !s_bChainMissingReported )
+                {
+                    s_bChainMissingReported = true;
+                    g_pDebug->printError( "The swap chain is missing at the resize gate, so the resize was skipped." );
+                }
+                return false;
+            }
+            // ResizeBuffers refuses while any view lives, and the merger still binds this one, so unbind and flush first.
+            g_pStateMgr->SetRenderTargets( 0, nullptr, nullptr );
+            g_pStateMgr->FlushRenderTargets();
+            m_pRenderer->getContext()->Flush();
+            if ( camera->frameBuffer )
+                RwRasterDestroy( camera->frameBuffer );
+            camera->frameBuffer          = nullptr;
+            if ( bOwnsRebuildRequest )
+                m_bFrameRasterRebuildPending = true;
+            // ResizeTarget moves the window itself and can fail on its own account, so its result is folded into the resize.
+            const HRESULT targetResult = swapChain->ResizeTarget( &currModeDesc );
+            const bool bTargetStepFailed = FAILED( targetResult );
+            const HRESULT resizeResult =
+                bTargetStepFailed ? targetResult
+                                  : swapChain->ResizeBuffers( 1, currModeDesc.Width, currModeDesc.Height, currModeDesc.Format, DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH );
+            if ( SUCCEEDED( resizeResult ) )
+            {
+                m_pRenderer->setSize( currModeDesc.Width, currModeDesc.Height );
+                g_pStateMgr->SetScreenSize( static_cast<float>( currModeDesc.Width ), static_cast<float>( currModeDesc.Height ) );
+                if ( camera->zBuffer )
+                {
+                    camera->zBuffer->width  = currModeDesc.Width;
+                    camera->zBuffer->height = currModeDesc.Height;
+                    m_pRastersToReload.push_back( camera->zBuffer );
+                }
+                RsGlobal.maximumWidth  = currModeDesc.Width;
+                RsGlobal.maximumHeight = currModeDesc.Height;
+#ifdef USE_ANTTWEAKBAR
+                // The frame gate is published by a Start whether or not TwInit succeeded, so it doesnt answer whether the
+                // library is up. A window size goes under the settings holder's record.
+                if ( SettingsHolder::Instance()->IsGUILibraryAvailable() )
+                    TwWindowSize( currModeDesc.Width, currModeDesc.Height );
+#endif
+                camera->frameBuffer = RwRasterCreate( currModeDesc.Width, currModeDesc.Height, 32, rwRASTERDONTALLOCATE | rwRASTERTYPECAMERA );
+                // A null here is no frame at all, not a smaller one, so the request stays pending rather than being dropped.
+                if ( camera->frameBuffer != nullptr )
+                {
+                    if ( bOwnsRebuildRequest )
+                        m_bFrameRasterRebuildPending = false;
+                }
+                else
+                    g_pDebug->printError( "The camera raster could not be created at the size the swap chain was resized to." );
+                m_bScreenSizeChanged = true;
+                bResized             = true;
+
+                if ( gDebugSettings.GetToggleField( "Windowed" ) )
+                {
+                    SetWindowLongPtr( m_pRenderer->getHWND(), GWL_STYLE, WS_POPUP | WS_VISIBLE );
+                    SetWindowLongPtr( m_pRenderer->getHWND(), GWL_EXSTYLE, 0 );
+                }
+                if ( !SetWindowPos( m_pRenderer->getHWND(), nullptr, 0, 0, currModeDesc.Width, currModeDesc.Height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED ) )
+                {
+                    // A stale window is the same stretching, and the gate wont re-enter once the sizes agree, so this is reported.
+                    g_pDebug->printError( "The window could not be resized to the size the swap chain was resized to; the client area and the chain now disagree." );
+                }
+            }
+            else
+            {
+                // The raster was released to attempt the resize, so it is rebuilt from the chain's own description, and
+                // the target mode is put back because that step can succeed while this fails.
+                DXGI_SWAP_CHAIN_DESC chainDesc{};
+                const bool bDescribed = SUCCEEDED( swapChain->GetDesc( &chainDesc ) );
+                UINT chainWidth  = m_pRenderer->getWidth();
+                UINT chainHeight = m_pRenderer->getHeight();
+                if ( bDescribed )
+                {
+                    chainWidth  = chainDesc.BufferDesc.Width;
+                    chainHeight = chainDesc.BufferDesc.Height;
+                    // Puts the display back even if the forward step failed, since thats the driver's to guarantee. No report then, once per episode.
+                    const HRESULT hrRestoreTarget = swapChain->ResizeTarget( &chainDesc.BufferDesc );
+                    static bool s_bTargetRestoreReported = false;
+                    if ( SUCCEEDED( hrRestoreTarget ) )
+                    {
+                        s_bTargetRestoreReported = false;
+                    }
+                    else if ( !bTargetStepFailed && !s_bTargetRestoreReported )
+                    {
+                        s_bTargetRestoreReported = true;
+                        g_pDebug->printError( "The window could not be returned to the mode the chain is still presenting at after a refused resize." );
+                    }
+                }
+                if ( chainWidth != 0 && chainHeight != 0 )
+                {
+                    camera->frameBuffer = RwRasterCreate( static_cast<RwInt32>( chainWidth ), static_cast<RwInt32>( chainHeight ), 32, rwRASTERDONTALLOCATE | rwRASTERTYPECAMERA );
+                    // Nothing is left to rebuild from if this fails, so the request stays pending for a spaced retry.
+                    if ( camera->frameBuffer != nullptr )
+                    {
+                        if ( bOwnsRebuildRequest )
+                            m_bFrameRasterRebuildPending = false;
+                    }
+                    else
+                        g_pDebug->printError( "The camera raster could not be rebuilt at the size the chain still holds after a refused resize." );
+                }
+                // Counted per refusal, not per frame: the first sighting of each size and result is reported and a
+                // recent repeat stays silent, so a budget of 8 exhausts distinct refusals rather than repeats.
+                const long long refusalKey[3] = { static_cast<long long>( currModeDesc.Width ),
+                                                  static_cast<long long>( currModeDesc.Height ),
+                                                  static_cast<long long>( resizeResult ) };
+                static long long s_recentRefusals[8][3] = {};
+                static int s_nRefusalsSeen = 0;
+                const int refusalsHeld = s_nRefusalsSeen < 8 ? s_nRefusalsSeen : 8;
+                bool bRefusalReported = false;
+                for ( int i = 0; i < refusalsHeld && !bRefusalReported; i++ )
+                    bRefusalReported = s_recentRefusals[i][0] == refusalKey[0] && s_recentRefusals[i][1] == refusalKey[1] &&
+                                       s_recentRefusals[i][2] == refusalKey[2];
+                if ( !bRefusalReported )
+                {
+                    // Oldest entry is displaced, so a refusal returning after 7 others is reported again.
+                    const int slot = s_nRefusalsSeen % 8;
+                    ++s_nRefusalsSeen;
+                    for ( int i = 0; i < 3; i++ )
+                        s_recentRefusals[slot][i] = refusalKey[i];
+                    // Stack buffer instead of concatenations, and the string printError builds is made inside its own guard.
+                    char report[224]{};
+                    snprintf( report, sizeof( report ),
+                              "%s to %ux%u (HRESULT %lld); the frame stays at the chain's own size and the resize is retried after a short delay.",
+                              bTargetStepFailed ? "ResizeTarget refused the window resize" : "Swap chain refused a resize",
+                              currModeDesc.Width, currModeDesc.Height, static_cast<long long>( resizeResult ) );
+                    g_pDebug->printError( report );
+                }
+            }
+            // Whatever failed here repeats if retried at once, so the next attempt waits instead of running every frame.
+            // Tests the state the attempt left behind: a refusal that rebuilt from the chain size clears the flag.
+            if ( ( bOwnsRebuildRequest && m_bFrameRasterRebuildPending ) ||
+                 m_pRenderer->getWidth() != currModeDesc.Width || m_pRenderer->getHeight() != currModeDesc.Height )
+                m_nFrameRebuildRetryDelay = 60;
         }
         if ( m_bScreenSizeChanged )
             ReloadTextures();
+    }
+    if ( m_bFrameRasterRebuildPending && Scene.m_pRwCamera != nullptr && Scene.m_pRwCamera->frameBuffer == nullptr )
+    {
+        // The camera is not begun over a pointer that names nothing. The test is on the game camera, not the flag,
+        // because the mirror pass renders through that camera with its own buffer, so a refusal there would answer
+        // a call whose end still arrives. Skipping BeginUpdate doesnt stop the draw, and the freed view is unbound here.
+        g_pStateMgr->SetRenderTargets( 0, nullptr, nullptr );
+        g_pStateMgr->FlushRenderTargets();
+        return false;
     }
     if ( camera->frameBuffer && camera->frameBuffer->cType == rwRASTERTYPECAMERATEXTURE )
     {

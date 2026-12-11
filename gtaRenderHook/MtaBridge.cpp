@@ -1246,6 +1246,13 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
             pBackBuffer->GetDevice( &pRawDevice9 );
         m_bSceneRanThisFrame = false;
     }
+
+    // Read before the surface is released: a device keeps its creation size until reset, so the target is
+    // the only authority, and the record can agree with the chain while the target doesnt.
+    D3DSURFACE_DESC liveTargetDesc{};
+    const bool bLiveTargetRead = SUCCEEDED( pBackBuffer->GetDesc( &liveTargetDesc ) );
+    const unsigned int liveTargetWidth = ( bLiveTargetRead && liveTargetDesc.Width != 0 ) ? liveTargetDesc.Width : m_uiSurfaceWidth;
+    const unsigned int liveTargetHeight = ( bLiveTargetRead && liveTargetDesc.Height != 0 ) ? liveTargetDesc.Height : m_uiSurfaceHeight;
     pBackBuffer->Release();
     if ( FAILED( hrBind ) )
     {
@@ -1270,10 +1277,10 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
 
     IDirect3DDevice9* pSceneDev9 = ( pRawDevice9 != nullptr && pRawDevice9 != m_pDevice9 ) ? pRawDevice9 : m_pDevice9;
 
-    // Screen space over the whole back buffer, and a leftover viewport would clip the quad.
+    // Whole back buffer in screen space, or a leftover viewport clips the quad. Sized from the live target, not the record.
     D3DVIEWPORT9 viewport{};
-    viewport.Width = m_uiSurfaceWidth;
-    viewport.Height = m_uiSurfaceHeight;
+    viewport.Width = liveTargetWidth;
+    viewport.Height = liveTargetHeight;
     viewport.MinZ = 0.0f;
     viewport.MaxZ = 1.0f;
     m_pDevice9->SetViewport( &viewport );
@@ -1393,9 +1400,9 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
 
     m_pDevice9->SetTexture( 0, m_pTexture9 );
 
-    // Half pixel offset lands on pixel centres, and the quad covers the frame size unscaled.
-    const float width = static_cast<float>( m_uiSourceWidth );
-    const float height = static_cast<float>( m_uiSourceHeight );
+    // Half pixel offset lands on pixel centres, and the quad covers the live target so an older one is filled, not cornered.
+    const float width = static_cast<float>( liveTargetWidth );
+    const float height = static_cast<float>( liveTargetHeight );
     const SScreenVertex quad[4] = {
         { -0.5f, -0.5f, 0.0f, 1.0f, 0.0f, 0.0f },
         { width - 0.5f, -0.5f, 0.0f, 1.0f, 1.0f, 0.0f },

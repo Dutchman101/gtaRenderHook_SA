@@ -114,6 +114,10 @@ public:
     RwRaster * CreateD3D9Raster( RwInt32 width, RwInt32 height, D3DFORMAT format, RwInt32 flags );
     std::list<RwRaster*> m_pRastersToReload{};
     bool m_bScreenSizeChanged = false;
+    // A resize that freed the camera raster and couldnt rebuild it leaves nothing to compare, so the request is carried here rather than dropped.
+    bool m_bFrameRasterRebuildPending = false;
+    // Frames left before the next attempt. 0 attempts now, armed only after a failed attempt.
+    int m_nFrameRebuildRetryDelay = 0;
 };
 
 // True only between a Start that finished building every manager and pipeline and the first release in Stop, and false
