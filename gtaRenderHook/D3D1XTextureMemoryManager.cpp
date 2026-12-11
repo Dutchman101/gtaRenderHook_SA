@@ -5,21 +5,22 @@
 #include "D3D1XTextureMemoryManager.h"
 #include "D3D1XBaseTexture.h"
 
-std::list<CD3D1XBaseTexture*> CD3D1XTextureMemoryManager::textureList = {};
+std::unordered_set<CD3D1XBaseTexture*> CD3D1XTextureMemoryManager::textureList = {};
 
 void CD3D1XTextureMemoryManager::AddNew( CD3D1XBaseTexture* &tex )
 {
-    textureList.push_back( tex );
+    // A texture added twice is held once, which is what the single release in Remove needs: the container answers
+    // whether it holds the texture at all, not how many times it was told about it.
+    textureList.insert( tex );
 }
 
 void CD3D1XTextureMemoryManager::Remove( CD3D1XBaseTexture * &tex )
 {
-    // This list is what decides whether the call owns the release. A raster outlives the registry whenever its destroy
-    // was refused for want of a device, and the destroy that finally arrives then names a texture Shutdown has already
-    // deleted, so only a texture the list still holds is released here. The raster's slot is cleared on both paths.
-    const auto uiHeldBefore = textureList.size();
-    textureList.remove( tex );
-    const bool bHeld = textureList.size() != uiHeldBefore;
+    // This list is what decides whether the call owns the release. Shutdown deletes every texture the list holds and
+    // empties it, while the rasters that name those textures belong to the engine and are untouched there, so a destroy
+    // arriving after that teardown names a texture this side has already deleted. Only a texture the list still holds is
+    // released here.
+    const bool bHeld = textureList.erase( tex ) != 0;
     if ( bHeld )
         delete tex;
     // The name the caller passed in is the raster's own slot, and it is cleared on both paths. A slot left naming
@@ -30,13 +31,16 @@ void CD3D1XTextureMemoryManager::Remove( CD3D1XBaseTexture * &tex )
 
 void CD3D1XTextureMemoryManager::Shutdown()
 {
-    // No parent is followed from here. A raster belongs to the engine and is released by the engine, and a destroy this
-    // plugin refuses for want of a device leaves that raster's texture in this list, so a parent can already be an
-    // address that was given back: a test for null says nothing about that, because the address is not null and the
-    // field past it is read from released memory. The raster's own slot is left alone because RasterDestroy clears it
-    // when a destroy is accepted and RasterCreate writes it when a raster is built again. What this emptying doesnt
-    // reach is a raster whose destroy stays refused past the next Start, which republishes the frame gate: that raster
-    // keeps a slot naming a texture deleted here, and SetRaster reads such a slot rather than clearing it.
+    // No parent is followed from here. Every texture in this list was added by RasterCreate and no raster references
+    // another, so the rasters behind these textures are engine-owned and can already be addresses that were given back:
+    // a test for null says nothing about that, because the address is not null and the field past it is read from
+    // released memory. The rasters' own slots are left alone because RasterDestroy clears one when a destroy is
+    // accepted and RasterCreate writes it whenever the raster is built again. What this emptying does not reach is a
+    // raster that is neither destroyed nor rebuilt, whose slot keeps naming a texture deleted here until something
+    // samples it; SetRaster reads such a slot rather than clearing it, and the RasterCreate reset is what eventually
+    // covers it.
+    // The destructors below free device resources only and never touch this container, which is what keeps the loop
+    // below safe: an insertion from a destructor would rehash and invalidate the iterator the loop holds.
     for ( auto &tex : textureList )
         delete tex;
     // The list outlives this call, so what it still holds names textures that no longer exist. Emptied instead of just released,

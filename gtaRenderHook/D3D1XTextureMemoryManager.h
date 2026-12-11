@@ -9,8 +9,11 @@ class CD3D1XBaseTexture;
 class CD3D1XTextureMemoryManager
 {
 public:
-    // todo: replace with faster structure, pool for example
-    static std::list<CD3D1XBaseTexture*> textureList;
+    // Chosen for removal rather than for order: every raster destruction removes one entry, and a removal that scans
+    // the whole container costs the live texture count on a path that runs per texture rather than per frame. A pool
+    // would trade that for a fixed ceiling on live textures, which this does not impose. Nothing outside this manager
+    // reads it, so no order is promised to anyone.
+    static std::unordered_set<CD3D1XBaseTexture*> textureList;
     /*!
         Adds texture reference to texture list.
     */
