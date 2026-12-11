@@ -107,6 +107,9 @@ public:
     // True for the mode index asked for before the device existed, which the game repeats once up.
     static bool IsBootModeEcho( unsigned int modeIndex );
     void SetRenderTargetsAndUAVs( RwRaster ** rasters, RwRaster ** uavs, RwRaster *zBuffer, RwUInt32 rasterCount, RwUInt32 uavCount, RwUInt32 uavStart );
+    // Binds the same targets SetRenderTargets would bind, without clearing them. The post-tonemap overlays bind the
+    // camera target to draw over a frame that is already finished, so a clearing bind there erases what they land on.
+    void BindRenderTargetsNoClear( RwRaster ** rasters, RwRaster *zBuffer, RwUInt32 rasterCount );
     void ReloadTextures();
     RwRaster * CreateD3D9Raster( RwInt32 width, RwInt32 height, D3DFORMAT format, RwInt32 flags );
     std::list<RwRaster*> m_pRastersToReload{};

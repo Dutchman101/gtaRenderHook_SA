@@ -813,7 +813,17 @@ void CD3D1XStateManager::FlushStates()
                 g_pDebug->printMsg( "Blend state: SRC:" + to_string( m_blendDesc.RenderTarget[0].SrcBlend ) + " DST: " +
                                     to_string( m_blendDesc.RenderTarget[0].DestBlend ) + " Blend: " +
                                     to_string( m_blendDesc.RenderTarget[0].BlendEnable ), 2 );
-            context->OMSetBlendState( m_pBlendState, 0, UINT_MAX );
+            // An unhandled combination has no cached state to bind, so it is created from the description rather than
+            // replaced by alpha blending, which is a different blend than the one that was asked for.
+            if ( m_pBlendState == nullptr )
+                CALL_D3D_API( dev->CreateBlendState( &m_blendDesc, &m_pBlendState ), "Failed to create blend state" );
+            // The create can fail, and a failed create also leaves nothing to bind. The fallback is bound through a
+            // local rather than cached, since caching it would answer this description with alpha blending from then on.
+            ID3D11BlendState* pBlendToBind = m_pBlendState;
+            if ( pBlendToBind == nullptr )
+                pBlendToBind = m_pBlendState_AlphaBlend;
+            if ( pBlendToBind != nullptr )
+                context->OMSetBlendState( pBlendToBind, 0, UINT_MAX );
         }
         else
         {
@@ -824,7 +834,13 @@ void CD3D1XStateManager::FlushStates()
                                 to_string( m_blendDesc.RenderTarget[0].DestBlend ) + " Blend: " +
                                 to_string( m_blendDesc.RenderTarget[0].BlendEnable ), 2 );
             //m_pBlendState;m_pBlendStateCache[found];
-            context->OMSetBlendState( m_pBlendState, 0, UINT_MAX );
+            // The realtime create can fail, and a failed create also leaves nothing to bind. Bound through a local for
+            // the same reason as above: the cache keeps the state that belongs to this description.
+            ID3D11BlendState* pBlendToBind = m_pBlendState;
+            if ( pBlendToBind == nullptr )
+                pBlendToBind = m_pBlendState_AlphaBlend;
+            if ( pBlendToBind != nullptr )
+                context->OMSetBlendState( pBlendToBind, 0, UINT_MAX );
         }
         m_blendDescOld = m_blendDesc;
     }
@@ -1034,8 +1050,23 @@ void CD3D1XStateManager::InvalidateStateCache()
     if ( g_pRenderBuffersMgr )
         g_pRenderBuffersMgr->RebindConstantBuffers();
     FlushStates();
+    // The device kept its bindings while the external pass ran, so the cache reads them back from the device instead of
+    // reporting an empty pipeline. Emptying the cache here would arm a flush that unbinds every render target, and the
+    // stage that draws next may rely on the binding it left in place rather than asking for one of its own.
+    ID3D11RenderTargetView * liveRenderTargets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+    ID3D11DepthStencilView * liveDepthStencil = nullptr;
+    context->OMGetRenderTargets( D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, liveRenderTargets, &liveDepthStencil );
+    // The query hands back a reference per view and the cache holds borrowed pointers, so each reference is returned
+    // here; keeping it would leak one reference for every invalidation.
     for ( int i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; i++ )
-        m_pCurrentRenderTargets[i] = nullptr;
-    m_pCurrentDepthStencilView       = nullptr;
+    {
+        m_pCurrentRenderTargets[i] = liveRenderTargets[i];
+        if ( liveRenderTargets[i] != nullptr )
+            liveRenderTargets[i]->Release();
+    }
+    m_pCurrentDepthStencilView       = liveDepthStencil;
+    if ( liveDepthStencil != nullptr )
+        liveDepthStencil->Release();
+    // The cache and the device agree again, so no re-issue is owed.
     m_bRenderTargetReqUpdate         = false;
 }

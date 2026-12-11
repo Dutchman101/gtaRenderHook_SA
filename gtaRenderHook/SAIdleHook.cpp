@@ -1,6 +1,7 @@
 // This is an open source non-commercial project. Dear PVS-Studio, please check it.
 // PVS-Studio Static Code Analyzer for C, C++ and C#: http://www.viva64.com
 #include "stdafx.h"
+#include <game_sa\common.h>
 #include "SAIdleHook.h"
 #include "DeferredRenderer.h"
 #include "ShadowRenderer.h"
@@ -47,6 +48,8 @@
 #include "FullscreenQuad.h"
 #include "CubemapReflectionRenderer.h"
 #include "TemporalAA.h"
+#include "MtaBridge.h"
+#include "MtaShaderBridge.h"
 #include <type_traits>
 #include <atomic>
 //#include <game_sa\CGlass.h>
@@ -1094,12 +1097,10 @@ void CSAIdleHook::RenderInGame()
     g_shaderRenderStateBuffer.vHorizonCol = { CTimeCycle::m_CurrentColours.m_nSkyBottomRed / 255.0f,
                                     CTimeCycle::m_CurrentColours.m_nSkyBottomGreen / 255.0f,
                                     CTimeCycle::m_CurrentColours.m_nSkyBottomBlue / 255.0f,1.0f };
-    // Whitens the horizon while CWeather::LightningFlash is set, as the game's own idle did.
-    if ( CWeather::LightningFlash )
-    {
-        g_shaderRenderStateBuffer.vSkyLightCol = { 1.0f, 1.0f, 1.0f, 1.0f };
-        g_shaderRenderStateBuffer.vHorizonCol  = { 1.0f, 1.0f, 1.0f, 1.0f };
-    }
+    // The game's own idle whitened the sky polygons and the fog during a lightning flash, and left the sky colours its
+    // ambient term derives from untouched. Here those same colours are the ambient term for every surface and the fog
+    // colour as well, so whitening them lifts the whole scene rather than the sky. Nothing in this buffer means only
+    // the sky, and a flash that whitens every surface is worse than no flash, so it is not reproduced here.
     g_shaderRenderStateBuffer.vSunColor = { CTimeCycle::m_CurrentColours.m_nSunCoreRed / 255.0f,
                                     CTimeCycle::m_CurrentColours.m_nSunCoreGreen / 255.0f,
                                     CTimeCycle::m_CurrentColours.m_nSunCoreBlue / 255.0f,
@@ -1161,6 +1162,13 @@ void CSAIdleHook::RenderInGame()
 
     RwCameraBeginUpdate( Scene.m_pRwCamera );
     CTemporalAA::JitterProjMatrix();
+    // The camera snapshot above ran before the subpixel offset existed, so the replayed projection is matched to the
+    // depth the G-buffer pass is about to write. Without this the replay tests unjittered depth against jittered depth.
+    if ( CMtaBridge* pMtaJitterBridge = CMtaBridge::GetActiveBridge() )
+        pMtaJitterBridge->ApplyMainProjectionJitter( CTemporalAA::GetJitterX(), CTemporalAA::GetJitterY() );
+    CMtaShaderBridge::Instance().BeginFrame();
+    if ( CMtaBridge* pMtaBridge = CMtaBridge::GetActiveBridge() )
+        pMtaBridge->InvokePreDrawWorld();
     deferredTimer.Start();
     g_pCustomCarFXPipe->ResetAlphaList();
     g_pCustomBuildingPipe->ResetAlphaList();
@@ -1191,12 +1199,27 @@ void CSAIdleHook::RenderInGame()
     renderer->BeginDebugEvent( L"Tonemapping pass" );
     g_pDeferredRenderer->RenderTonemappedOutput(); //TODO fix
     renderer->EndDebugEvent();
-    //g_pRwCustomEngine->SetRenderTargets( &Scene.m_pRwCamera->frameBuffer,
-    //                                     Scene.m_pRwCamera->zBuffer, 1 ); // the copy at the end of RenderTonemappedOutput binds both
+
+    // The tonemapped frame is already in the camera target, so binding it here must not clear it.
+    RenderHookEngine()->BindRenderTargetsNoClear( &Scene.m_pRwCamera->frameBuffer, Scene.m_pRwCamera->zBuffer, 1 );
+    g_pStateMgr->FlushRenderTargets();
+    g_pStateMgr->SetReversedZ( true );
+    CMtaShaderBridge::Instance().RenderPostTonemapDraws();
+    if ( CMtaBridge* pMtaBridge = CMtaBridge::GetActiveBridge() )
+        pMtaBridge->RunInGameMtaPasses( Scene.m_pRwCamera->frameBuffer, Scene.m_pRwCamera->zBuffer );
+
+    RenderHookEngine()->BindRenderTargetsNoClear( &Scene.m_pRwCamera->frameBuffer, Scene.m_pRwCamera->zBuffer, 1 );
+    g_pStateMgr->FlushRenderTargets();
+    // The tonemap pass above clears Z-test for its fullscreen draw; the world-space debug geometry below needs it.
+    g_pRwCustomEngine->RenderStateSet( rwRENDERSTATEZTESTENABLE, 1 );
     DebugRendering::Render();
     if ( gDebugSettings.GetToggleField( "DebugRenderTarget" ) &&
          gDebugSettings.DebugRenderTargetNumber < gDebugSettings.DebugRenderTargetList.size() && gDebugSettings.DebugRenderTargetList[gDebugSettings.DebugRenderTargetNumber] != nullptr )
+    {
+        // The raster view is a fullscreen quad, so it is drawn with Z-test off again.
+        g_pRwCustomEngine->RenderStateSet( rwRENDERSTATEZTESTENABLE, 0 );
         DebugRendering::RenderRaster( gDebugSettings.DebugRenderTargetList[gDebugSettings.DebugRenderTargetNumber] );
+    }
 
     DefinedState();
     // Restores the game's own 2D pass rather than adding one; the hook replaces CGame::Idle's body, so 0x53EB12 is
@@ -1285,6 +1308,52 @@ void CSAIdleHook::RenderInGame()
                 // Advance only on a delivered note, so a frame that couldnt deliver retries instead of burning it.
                 if ( LatchPatchNote( ELatchedNoteSlot::Pipeline, "Pipeline report", szPipelineNote ) )
                     ++s_nNextSample;
+            }
+        }
+    }
+
+    // The sky and horizon colours reach every surface through the ambient term, so a frame that moves them tints the
+    // whole screen at once and leaves no trace in the draw counts a pipeline sample records. Report the terms that can
+    // move them once a second, and only while one of them has moved since the last report.
+    {
+        static DWORD s_nLastReportTick = 0;
+        static bool  s_bLastLightning  = false;
+        static int   s_nLastLightningChange = -1;
+        static float s_fLastDNBalance  = -1.0f;
+        static float s_fLastSkyTopRed  = -1.0f;
+        static float s_fLastSkyBottomRed = -1.0f;
+
+        const DWORD nNow = GetTickCount();
+        const float fSkyTopRed    = g_shaderRenderStateBuffer.vSkyLightCol.x;
+        const float fSkyBottomRed = g_shaderRenderStateBuffer.vHorizonCol.x;
+        if ( nNow - s_nLastReportTick >= 1000 )
+        {
+            s_nLastReportTick = nNow;
+            if ( CWeather::LightningFlash != s_bLastLightning ||
+                 CWeather::LightningFlashLastChange != s_nLastLightningChange ||
+                 m_fShadowDNBalance != s_fLastDNBalance ||
+                 fSkyTopRed != s_fLastSkyTopRed || fSkyBottomRed != s_fLastSkyBottomRed )
+            {
+                char szNote[LATCHED_NOTE_TEXT_LENGTH]{};
+                _snprintf_s( szNote, sizeof( szNote ), _TRUNCATE,
+                             "lightning=%d lastChange=%d dn=%.3f skyTop=%.3f,%.3f,%.3f skyBottom=%.3f,%.3f,%.3f sun=%.3f,%.3f,%.3f area=%d",
+                             CWeather::LightningFlash ? 1 : 0,
+                             CWeather::LightningFlashLastChange,
+                             m_fShadowDNBalance,
+                             g_shaderRenderStateBuffer.vSkyLightCol.x, g_shaderRenderStateBuffer.vSkyLightCol.y, g_shaderRenderStateBuffer.vSkyLightCol.z,
+                             g_shaderRenderStateBuffer.vHorizonCol.x, g_shaderRenderStateBuffer.vHorizonCol.y, g_shaderRenderStateBuffer.vHorizonCol.z,
+                             g_shaderRenderStateBuffer.vSunColor.x, g_shaderRenderStateBuffer.vSunColor.y, g_shaderRenderStateBuffer.vSunColor.z,
+                             CGame::currArea );
+                // Advance only on a delivered note, so a term that couldnt be reported is retried next second rather
+                // than consumed as though it had been.
+                if ( LatchPatchNote( ELatchedNoteSlot::FrameModulation, "Frame modulation", szNote ) )
+                {
+                    s_bLastLightning       = CWeather::LightningFlash;
+                    s_nLastLightningChange = CWeather::LightningFlashLastChange;
+                    s_fLastDNBalance       = m_fShadowDNBalance;
+                    s_fLastSkyTopRed       = fSkyTopRed;
+                    s_fLastSkyBottomRed    = fSkyBottomRed;
+                }
             }
         }
     }
@@ -1413,7 +1482,19 @@ void CSAIdleHook::RenderEffects()
     CSpecialFX::Render();
     //CVehicleRecording::Render();
     //CPointLights::RenderFogEffect(); // drawn by CLightManager in RenderOutput
-    CRenderer::RenderFirstPersonVehicle();
+    {
+        // The first person vehicle draw sits outside the non-road entity path, so it opens its own scope for the
+        // player vehicle; without it per-vehicle paint, vinyls and wheels do not match the element in that view.
+        CMtaBridge* pFirstPersonBridge = CMtaBridge::GetActiveBridge();
+        void* pFirstPersonVehicle = FindPlayerVehicle( -1, false );
+        // The draw runs whatever Begin returns on this path, so the result is not tested; the scope is opened after the
+        // call so it carries whether the pair actually reached MTA.
+        bool bFirstPersonEntered = false;
+        if ( pFirstPersonBridge != nullptr )
+            pFirstPersonBridge->BeginMtaEntityRender( pFirstPersonVehicle, bFirstPersonEntered );
+        CMtaBridge::MtaEntityRenderScope firstPersonScope( pFirstPersonBridge, pFirstPersonVehicle, bFirstPersonEntered );
+        CRenderer::RenderFirstPersonVehicle();
+    }
     //g_pRwCustomEngine->RenderStateSet(rwRENDERSTATEZTESTENABLE, 1); // already on: RenderInGame sets it before this pass
     //g_pRwCustomEngine->RenderStateSet(rwRENDERSTATEZWRITEENABLE, 1);
     //CVisibilityPlugins__RenderWeaponPedsForPC(); // drawn by CVisibilityPluginsRH in RenderDeferred

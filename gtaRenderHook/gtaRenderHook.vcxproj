@@ -152,6 +152,7 @@
     <ClInclude Include="CubemapReflectionRenderer.h" />
     <ClInclude Include="CustomSeabedPipeline.h" />
     <ClInclude Include="CDebug.h" />
+    <ClInclude Include="CStageTrace.h" />
     <ClInclude Include="CustomBuildingDNPipeline.h" />
     <ClInclude Include="CustomBuildingPipeline.h" />
     <ClInclude Include="CustomCarFXPipeline.h" />
@@ -175,6 +176,7 @@
     <ClInclude Include="D3D1XVertexDeclarationManager.h" />
     <ClInclude Include="D3DRenderer.h" />
     <ClInclude Include="MtaBridge.h" />
+    <ClInclude Include="MtaShaderBridge.h" />
     <ClInclude Include="D3DSpecificHelpers.h" />
     <ClInclude Include="DebugBBox.h" />
     <ClInclude Include="DebugLine.h" />
@@ -266,6 +268,7 @@
     <ClCompile Include="D3D1XVertexDeclarationManager.cpp" />
     <ClCompile Include="D3DRenderer.cpp" />
     <ClCompile Include="MtaBridge.cpp" />
+    <ClCompile Include="MtaShaderBridge.cpp" />
     <ClCompile Include="DebugBBox.cpp" />
     <ClCompile Include="DebugLine.cpp" />
     <ClCompile Include="DebugRendering.cpp" />

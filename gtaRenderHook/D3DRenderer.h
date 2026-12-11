@@ -181,6 +181,9 @@ private:
     char					m_sAdapterInfo[80]{};
     // Null unless MTA's 9 device exists, in which case that device presents and this renderer doesnt.
     CMtaBridge*				m_pMtaBridge = nullptr;
+public:
+    CMtaBridge*             getMtaBridge() const { return m_pMtaBridge; }
+    void                    SyncMtaMainCameraTransforms( const RwMatrix& view, const RwMatrix& unjitteredStdZProj, const RwMatrix* pRevZProj = nullptr );
 };
 
 #endif // D3DRenderer_h__

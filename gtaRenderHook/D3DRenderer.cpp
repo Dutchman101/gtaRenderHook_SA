@@ -9,6 +9,7 @@
 #include "D3D1XStateManager.h"
 #include "D3DSpecificHelpers.h"
 #include "CDebug.h"
+#include "CStageTrace.h"
 #include "RwD3D1XEngine.h"
 #include "MtaBridge.h"
 
@@ -30,6 +31,34 @@ static const DXGI_FORMAT kDisplayModeFormats[] = {
     DXGI_FORMAT_B8G8R8A8_UNORM,
     DXGI_FORMAT_R10G10B10A2_UNORM,
 };
+
+// The host keeps the index of the display mode it chose at a fixed address inside its own image. Nothing in this
+// workspace documents that beyond how it is read here, so the read is confined to the host image and checked as mapped
+// before it happens. A refused read means the host chose nothing as far as this plugin can tell, which is a different
+// state from a host that chose index zero and is reported as such.
+static const uintptr_t kHostModeIndexAddress = 0xBA681C;
+
+// True only when the address is a mapped, readable page belonging to the host image's own allocation. Membership is the
+// property that makes the number mean anything: the same address in another allocation is a different quantity.
+static bool ReadHostModeIndex( unsigned int& indexOut )
+{
+    indexOut = 0;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if ( VirtualQuery( reinterpret_cast<LPCVOID>( kHostModeIndexAddress ), &mbi, sizeof( mbi ) ) != sizeof( mbi ) )
+        return false;
+    if ( mbi.State != MEM_COMMIT || ( mbi.Protect & ( PAGE_GUARD | PAGE_NOACCESS ) ) != 0 )
+        return false;
+    const DWORD protection = mbi.Protect & 0xFF;
+    if ( protection != PAGE_READONLY && protection != PAGE_READWRITE && protection != PAGE_WRITECOPY &&
+         protection != PAGE_EXECUTE_READ && protection != PAGE_EXECUTE_READWRITE && protection != PAGE_EXECUTE_WRITECOPY )
+        return false;
+    // Image mappings report the module base as the allocation base, so this rejects a mapped page that belongs to
+    // something other than the executable the plugin was loaded into.
+    if ( reinterpret_cast<uintptr_t>( mbi.AllocationBase ) != reinterpret_cast<uintptr_t>( GetModuleHandleA( nullptr ) ) )
+        return false;
+    indexOut = *reinterpret_cast<const DWORD*>( kHostModeIndexAddress );
+    return true;
+}
 
 // Under a managing host the game never takes the display itself, so the window is a popup sized to the chosen
 // mode while the desktop keeps its own size, and the difference is what stays uncovered. These two switch the
@@ -435,6 +464,14 @@ CD3DRenderer::~CD3DRenderer()
 bool CD3DRenderer::InitDevice()
 {
     HRESULT hr = S_OK;
+    // A second entry would build a second device and a second swap chain over what this renderer already owns, and the
+    // Direct3D 9 factory the bridge opens beside it must stay a single create because MTA's wrapper only handles its
+    // first call. What kept this single until now was the call graph, so the entry is refused instead of relied on.
+    if ( m_pd3dDevice != nullptr || m_pSwapChain != nullptr )
+    {
+        g_pDebug->printError( "Device setup was entered twice on one renderer, so the second entry was refused." );
+        return false;
+    }
     // A device is creatable with no enumerated mode, so size comes from the desktop rect, else the client area.
     if ( m_vAdapterModes.empty() )
     {
@@ -489,16 +526,24 @@ bool CD3DRenderer::InitDevice()
             }
         }
 
-        const UINT hostModeIndex = *reinterpret_cast<const DWORD*>( 0xBA681C );
+        unsigned int hostModeIndex = 0;
+        const bool bHostIndexRead = ReadHostModeIndex( hostModeIndex );
+        // The index is formatted once so both messages below say the same thing about a read that did not happen,
+        // rather than one of them printing a zero the host never chose.
+        char hostIndexText[24];
+        if ( bHostIndexRead )
+            snprintf( hostIndexText, sizeof( hostIndexText ), "%u", hostModeIndex );
+        else
+            snprintf( hostIndexText, sizeof( hostIndexText ), "%s", "unreadable" );
 
         // Modes of one size differ only by rate, and the summary line below reports the size and index but never the
         // rate, so a session pinned to the wrong rate is indistinguishable from a correct one. Recorded while it is known,
         // and recorded with no stored size too, because the host index is what decides the mode when nothing is stored.
         char modeRecord[224];
         snprintf( modeRecord, sizeof( modeRecord ),
-                  "Display mode record: desktop %ux%u at %u Hz, stored %dx%d at %d Hz, host index %u, %u modes listed.",
+                  "Display mode record: desktop %ux%u at %u Hz, stored %dx%d at %d Hz, host index %s, %u modes listed.",
                   m_desktopMode.Width, m_desktopMode.Height, m_desktopMode.RefreshRate.Numerator, storedWidth, storedHeight,
-                  storedRefresh, hostModeIndex, static_cast<unsigned>( m_vAdapterModes.size() ) );
+                  storedRefresh, hostIndexText, static_cast<unsigned>( m_vAdapterModes.size() ) );
         g_pDebug->printRecord( modeRecord );
         if ( storedWidth > 0 && storedHeight > 0 )
         {
@@ -513,7 +558,7 @@ bool CD3DRenderer::InitDevice()
             }
         }
 
-        if ( !bRestored && hostModeIndex > 0 && hostModeIndex < m_vAdapterModes.size() )
+        if ( !bRestored && bHostIndexRead && hostModeIndex > 0 && hostModeIndex < m_vAdapterModes.size() )
         {
             restoreIndex = hostModeIndex;
             bRestored = true;
@@ -559,8 +604,8 @@ bool CD3DRenderer::InitDevice()
             // printError: printMsg needs DebugMessaging, which doesnt hold this early.
             char message[192];
             snprintf( message, sizeof( message ),
-                      "No display mode matched: host index %u, stored size %dx%d, across %u modes.",
-                      hostModeIndex, storedWidth, storedHeight, static_cast<unsigned>( m_vAdapterModes.size() ) );
+                      "No display mode matched: host index %s, stored size %dx%d, across %u modes.",
+                      hostIndexText, storedWidth, storedHeight, static_cast<unsigned>( m_vAdapterModes.size() ) );
             g_pDebug->printError( message );
         }
     }
@@ -964,7 +1009,11 @@ void CD3DRenderer::ObserveHostMode()
 {
     if ( m_vAdapterModes.empty() )
         return;
-    const UINT hostModeIndex = *reinterpret_cast<const DWORD*>( 0xBA681C );
+    unsigned int hostModeIndex = 0;
+    // A refused read records nothing rather than recording a zero the host never chose, and it keeps nothing in
+    // m_uiObservedHostMode so a later frame that can read the address still records its choice.
+    if ( !ReadHostModeIndex( hostModeIndex ) )
+        return;
     if ( hostModeIndex == m_uiObservedHostMode )
         return;
     // Zero is both unset and the entry the host dialog refuses, so it records nothing.
@@ -1022,31 +1071,71 @@ void CD3DRenderer::ObserveHostMode()
     g_pDebug->printMsg( message, 1 );
 }
 
+void CD3DRenderer::SyncMtaMainCameraTransforms( const RwMatrix& view, const RwMatrix& unjitteredStdZProj, const RwMatrix* pRevZProj )
+{
+    if ( m_pMtaBridge != nullptr && m_pMtaBridge->IsActive() )
+        m_pMtaBridge->SyncMainCameraTransforms( view, unjitteredStdZProj, pRevZProj );
+}
+
 void CD3DRenderer::Present( bool VSync )
 {
+    // Noted first, and the reporting thread started here rather than in the loader for the reason the site watch gives:
+    // this is the earliest point that is certainly past the loader. A frame that never returns from here is the case
+    // every later marker exists to narrow.
+    NoteFlightStage( EFlightStage::FrameEntry );
+    StartFlightHeartbeat();
+
     // Ahead of the bridge check, so a frame the bridge composites is still a frame whose fixed sites were checked.
     // Installing a value proves only what the site held at install time: another module patches in levels and can rewrite
     // a site afterwards. The idle entry runs the same check before it touches the world, and this is here too because a
     // frame can reach this present without passing one; both call one function, which also runs the one site audit a run.
     RevalidateOwnedSites();
+    NoteFlightStage( EFlightStage::SiteRevalidation );
 
     // Before the bridge check: a composited frame returns below without recording.
     ObserveHostMode();
+    NoteFlightStage( EFlightStage::HostModeObservation );
 
     // Once MTA's device exists it owns the frame: copy, present, then its interface draw.
     if ( m_pMtaBridge != nullptr && m_pMtaBridge->IsActive() )
     {
-        if ( m_pMtaBridge->Composite( VSync ) )
+        // Three outcomes rather than a bool, because the frame path has to say which one it got and the two ways of
+        // succeeding are not the same event: one drew the scene, the other presented without it. Both leave the frame
+        // path here, so only the stamped name differs and the presentation order is unchanged.
+        const CMtaBridge::EMtaCompositeOutcome outcome = m_pMtaBridge->Composite( VSync );
+        if ( outcome != CMtaBridge::EMtaCompositeOutcome::Failed )
+        {
+            NoteFlightStage( outcome == CMtaBridge::EMtaCompositeOutcome::Presented
+                                 ? EFlightStage::FrameExitComposited
+                                 : EFlightStage::FrameExitPresentedWithoutScene );
             return;
+        }
+
+        // The bridge declined, and it declines for reasons the window gate below cannot see. The gate below is a second
+        // refusal over the same window, so a frame the bridge refused does not reach it - the two are alternatives and
+        // neither stands in for the other.
+        if ( !m_pMtaBridge->CanPresentToWindow() )
+        {
+            NoteFlightStage( EFlightStage::FrameExitWindowRefused );
+            return;
+        }
     }
 
     // The chain is null between DeInitDevice releasing it and the next device being opened, and it is also null when Start
     // stopped after InitDevice returned false, which is before any chain was created. Both are lifetimes this plugin drives
     // rather than a fault, so the flip is skipped the way a successful composite skips it above.
     if ( m_pSwapChain == nullptr )
+    {
+        NoteFlightStage( EFlightStage::FrameExitNoSwapChain );
         return;
+    }
 
-    m_pSwapChain->Present( VSync ? 1 : 0, 0 );
+    NoteFlightStage( EFlightStage::ChainPresent );
+    // The result is stamped rather than discarded: a present that failed and a present that placed a frame are two
+    // different states for the next reader of the trace, and a discarded result makes them one line.
+    const HRESULT hrChainPresent = m_pSwapChain->Present( VSync ? 1 : 0, 0 );
+    NoteFlightStage( SUCCEEDED( hrChainPresent ) ? EFlightStage::FrameExitChainPresented
+                                                 : EFlightStage::FrameExitChainPresentFailed );
 }
 
 void CD3DRenderer::DrawIndexed( UINT indexCount, UINT startIndex, UINT baseVertex )

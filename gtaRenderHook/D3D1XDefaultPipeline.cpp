@@ -16,6 +16,9 @@
 #include "D3D1XVertexBuffer.h"
 #include "D3D1XIndexBuffer.h"
 #include "RwVectorMath.h"
+#include "DeferredRenderer.h"
+#include "MtaShaderBridge.h"
+#include <game_sa\CScene.h>
 
 CD3D1XDefaultPipeline::CD3D1XDefaultPipeline() :
     CD3D1XPipeline( "RwMain" )
@@ -181,9 +184,43 @@ void CD3D1XDefaultPipeline::Render( RwResEntry * repEntry, void * object, RwUInt
                 alphaBlend |= GetD3D1XRaster( material->texture->raster )->alpha;
             g_pRwCustomEngine->SetTexture( material->texture, 0 );
         }
-        // set alpha blending
-        g_pStateMgr->SetAlphaBlendEnable( alphaBlend > 0 );
+        // set alpha blending. The G-buffer cannot carry a blended surface, so blending stays off in that stage and the
+        // surface is drawn opaque; the building pipeline handles the same stage the same way.
+        g_pStateMgr->SetAlphaBlendEnable( m_uiDeferredStage != 1 && alphaBlend > 0 );
         // flush and draw
+        bool mtaBaseOverride = false;
+        if ( ( m_uiDeferredStage == 0 || m_uiDeferredStage == 1 ) && dgGGlobals != nullptr && dgGGlobals == Scene.m_pRwCamera )
+        {
+            RwMatrix* ltm = nullptr;
+            if ( type == rpATOMIC && object != nullptr )
+            {
+                RpAtomic* atomic = static_cast<RpAtomic*>( object );
+                if ( atomic->object.object.parent != nullptr )
+                    ltm = RwFrameGetLTM( static_cast<RwFrame*>( atomic->object.object.parent ) );
+            }
+            RwRaster* meshRaster = ( material->texture && material->texture->raster )
+                                   ? material->texture->raster : nullptr;
+            if ( const auto* pMtaLayers = CMtaShaderBridge::Instance().ResolveAppliedShader( meshRaster ) )
+            {
+                RwV3d        sampleCentre{};
+                const RwV3d* pSamplePos = CMtaShaderBridge::MeshWorldCentre(
+                    ( type == rpATOMIC ) ? object : nullptr, ltm, sampleCentre );
+                CMtaShaderBridge::Instance().QueueIndexedMeshDraw(
+                    meshRaster, pMtaLayers, EMtaVertexFormat::Simple,
+                    ( (CD3D1XVertexBuffer*)entryData->header.vertexStream[0].vertexBuffer )->getBuffer(),
+                    sizeof( SimpleVertex ), 0,
+                    ( (CD3D1XIndexBuffer*)entryData->header.indexBuffer )->getBuffer(),
+                    CD3D1XEnumParser::ConvertPrimTopology( (RwPrimitiveType)entryData->header.primType ),
+                    model->numIndex, model->startIndex, model->minVert,
+                    ltm, material->color, nullptr, &mtaBaseOverride, pSamplePos );
+            }
+        }
+        // Suppressing the native draw is only correct in the forward stage, where it and the post-tonemap replay both
+        // reach the camera framebuffer and the later one would double a surface the first already laid down. The
+        // geometry pass writes the G-buffer instead, so its native draw has to run or the deferred inputs miss the mesh.
+        if ( mtaBaseOverride && m_uiDeferredStage == 0 )
+            continue;
+
         g_pStateMgr->FlushStates();
         g_pRenderBuffersMgr->FlushMaterialBuffer();
         if ( model->numIndex == 0 )

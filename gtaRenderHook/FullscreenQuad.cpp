@@ -50,15 +50,27 @@ void CFullscreenQuad::Init()
 
 void CFullscreenQuad::Shutdown()
 {
+    // The pointers are static and outlive this call, so each is cleared as it is released. A repeated teardown
+    // or a re-init after a device loss would otherwise read and free memory that is already released.
     delete m_BlitPS;
+    m_BlitPS = nullptr;
     delete m_quadVB;
+    m_quadVB = nullptr;
     delete m_quadIB;
+    m_quadIB = nullptr;
     delete m_pVertexDecl;
+    m_pVertexDecl = nullptr;
     delete m_quadVS;
+    m_quadVS = nullptr;
 }
 
 void CFullscreenQuad::Draw()
 {
+    // Culling is off for the pass and the inherited mode goes back afterwards. The quad's winding is clockwise,
+    // which the front counter clockwise rasterizer states treat as back facing, so an inherited cull mode can drop it.
+    const RwCullMode oldCullMode = g_pStateMgr->GetCullMode();
+    g_pStateMgr->SetCullMode( rwCULLMODECULLNONE );
+
     g_pStateMgr->SetInputLayout( m_pVertexDecl->getInputLayout() );
 
     // Set the vertex buffer
@@ -78,6 +90,8 @@ void CFullscreenQuad::Draw()
 
     // Draw quad
     GET_D3D_RENDERER->DrawIndexed( 6, 0, 0 );
+
+    g_pStateMgr->SetCullMode( oldCullMode );
 }
 
 void CFullscreenQuad::Copy( RwRaster * from, RwRaster * zBuffer, RwRaster * to )

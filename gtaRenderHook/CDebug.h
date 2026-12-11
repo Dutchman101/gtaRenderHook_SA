@@ -105,8 +105,23 @@ public:
     // reporting never reaches it; what does is a caller formatting an address into a message, which can produce a new
     // string per value. The count published past it is what keeps such a caller from silence.
     static constexpr size_t MAX_REPORTED_MESSAGES = 4096;
+    // The log stream is opened through a helper that cannot throw, because this constructor is the one allocating path in
+    // the reporting chain with no guard around it: the loader calls it before it can report anything, so a failure here
+    // takes the loader with it and there is no channel left to say why. A null stream is a supported state - every writer
+    // already tests it - and the channels that do not need a file still reach the debugger.
+    static ofstream *OpenLogStream( const std::string &acFileName )
+    {
+        try
+        {
+            return new ofstream( acFileName );
+        }
+        catch ( ... )
+        {
+            return nullptr;
+        }
+    }
     explicit CDebug( const std::string &acFileName ) :
-        pLogStream{ new ofstream( acFileName ) },
+        pLogStream{ OpenLogStream( acFileName ) },
         m_fileName{ acFileName }
     {
     }
@@ -193,7 +208,9 @@ public:
             // Already in the file, so the record this caller asked about exists even though nothing was written now.
             if ( claim == EReportClaim::Duplicate )
                 return true;
-            // Past the cap, so no line was written and none will be until the notice below says how many were dropped.
+            // Past the cap, so no line was written and none will be until the count reaches the next doubling point that
+            // ClaimReportOnce writes a line at. That line names the count, which is the only record of what this
+            // returned false for.
             if ( claim == EReportClaim::Suppressed )
                 return false;
             if ( writeLine( "Debug Record: ", msg ) )
@@ -223,6 +240,25 @@ public:
         return false;
     }
 
+    // Ignores DebugMessaging and DebugLevel and takes no claim, because this is the channel that reports whether the
+    // process is alive: a toggle that could silence it, or a set that could already hold its text, would make a stalled
+    // run and a healthy one look the same. Returns whether the line reached the file, so a reporter that cannot afford
+    // silence can count what it lost. The debugger copy is off for this channel: it writes on a timer from a thread whose
+    // job is to report a stalled host, and paying a debugger round trip per line would let the observer become the stall.
+    bool printTrace( const char* msg )
+    {
+        if ( !msg )
+            return false;
+        try
+        {
+            return writeLine( "Debug Trace: ", string( msg ), false );
+        }
+        catch ( ... )
+        {
+        }
+        return false;
+    }
+
     void SetD3DName( ID3D11DeviceChild* dc, const std::string& c_szName )
     {
         if ( !dc )
@@ -242,6 +278,12 @@ private:
     {
         unsigned long m_ulSuppressed = 0;
         unsigned long m_ulReportAt = 1;
+        // Consecutive cap-line writes that did not land. The limiter advances on success, so on a channel that has stopped
+        // accepting lines the count never moves and every later suppressed message retries the whole line. Bounding the
+        // retries is what keeps a broken channel from costing a write attempt per suppressed message. The bound is not
+        // permanent: a channel that stays broken still gets an attempt each time the suppressed count doubles, so the
+        // cost is logarithmic in that count rather than paid once and never again.
+        unsigned long m_ulFailedAttempts = 0;
     };
 
     // What a claim on a message came to. A duplicate is not a loss, since the line it stands for is already in the file,
@@ -293,13 +335,20 @@ private:
                       "has kept %zu distinct messages, which is the cap this plugin sets; %lu further "
                       "message(s) arrived and were counted and not written, and this line repeats at 1, 2, 4, 8 and so on",
                       MAX_REPORTED_MESSAGES, ulSuppressed );
-            // Advanced only once the line has landed, so a failed write leaves the count where it is and the next suppressed
-            // message brings this line back. The doubling stops at the width of the count rather than wrapping.
-            if ( writeLine( prefix, capLine ) )
+            // Advanced once the line has landed, so a failed write leaves the count where it is and the next suppressed
+            // message brings this line back. The doubling stops at the width of the count rather than wrapping. A channel
+            // that keeps refusing the line advances anyway after a bounded number of attempts: the point of holding the
+            // count back is to resend a line that might land, and once the write channel itself is gone every suppressed
+            // message would otherwise spend an attempt on a line nothing can receive.
+            const bool bCapLineLanded = writeLine( prefix, capLine );
             {
                 lock_guard<mutex> guard( m_reportMutex );
-                suppressed.m_ulReportAt =
-                    ulSuppressed > ( ULONG_MAX / 2 ) ? ULONG_MAX : ulSuppressed * 2;
+                const bool bGiveUp = !bCapLineLanded && ++suppressed.m_ulFailedAttempts >= 8;
+                if ( bCapLineLanded || bGiveUp )
+                {
+                    suppressed.m_ulFailedAttempts = 0;
+                    suppressed.m_ulReportAt = ulSuppressed > ( ULONG_MAX / 2 ) ? ULONG_MAX : ulSuppressed * 2;
+                }
             }
         }
         return EReportClaim::Suppressed;
@@ -309,24 +358,31 @@ private:
     // file name are one object however many threads report. Returns whether the file line was written, because a caller
     // that resends a notice reads that answer. The stream is cleared before the open and tested after the close: one that
     // failed once stays failed until cleared, so without both, one transient error makes every later line fail the same way.
-    bool writeLine( const char *prefix, const string &msg )
+    // The debugger copy is made after the guard is released, because OutputDebugString blocks for as long as a debugger
+    // takes to consume the line and anything queued behind it on this mutex is a reporter that cannot report. The trace
+    // channel turns that copy off rather than paying it: it writes several lines a second, and a sink that stalls the whole
+    // reporting chain is the one failure a liveness channel must not have.
+    bool writeLine( const char *prefix, const string &msg, bool bEchoToDebugger = true )
     {
         bool bWritten = false;
         try
         {
-            lock_guard<mutex> guard( m_reportMutex );
-            if ( pLogStream )
             {
-                if ( !pLogStream->is_open() )
+                lock_guard<mutex> guard( m_reportMutex );
+                if ( pLogStream )
                 {
-                    pLogStream->clear();
-                    pLogStream->open( m_fileName, fstream::out | fstream::app );
+                    if ( !pLogStream->is_open() )
+                    {
+                        pLogStream->clear();
+                        pLogStream->open( m_fileName, fstream::out | fstream::app );
+                    }
+                    *pLogStream << prefix << msg << "\n";
+                    pLogStream->close();
+                    bWritten = !pLogStream->fail();
                 }
-                *pLogStream << prefix << msg << "\n";
-                pLogStream->close();
-                bWritten = !pLogStream->fail();
             }
-            OutputDebugString( ( msg + "\n" ).c_str() );
+            if ( bEchoToDebugger )
+                OutputDebugString( ( msg + "\n" ).c_str() );
         }
         catch ( ... )
         {

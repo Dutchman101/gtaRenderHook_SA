@@ -13,7 +13,28 @@
 #include "D3D1XVertexDeclarationManager.h"
 #include "D3D1XRenderBuffersManager.h"
 #include "D3D1XIndexBuffer.h"
+#include "MtaShaderBridge.h"
+#include <game_sa\CScene.h>
 #include <game_sa\CVehicleModelInfo.h>
+
+// GTA SA marks a part-coloured vehicle poly by writing a paint-slot index into the material colour. The index is an
+// identifier and not a shade, so handing it to a shader as the diffuse multiplies the texel by a colour that means
+// nothing, and the MTA path takes neutral white instead so the texel stays the only colour source.
+static RwRGBA MtaDiffuseFromMaterial( const RwRGBA& color )
+{
+    const bool isSlotMarker =
+        ( color.red == 0x00 && color.green == 0xFF && ( color.blue == 0x3C || color.blue == 0xB9 ) ) ||
+        ( color.red == 0xAF && color.green == 0x00 && color.blue == 0xFF ) ||
+        ( color.red == 0xC8 && color.green == 0xFF && color.blue == 0x00 ) ||
+        ( color.red == 0xFF && color.green == 0x00 && color.blue == 0xFF ) ||
+        ( color.red == 0xFF && color.green == 0xFF && color.blue == 0x00 );
+
+    if ( !isSlotMarker )
+        return color;
+
+    const RwRGBA neutral{ 255, 255, 255, color.alpha };
+    return neutral;
+}
 
 CRenderMeshPool<AlphaMesh> CCustomCarFXPipeline::m_aAlphaMeshList( 1000 );
 CCustomCarFXPipeline::CCustomCarFXPipeline() :
@@ -51,6 +72,8 @@ void CCustomCarFXPipeline::RenderAlphaList()
 {
     g_pStateMgr->SetAlphaBlendEnable( true );
     m_aAlphaMeshList.ExecuteForEach( [this]( const AlphaMesh &mesh ) {
+        CMtaShaderBridge::ScopedEntityContext mtaEntityScope(
+            { mesh.mtaClientEntity, mesh.mtaModelId, mesh.mtaTypeMask } );
         UINT stride  = sizeof( SimpleVertex );
         UINT offset  = 0;
         auto curmesh = GetModelsData( mesh.entryptr )[mesh.meshID];
@@ -117,6 +140,26 @@ void CCustomCarFXPipeline::RenderAlphaList()
             g_pRwCustomEngine->SetTexture( curmesh.material->texture, 0 );
         else
             g_pRwCustomEngine->SetTexture( nullptr, 0 );
+
+        bool mtaBaseOverride = false;
+        if ( dgGGlobals != nullptr && dgGGlobals == Scene.m_pRwCamera )
+        {
+            RwRaster* meshRaster = ( curmesh.material->texture && curmesh.material->texture->raster != nullptr )
+                                   ? curmesh.material->texture->raster : nullptr;
+            if ( const auto* pMtaLayers = CMtaShaderBridge::Instance().ResolveAppliedShader( meshRaster ) )
+            {
+                CMtaShaderBridge::Instance().QueueIndexedMeshDraw(
+                    meshRaster, pMtaLayers, EMtaVertexFormat::Simple,
+                    ( (CD3D1XBuffer *)mesh.entryptr->header.vertexStream[0].vertexBuffer )->getBuffer(),
+                    stride, offset,
+                    ( (CD3D1XIndexBuffer *)mesh.entryptr->header.indexBuffer )->getBuffer(),
+                    CD3D1XEnumParser::ConvertPrimTopology( (RwPrimitiveType)mesh.entryptr->header.primType ),
+                    curmesh.numIndex, curmesh.startIndex, curmesh.minVert,
+                    mesh.worldMatrix, MtaDiffuseFromMaterial( curmesh.material->color ), nullptr, &mtaBaseOverride );
+            }
+        }
+        if ( mtaBaseOverride )
+            return;
 
         g_pRenderBuffersMgr->FlushMaterialBuffer();
         g_pStateMgr->FlushStates();
@@ -237,10 +280,36 @@ void CCustomCarFXPipeline::Render( RwResEntry * repEntry, void * object, RwUInt8
             g_pStateMgr->SetAlphaBlendEnable( FALSE );
             if ( bAlphaEnable > 0 && mesh.material->color.alpha != 0 )// If mesh has alpha chanel and it's not hiden than we need to add it to alpha render list  
             {
-                m_aAlphaMeshList.Push( { entryData, RwFrameGetLTM( static_cast<RwFrame*>( atomic->object.object.parent ) ), (int)i } );
+                const MtaAlphaEntityInfo entityInfo = CMtaShaderBridge::Instance().CaptureCurrentEntity();
+                m_aAlphaMeshList.Push( { entryData, RwFrameGetLTM( static_cast<RwFrame*>( atomic->object.object.parent ) ), (int)i,
+                                         0, atomic, entityInfo.pClientEntity, entityInfo.usModelId, entityInfo.iTypeMask } );
                 continue;
             }
         }
+        bool mtaBaseOverride = false;
+        if ( ( m_uiDeferredStage == 0 || m_uiDeferredStage == 1 ) && dgGGlobals != nullptr && dgGGlobals == Scene.m_pRwCamera )
+        {
+            RwMatrix* ltm = ( atomic != nullptr && atomic->object.object.parent != nullptr )
+                            ? RwFrameGetLTM( static_cast<RwFrame*>( atomic->object.object.parent ) ) : nullptr;
+            RwRaster* meshRaster = ( mesh.material->texture && mesh.material->texture->raster != nullptr )
+                                   ? mesh.material->texture->raster : nullptr;
+            if ( const auto* pMtaLayers = CMtaShaderBridge::Instance().ResolveAppliedShader( meshRaster ) )
+            {
+                CMtaShaderBridge::Instance().QueueIndexedMeshDraw(
+                    meshRaster, pMtaLayers, EMtaVertexFormat::Simple,
+                    ( (CD3D1XBuffer*)entryData->header.vertexStream[0].vertexBuffer )->getBuffer(),
+                    stride, offset,
+                    ( (CD3D1XIndexBuffer*)entryData->header.indexBuffer )->getBuffer(),
+                    CD3D1XEnumParser::ConvertPrimTopology( (RwPrimitiveType)entryData->header.primType ),
+                    mesh.numIndex, mesh.startIndex, mesh.minVert,
+                    ltm, MtaDiffuseFromMaterial( mesh.material->color ), nullptr, &mtaBaseOverride );
+            }
+        }
+        // Suppressing the native draw is only correct in the forward stage, where it and the post-tonemap replay both
+        // reach the camera framebuffer and the later one would double a surface the first already laid down. The
+        // geometry pass writes the G-buffer instead, so its native draw has to run or the deferred inputs miss the mesh.
+        if ( mtaBaseOverride && m_uiDeferredStage == 0 )
+            continue;
         // Draw mesh
         g_pRenderBuffersMgr->FlushMaterialBuffer();
         g_pStateMgr->FlushStates();

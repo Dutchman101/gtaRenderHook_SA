@@ -15,6 +15,8 @@
 #include "D3D1XIndexBuffer.h"
 #include "PBSMaterial.h"
 #include "D3D1XRenderBuffersManager.h"
+#include "MtaShaderBridge.h"
+#include <game_sa\CScene.h>
 
 CD3D1XSkinPipeline::CD3D1XSkinPipeline() :
 #ifndef DebuggingShaders
@@ -233,12 +235,38 @@ void CD3D1XSkinPipeline::Render( RwResEntry * repEntry, void * object, RwUInt8 t
         }
         // set alpha blending
         g_pStateMgr->SetAlphaBlendEnable( m_uiDeferredStage == 1 ? FALSE : alphaBlend > 0 );
-        // flush and draw
-        g_pRenderBuffersMgr->FlushMaterialBuffer();
-        g_pStateMgr->FlushStates();
-        if ( model->numIndex == 0 )
-            g_pDebug->printError( "D3D1XSkinPipeline: mesh carries no indices" );
-        GET_D3D_RENDERER->DrawIndexed( model->numIndex, model->startIndex, model->minVert );
+
+        bool mtaBaseOverride = false;
+        if ( ( m_uiDeferredStage == 0 || m_uiDeferredStage == 1 ) && dgGGlobals != nullptr && dgGGlobals == Scene.m_pRwCamera )
+        {
+            RwMatrix* ltm = ( atomic != nullptr && atomic->object.object.parent != nullptr )
+                            ? RwFrameGetLTM( static_cast<RwFrame*>( atomic->object.object.parent ) ) : nullptr;
+            RwRaster* meshRaster = ( material->texture && material->texture->raster != nullptr )
+                                   ? material->texture->raster : nullptr;
+            if ( const auto* pMtaLayers = CMtaShaderBridge::Instance().ResolveAppliedShader( meshRaster ) )
+            {
+                CMtaShaderBridge::Instance().QueueIndexedMeshDraw(
+                    meshRaster, pMtaLayers, EMtaVertexFormat::Skin,
+                    ( (CD3D1XVertexBuffer*)entryData->header.vertexStream[0].vertexBuffer )->getBuffer(),
+                    sizeof( SimpleVertexSkin ), 0,
+                    ( (CD3D1XIndexBuffer*)entryData->header.indexBuffer )->getBuffer(),
+                    CD3D1XEnumParser::ConvertPrimTopology( (RwPrimitiveType)entryData->header.primType ),
+                    model->numIndex, model->startIndex, model->minVert,
+                    ltm, material->color, m_pSkinningDataBuffer->data.mSkinToWorldMatrices, &mtaBaseOverride );
+            }
+        }
+        // Suppressing the native draw is only correct in the forward stage, where it and the post-tonemap replay both
+        // reach the camera framebuffer and the later one would double a surface the first already laid down. The
+        // geometry pass writes the G-buffer instead, so its native draw has to run or the deferred inputs miss the mesh.
+        if ( !( mtaBaseOverride && m_uiDeferredStage == 0 ) )
+        {
+            // flush and draw
+            g_pRenderBuffersMgr->FlushMaterialBuffer();
+            g_pStateMgr->FlushStates();
+            if ( model->numIndex == 0 )
+                g_pDebug->printError( "D3D1XSkinPipeline: mesh carries no indices" );
+            GET_D3D_RENDERER->DrawIndexed( model->numIndex, model->startIndex, model->minVert );
+        }
         if ( bHasSpecTex )
             g_pRenderBuffersMgr->UpdateHasSpecTex( 0 );
         if ( bHasSpecTex )

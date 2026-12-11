@@ -274,6 +274,9 @@ struct AlphaMesh
     int             meshID;
     int             flags = 0;
     void *          atomic = nullptr;
+    void *          mtaClientEntity = nullptr;
+    unsigned short  mtaModelId = 0xFFFF;
+    int             mtaTypeMask = 0;
 };
 
 /*

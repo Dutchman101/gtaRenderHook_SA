@@ -31,6 +31,10 @@ public:
     // NDC offset from this frame's jitter to the previous frame's (SSR samples the previous frame)
     static float GetJitterDeltaX() { return m_fPrevJitterX - m_fJitterX; }
     static float GetJitterDeltaY() { return m_fPrevJitterY - m_fJitterY; }
+    // This frame's projection offset. Depth written during the G-buffer pass carries it, so anything that tests
+    // against that depth later in the same frame has to reproject with it too.
+    static float GetJitterX() { return m_fJitterX; }
+    static float GetJitterY() { return m_fJitterY; }
 
   private:
     static bool CanAccumulate();

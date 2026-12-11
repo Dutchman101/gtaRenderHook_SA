@@ -22,6 +22,7 @@
 #include "D3D1XStateManager.h"
 #include "SAIdleHook.h"
 #include "DebugBBox.h"
+#include "MtaBridge.h"
 #include <algorithm>
 #include <unordered_set>
 // The map grid isnt a compile time quantity: Limit adjusters resize the world, and it mirrors
@@ -1277,6 +1278,16 @@ RendererVisibility CRendererRH::SetupMapEntityVisibility( CEntity * entity, CBas
 
 void CRendererRH::RenderOneRoad( CEntity * entity )
 {
+    // Road buildings are drawn through this path rather than the non-road one, so they open the same scope for
+    // shaders applied to a road element to match it.
+    CMtaBridge* pMtaBridge = CMtaBridge::GetActiveBridge();
+    bool bEntityRenderEntered = false;
+    const bool bEntityRenderOpened = pMtaBridge == nullptr || pMtaBridge->BeginMtaEntityRender( entity, bEntityRenderEntered );
+    CMtaBridge::MtaEntityRenderScope mtaEntityScope( pMtaBridge, entity, bEntityRenderEntered );
+
+    if ( !bEntityRenderOpened )
+        return;
+
     if ( entity->m_nType == eEntityType::ENTITY_TYPE_VEHICLE )
         ( (CVehicle*)entity )->SetupRender();
 
@@ -1295,6 +1306,14 @@ void CRendererRH::RenderOneRoad( CEntity * entity )
 //6D64F0     ; void __thiscall CVehicle::SetupRender(CVehicle *this)
 void CRendererRH::RenderOneNonRoad( CEntity * entity )
 {
+    CMtaBridge* pMtaBridge = CMtaBridge::GetActiveBridge();
+    bool bEntityRenderEntered = false;
+    const bool bEntityRenderOpened = pMtaBridge == nullptr || pMtaBridge->BeginMtaEntityRender( entity, bEntityRenderEntered );
+    CMtaBridge::MtaEntityRenderScope mtaEntityScope( pMtaBridge, entity, bEntityRenderEntered );
+
+    if ( !bEntityRenderOpened )
+        return;
+
     // The game draws a vehicle's occupants inside the vehicle's own draw and skips them here, so each is drawn once.
     // Both halves are reproduced below: the skip without that draw loses the ped, the draw without the skip doubles it.
     if ( entity->m_nType == eEntityType::ENTITY_TYPE_PED &&

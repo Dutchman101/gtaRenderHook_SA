@@ -4,6 +4,7 @@
 #include "CVisibilityPluginsRH.h"
 #include "DeferredRenderer.h"
 #include "Renderer.h"
+#include "MtaBridge.h"
 #include <game_sa\CPed.h>
 #include <game_sa\common.h>
 RwV3d &g_vParachuteOffset = *(RwV3d*)0x8D60B0;
@@ -21,6 +22,16 @@ void CVisibilityPluginsRH::RenderWeaponPedsNoMuzzleFlash()
 
 void CVisibilityPluginsRH::RenderWeaponsForPed( CPed * pedWithWeapon )
 {
+    // The weapon clump is drawn here instead of through CPed::RenderWeapon, so this path opens its own entity
+    // scope; without it a shader applied to the ped never matches the weapon it holds.
+    CMtaBridge* pMtaBridge = CMtaBridge::GetActiveBridge();
+    bool bEntityRenderEntered = false;
+    const bool bEntityRenderOpened = pMtaBridge == nullptr || pMtaBridge->BeginMtaEntityRender( pedWithWeapon, bEntityRenderEntered );
+    CMtaBridge::MtaEntityRenderScope mtaEntityScope( pMtaBridge, pedWithWeapon, bEntityRenderEntered );
+
+    if ( !bEntityRenderOpened )
+        return;
+
     if ( pedWithWeapon->m_pWeaponObject != nullptr )
     {
         auto pedWeaponType = pedWithWeapon->m_aWeapons[pedWithWeapon->m_nActiveWeaponSlot].m_nType;
@@ -28,10 +39,20 @@ void CVisibilityPluginsRH::RenderWeaponsForPed( CPed * pedWithWeapon )
 
         auto boneID = !isParachute ? 24 : 3;
         auto animHierarchy = GetAnimHierarchyFromSkinClump( pedWithWeapon->m_pRwClump );
+        if ( animHierarchy == nullptr )
+            return;
         auto matrixID = RpHAnimIDGetIndex( animHierarchy, boneID );
+        // A custom ped skeleton can be missing the hand bone, and RpHAnimIDGetIndex reports that as -1, so a
+        // negative result indexes the matrix array out of bounds and the weapon is drawn from other memory.
+        if ( matrixID < 0 )
+            return;
         auto matrixArray = RpHAnimHierarchyGetMatrixArray( animHierarchy );
+        if ( matrixArray == nullptr )
+            return;
         auto matrix = matrixArray[matrixID];
         auto weaponFrame = (RwFrame*)rwObjectGetParent( pedWithWeapon->m_pWeaponObject );
+        if ( weaponFrame == nullptr )
+            return;
 
         memcpy( &weaponFrame->modelling, &matrix, sizeof( RwMatrix ) );
 
@@ -46,17 +67,24 @@ void CVisibilityPluginsRH::RenderWeaponsForPed( CPed * pedWithWeapon )
         RpClumpRender( (RpClump *)pedWithWeapon->m_pWeaponObject );
 
         auto weapInfo = CWeaponInfo::GetWeaponInfo( pedWeaponType, pedWithWeapon->GetWeaponSkill() );
-        if ( weapInfo->m_nFlags.bTwinPistol )
+        if ( weapInfo != nullptr && weapInfo->m_nFlags.bTwinPistol )
         {
             matrixID = RpHAnimIDGetIndex( animHierarchy, 34 );
-            matrix = matrixArray[matrixID];
-            memcpy( &weaponFrame->modelling, &matrix, sizeof( RwMatrix ) );
-            RwMatrixRotate( &weaponFrame->modelling, &g_vSecondWeaponOffset, 180.0, rwCOMBINEPRECONCAT );
-            RwMatrixTranslate( &weaponFrame->modelling, &g_vSecondWeaponAxis, rwCOMBINEPRECONCAT );
-            //pedWithWeapon->SetGunFlashAlpha(true);
-            DisableGunFlashAlpha( pedWithWeapon );
-            RwFrameUpdateObjects( weaponFrame );
-            RpClumpRender( (RpClump *)pedWithWeapon->m_pWeaponObject );
+            // Without the second hand bone there is nothing to place the left weapon from, and drawing it at the
+            // first bone would put both weapons in one hand.
+            if ( matrixID >= 0 )
+            {
+                matrix = matrixArray[matrixID];
+                memcpy( &weaponFrame->modelling, &matrix, sizeof( RwMatrix ) );
+                // The two vectors below are passed opposite to their names, which matches the values GTA stores at
+                // those addresses. Swapping them needs the live contents of both, so the pairing stays as it is.
+                RwMatrixRotate( &weaponFrame->modelling, &g_vSecondWeaponOffset, 180.0, rwCOMBINEPRECONCAT );
+                RwMatrixTranslate( &weaponFrame->modelling, &g_vSecondWeaponAxis, rwCOMBINEPRECONCAT );
+                //pedWithWeapon->SetGunFlashAlpha(true);
+                DisableGunFlashAlpha( pedWithWeapon );
+                RwFrameUpdateObjects( weaponFrame );
+                RpClumpRender( (RpClump *)pedWithWeapon->m_pWeaponObject );
+            }
         }
         pedWithWeapon->ResetGunFlashAlpha();
     }

@@ -119,6 +119,9 @@
     <ClInclude Include="CDebug.h">
       <Filter>Source\Headers\Utils</Filter>
     </ClInclude>
+    <ClInclude Include="CStageTrace.h">
+      <Filter>Source\Headers\Utils</Filter>
+    </ClInclude>
     <ClInclude Include="MemoryFuncs.h">
       <Filter>Source\Headers\Utils</Filter>
     </ClInclude>
@@ -126,6 +129,9 @@
       <Filter>Source\RwRenderEngine\RwD3DRenderEngine</Filter>
     </ClInclude>
     <ClInclude Include="MtaBridge.h">
+      <Filter>Source\RwRenderEngine\RwD3DRenderEngine</Filter>
+    </ClInclude>
+    <ClInclude Include="MtaShaderBridge.h">
       <Filter>Source\RwRenderEngine\RwD3DRenderEngine</Filter>
     </ClInclude>
     <ClInclude Include="D3D1XIm2DPipeline.h">
@@ -365,6 +371,9 @@
       <Filter>Source\RwRenderEngine\RwD3DRenderEngine</Filter>
     </ClCompile>
     <ClCompile Include="MtaBridge.cpp">
+      <Filter>Source\RwRenderEngine\RwD3DRenderEngine</Filter>
+    </ClCompile>
+    <ClCompile Include="MtaShaderBridge.cpp">
       <Filter>Source\RwRenderEngine\RwD3DRenderEngine</Filter>
     </ClCompile>
     <ClCompile Include="D3D1XIm2DPipeline.cpp">

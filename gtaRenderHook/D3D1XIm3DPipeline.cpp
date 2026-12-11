@@ -9,6 +9,8 @@
 #include "RwD3D1XEngine.h"
 #include "D3D1XEnumParser.h"
 #include "DeferredRenderer.h"
+#include "MtaShaderBridge.h"
+#include <game_sa\CScene.h>
 
 // Update takes the upload size as an int, so a batch whose byte count does not fit that parameter
 // cannot be uploaded at all. Dividing the limit by the element size yields the largest count that
@@ -156,7 +158,29 @@ RwBool CD3D1XIm3DPipeline::SubmitNode()
         else
             m_pPS->Set();
         // draw mesh
-        if ( hasIndices )
+        bool mtaBaseOverride = false;
+        if ( ( m_uiDeferredStage == 0 || m_uiDeferredStage == 1 ) && dgGGlobals != nullptr && dgGGlobals == Scene.m_pRwCamera )
+        {
+            RwRaster* imRaster = g_pStateMgr->GetRaster();
+            if ( const auto* pMtaLayers = CMtaShaderBridge::Instance().ResolveAppliedShader( imRaster ) )
+            {
+                CMtaShaderBridge::Instance().QueueIm3DDraw(
+                    imRaster, pMtaLayers,
+                    rwD3D9ImmPool->elements, vertexCount,
+                    hasIndices ? im3dPoolStash.indices : nullptr, indexCount,
+                    CD3D1XEnumParser::ConvertPrimTopology( im3dPoolStash.primType ),
+                    im3dPoolStash.ltm, &mtaBaseOverride );
+            }
+        }
+
+        // Suppressing the native draw is only correct in the forward stage, where it and the post-tonemap replay both
+        // reach the camera framebuffer and the later one would double a surface the first already laid down. The
+        // geometry pass writes the G-buffer instead, so its native draw has to run or the deferred inputs miss the mesh.
+        if ( mtaBaseOverride && m_uiDeferredStage == 0 )
+        {
+            g_pStateMgr->SetAlphaBlendEnable( oldBlendState );
+        }
+        else if ( hasIndices )
         {
             // update index buffer
             m_pIndexBuffer->Update( &im3dPoolStash.indices[0], sizeof( RwImVertexIndex )*indexCount );

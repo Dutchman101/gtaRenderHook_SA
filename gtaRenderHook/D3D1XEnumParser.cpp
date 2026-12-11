@@ -9,6 +9,9 @@ const D3D11_PRIMITIVE_TOPOLOGY CD3D1XEnumParser::m_primConvertTable[]{
     D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP,
     D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
     D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+    // Direct3D 11 has no triangle fan topology. Both Im2D draw paths expand a fan into a triangle list before
+    // the lookup and Im3D refuses one outright, so this entry is only reached by a fan that arrives from a mesh
+    // header, and a strip is not a correct rendering of it.
     D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
     D3D11_PRIMITIVE_TOPOLOGY_POINTLIST
 };
@@ -24,7 +27,9 @@ D3D11_PRIMITIVE_TOPOLOGY CD3D1XEnumParser::ConvertPrimTopology( RwPrimitiveType 
 
 RwPrimitiveType CD3D1XEnumParser::ConvertPrimTopology( RpMeshHeaderFlags flags )
 {
-    switch ( flags )
+    // The primitive type occupies the low byte and the remaining bits carry unrelated mesh flags such as
+    // rpMESHHEADERUNINDEXED. Switching on the raw value sends every flagged mesh to the default branch.
+    switch ( flags & rpMESHHEADERPRIMMASK )
     {
     case rpMESHHEADERTRISTRIP:
         return rwPRIMTYPETRISTRIP;
@@ -135,12 +140,14 @@ D3D11_FILTER CD3D1XEnumParser::ConvertTextureFilterMode( RwTextureFilterMode mod
 {
     switch ( mode )
     {
-    case rwFILTERNEAREST:
+    // These follow the filter descriptions in rwplcore.h. A mode that names no mip behaviour selects the base
+    // level, which point mip filtering expresses; linear mip filtering would blend in coarser levels unasked.
+    case rwFILTERNEAREST:			return D3D11_FILTER_MIN_MAG_MIP_POINT;
     case rwFILTERMIPNEAREST:		return D3D11_FILTER_MIN_MAG_MIP_POINT;
-    case rwFILTERLINEAR:
+    case rwFILTERLINEAR:			return D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+    case rwFILTERMIPLINEAR:			return D3D11_FILTER_MIN_MAG_POINT_MIP_LINEAR;
+    case rwFILTERLINEARMIPNEAREST:	return D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
     case rwFILTERLINEARMIPLINEAR:	return D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-    case rwFILTERMIPLINEAR:			return D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
-    case rwFILTERLINEARMIPNEAREST:	return D3D11_FILTER_MIN_MAG_POINT_MIP_LINEAR;
 
     default:						return D3D11_FILTER_ANISOTROPIC;
     }
@@ -214,6 +221,14 @@ void CD3D1XEnumParser::ConvertRasterFormat( RwRaster* raster, RwUInt32 flags )
         {
             d3dRaster->format = DXGI_FORMAT_R16G16B16A16_FLOAT;
             d3dRaster->textureFlags = 64;
+        }
+        else if ( rasterPixelFmt == rwRASTERFORMAT8888 )
+        {
+            // Same resolution as the general path below uses for this format, and a render target format,
+            // which is what a camera texture is bound as. Leaving it unset made texture creation fail for
+            // the most common render target raster format.
+            d3dRaster->format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            d3dRaster->alpha = 1;
         }
     }
     else if ( flags&rwRASTERDONTALLOCATE )

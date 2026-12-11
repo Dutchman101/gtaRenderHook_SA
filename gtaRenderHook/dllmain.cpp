@@ -1,6 +1,7 @@
 // This is an open source non-commercial project. Dear PVS-Studio, please check it.
 // PVS-Studio Static Code Analyzer for C, C++ and C#: http://www.viva64.com
 #include "CDebug.h"
+#include "CStageTrace.h"
 //#include "RwRenderEngine.h"
 #include "RwD3D1XEngine.h"
 #include "SAIdleHook.h"
@@ -94,8 +95,19 @@ BOOL APIENTRY DllMain( HMODULE hModule,
     case DLL_PROCESS_ATTACH:
         // Load RenderHook settings
         SettingsHolder::Instance()->ReloadFile();
-        // Init basic stuff
-        g_pDebug = new CDebug( "debug.log" );
+        // Init basic stuff. Guarded, because this is the only allocation in the reporting chain with nothing above it to
+        // report a failure: an exception here leaves the module loaded with no logger and no explanation, and a null sink
+        // is the state every caller already tests for. The trace sink is published here and nowhere else, so a reader on
+        // the reporting thread has one atomic source and the loader has one place to clear it.
+        try
+        {
+            g_pDebug = new CDebug( "debug.log" );
+        }
+        catch ( ... )
+        {
+            g_pDebug = nullptr;
+        }
+        g_pFlightTraceSink.store( g_pDebug, std::memory_order_release );
         // Before the first patch, so no refusal is dropped for want of a logger.
         SetPatchFailureSink( ReportPatchFailureToLog );
         SetPatchSuccessSink( ReportPatchSuccessToLog );
@@ -136,7 +148,9 @@ BOOL APIENTRY DllMain( HMODULE hModule,
                                      "streamed rw object list limits raised from the frame path and from the streaming "
                                      "hook, D3D device creation staged before assignment, adapter paired only with the "
                                      "unknown driver type, frame entry points refused while no frame can be drawn, log "
-                                     "dedupe shared across threads, and a read only site watch written beside the log" );
+                                     "dedupe shared across threads, a read only site watch written beside the log, and a "
+                                     "frame stage stamp with a thread that reports whether the process is alive while a "
+                                     "frame is not returning" );
         // Names this build's diagnostic take. Not on the chain capability line, which a refused run leaves empty.
         (void)g_pDebug->printRecord( DiagnosticBuildTag() );
 
@@ -148,19 +162,34 @@ BOOL APIENTRY DllMain( HMODULE hModule,
         // lpReserved is non-null when the process is terminating, which is the documented signal that teardown is not
         // required: the teardown below releases COM objects and shuts the MTA bridge down, and by now the loader has begun
         // unloading other modules, so running it here tears down an interop link whose own modules may have left. The site
-        // watch is asked to stop on both paths, because a pass beginning after termination started would write into a
-        // process that is going away; only an ordinary unload waits for it and closes the handles.
+        // watch and the liveness thread are asked to stop on both paths, because either beginning a pass after termination
+        // started would write into a process that is going away; only an ordinary unload waits for them and closes the
+        // handles.
         RequestStopSiteWatchThread();
+        // Stronger than the site watch, because this thread writes through the debug sink rather than a file of its own:
+        // the request closes that sink to it and drains the writers already inside, so on the ordinary path nothing is
+        // still holding the sink when teardown reaches it. The drain is bounded and can expire, so the free below asks
+        // whether it did rather than assuming it did not.
+        RequestStopFlightHeartbeat();
         if ( lpReserved == nullptr )
         {
             // Stopped before anything the thread could read is released. It reads only the two site tables, which are
             // function local statics living for the whole process, so nothing else depends on this order.
             StopSiteWatchThread();
+            // Before the sink below is deleted, and bounded, so an ordinary unload leaves no thread running past teardown.
+            StopFlightHeartbeat();
             // The engine holds the debug sink it was constructed with, so it has to be destroyed
             // while that sink is still alive.
             delete g_pRwCustomEngine;
             g_pRwCustomEngine = nullptr;
-            delete g_pDebug;
+            // The pointer is cleared first so no later writer can start, and the free is conditioned on the drain having
+            // reached zero. When it did not, the sink is left allocated: a block lost at unload costs less than a writer
+            // inside it when the loader unmaps the page, and the process is going away regardless.
+            g_pFlightTraceSink.store( nullptr, std::memory_order_release );
+            if ( FlightHeartbeatWritersDrained() )
+            {
+                delete g_pDebug;
+            }
             g_pDebug = nullptr;
         }
         break;

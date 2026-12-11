@@ -17,7 +17,9 @@
 #include "RwRenderEngine.h"
 #include "PluginDrawCallback.h"
 #include "TemporalAA.h"
+#include "MtaShaderBridge.h"
 #include "stdafx.h"
+#include <game_sa\CScene.h>
 #include <game_sa\CWeather.h>
 extern int      drawCallCount;
 CRenderMeshPool<AlphaMesh> CCustomBuildingDNPipeline::m_aAlphaMeshList( 1000 );
@@ -152,7 +154,9 @@ void CCustomBuildingDNPipeline::Render( RwResEntry *repEntry, void *object,
         if ( m_uiDeferredStage == 1 && !dithering && !CRendererRH::FadingPass &&
              ( mesh.material->color.alpha != 255 || vertexAlpha || ( texHasAlpha && !dualPassEnabled ) ) )
         {
-            m_aAlphaMeshList.Push( { entryData, ltm, (int)i, 0, atomic } );
+            const MtaAlphaEntityInfo entityInfo = CMtaShaderBridge::Instance().CaptureCurrentEntity();
+            m_aAlphaMeshList.Push( { entryData, ltm, (int)i, 0, atomic,
+                                     entityInfo.pClientEntity, entityInfo.usModelId, entityInfo.iTypeMask } );
             continue;
         }
         // vertexAlpha computed above
@@ -227,8 +231,10 @@ void CCustomBuildingDNPipeline::Render( RwResEntry *repEntry, void *object,
             // alpha list it would be drawn opaque under forward lighting instead of deferred, so draw it in G-buffer.
             if ( bAlphaEnable > 0 && !dithering && !( dualPass && !blendEdges ) && !CRendererRH::FadingPass )
             {
+                const MtaAlphaEntityInfo entityInfo = CMtaShaderBridge::Instance().CaptureCurrentEntity();
                 m_aAlphaMeshList.Push(
-                    {entryData, ltm, (int)i, dualPass ? ALPHA_MESH_DUAL_PASS : 0, atomic} );
+                    {entryData, ltm, (int)i, dualPass ? ALPHA_MESH_DUAL_PASS : 0, atomic,
+                     entityInfo.pClientEntity, entityInfo.usModelId, entityInfo.iTypeMask} );
                 if ( !dualPass )
                 {
                     if ( bHasSpecTex )
@@ -247,15 +253,43 @@ void CCustomBuildingDNPipeline::Render( RwResEntry *repEntry, void *object,
             }
             g_pStateMgr->SetAlphaBlendEnable( FALSE );
         }
-        drawCallCount++;
-        g_pRenderBuffersMgr->FlushMaterialBuffer();
-        g_pStateMgr->FlushStates();
-        // The entry guard above only sees the header total, so a single empty mesh inside a populated entry
-        // still draws nothing with no trace. This is the building path, where that erases the static map.
-        if ( mesh.numIndex == 0 )
-            g_pDebug->printError( "CustomBuildingDNPipeline: mesh carries no indices" );
-        GET_D3D_RENDERER->DrawIndexed( mesh.numIndex, mesh.startIndex,
-                                       mesh.minVert );
+        bool mtaBaseOverride = false;
+        // A dual-pass mesh without blended edges is deliberately absent from the alpha list above, so it would get no
+        // capture at all if the guard only accepted the non-dual mask: its G-buffer draw is the only pass it has, and
+        // the shader capture has to happen there.
+        if ( ( m_uiDeferredStage == 0 || ( m_uiDeferredStage == 1 && ( !dualPass || !blendEdges ) ) ) && dgGGlobals != nullptr && dgGGlobals == Scene.m_pRwCamera )
+        {
+            RwRaster* meshRaster = ( mesh.material->texture && mesh.material->texture->raster != nullptr )
+                                   ? mesh.material->texture->raster : nullptr;
+            if ( const auto* pMtaLayers = CMtaShaderBridge::Instance().ResolveAppliedShader( meshRaster ) )
+            {
+                RwV3d        sampleCentre{};
+                const RwV3d* pSamplePos = CMtaShaderBridge::MeshWorldCentre( atomic, ltm, sampleCentre );
+                CMtaShaderBridge::Instance().QueueIndexedMeshDraw(
+                    meshRaster, pMtaLayers, EMtaVertexFormat::Simple,
+                    ( (CD3D1XBuffer *)entryData->header.vertexStream[0].vertexBuffer )->getBuffer(),
+                    sizeof( SimpleVertex ), 0,
+                    ( (CD3D1XIndexBuffer *)entryData->header.indexBuffer )->getBuffer(),
+                    CD3D1XEnumParser::ConvertPrimTopology( (RwPrimitiveType)entryData->header.primType ),
+                    mesh.numIndex, mesh.startIndex, mesh.minVert,
+                    ltm, mesh.material->color, nullptr, &mtaBaseOverride, pSamplePos );
+            }
+        }
+        // Suppressing the native draw is only correct in the forward stage, where it and the post-tonemap replay both
+        // reach the camera framebuffer and the later one would double a surface the first already laid down. The
+        // geometry pass writes the G-buffer instead, so its native draw has to run or the deferred inputs miss the mesh.
+        if ( !( mtaBaseOverride && m_uiDeferredStage == 0 ) )
+        {
+            drawCallCount++;
+            g_pRenderBuffersMgr->FlushMaterialBuffer();
+            g_pStateMgr->FlushStates();
+            // The entry guard above only sees the header total, so a single empty mesh inside a populated entry
+            // still draws nothing with no trace. This is the building path, where that erases the static map.
+            if ( mesh.numIndex == 0 )
+                g_pDebug->printError( "CustomBuildingDNPipeline: mesh carries no indices" );
+            GET_D3D_RENDERER->DrawIndexed( mesh.numIndex, mesh.startIndex,
+                                           mesh.minVert );
+        }
         if ( bHasSpecTex )
             g_pRenderBuffersMgr->UpdateHasSpecTex( 0 );
         if ( bHasNormalTex )
@@ -280,6 +314,8 @@ void CCustomBuildingDNPipeline::RenderAlphaList()
     g_pStateMgr->SetAlphaBlendEnable( true );
     const float alphaCutoff = gDeferredSettings.GetFloat( "AlphaObjectsCutoff" );
     m_aAlphaMeshList.ExecuteForEach( [this, alphaCutoff]( const AlphaMesh &mesh ) {
+        CMtaShaderBridge::ScopedEntityContext mtaEntityScope(
+            { mesh.mtaClientEntity, mesh.mtaModelId, mesh.mtaTypeMask } );
         UINT stride  = sizeof( SimpleVertex );
         UINT offset  = 0;
         auto curmesh = GetModelsData( mesh.entryptr )[mesh.meshID];
@@ -321,6 +357,29 @@ void CCustomBuildingDNPipeline::RenderAlphaList()
         const unsigned int drawFlags = NotifyBuildingDraw( mesh.atomic, mesh.worldMatrix, mesh.meshID, RH_PASS_BLENDED, dualPass );
         const bool ignoreVertAlpha = ( drawFlags & RH_DRAW_VERTEX_ALPHA_IS_NOT_OPACITY ) != 0;
         g_pRenderBuffersMgr->UpdateAlphaPass( dualPass ? alphaCutoff : 0.0f, dualPass, ignoreVertAlpha ? -1.0f : 0.0f );
+
+        bool mtaBaseOverride = false;
+        if ( dgGGlobals != nullptr && dgGGlobals == Scene.m_pRwCamera )
+        {
+            RwRaster* meshRaster = ( curmesh.material->texture && curmesh.material->texture->raster != nullptr )
+                                   ? curmesh.material->texture->raster : nullptr;
+            if ( const auto* pMtaLayers = CMtaShaderBridge::Instance().ResolveAppliedShader( meshRaster ) )
+            {
+                RwV3d        sampleCentre{};
+                const RwV3d* pSamplePos = CMtaShaderBridge::MeshWorldCentre( mesh.atomic, mesh.worldMatrix, sampleCentre );
+                CMtaShaderBridge::Instance().QueueIndexedMeshDraw(
+                    meshRaster, pMtaLayers, EMtaVertexFormat::Simple,
+                    ( (CD3D1XBuffer *)mesh.entryptr->header.vertexStream[0].vertexBuffer )->getBuffer(),
+                    stride, offset,
+                    ( (CD3D1XIndexBuffer *)mesh.entryptr->header.indexBuffer )->getBuffer(),
+                    CD3D1XEnumParser::ConvertPrimTopology( (RwPrimitiveType)mesh.entryptr->header.primType ),
+                    curmesh.numIndex, curmesh.startIndex, curmesh.minVert,
+                    mesh.worldMatrix, curmesh.material->color, nullptr, &mtaBaseOverride, pSamplePos );
+            }
+        }
+        if ( mtaBaseOverride )
+            return;
+
         g_pRenderBuffersMgr->FlushMaterialBuffer();
         g_pStateMgr->FlushStates();
         if ( curmesh.numIndex == 0 )

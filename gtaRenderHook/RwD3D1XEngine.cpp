@@ -1153,6 +1153,7 @@ bool CRwD3D1XEngine::CameraBeginUpdate( RwCamera *camera )
         projTransformRef->m[3].w = 0;
     }
     projTransformRef->m[3].z = -( projTransformRef->m[2].z * camera->nearPlane );
+    const RwMatrix unjitteredStdZProj = *reinterpret_cast<const RwMatrix*>( projTransformRef );
     if ( reversedZ )
     {
         // Remap standard [0, 1] depth to [1, 0] (near = 1, far = 0) so float depth retains far-distance precision.
@@ -1160,6 +1161,12 @@ bool CRwD3D1XEngine::CameraBeginUpdate( RwCamera *camera )
         projTransformRef->m[3].z = projTransformRef->m[3].w - projTransformRef->m[3].z;
     }
     g_pStateMgr->SetReversedZ( reversedZ );
+    if ( reversedZ && camera == Scene.m_pRwCamera && m_pRenderer != nullptr )
+    {
+        m_pRenderer->SyncMtaMainCameraTransforms( *reinterpret_cast<const RwMatrix*>( viewTransformRef ),
+                                                  unjitteredStdZProj,
+                                                  reinterpret_cast<const RwMatrix*>( projTransformRef ) );
+    }
     // compute view-projection transform
     RwD3D9ActiveViewProjTransform = nullptr;
     g_pRenderBuffersMgr->UpdateViewProjMatricles( *(RwMatrix*)viewTransformRef, *(RwMatrix*)projTransformRef );
@@ -1845,13 +1852,14 @@ bool CRwD3D1XEngine::SkinAllInOneNode( RxPipelineNode * self, const RxPipelineNo
     return true;
 }
 
-void CRwD3D1XEngine::SetRenderTargets( RwRaster ** rasters, RwRaster* zBuffer, RwUInt32 rasterCount )
+// Binds the colour and depth targets the rasters name, clearing the colour targets only when asked. Both public entry
+// points route through here, so the clearing and non-clearing paths cannot drift apart in how they derive a view.
+static void BindRwRenderTargets( ID3D11DeviceContext * context, RwRaster ** rasters, RwRaster * zBuffer, RwUInt32 rasterCount, bool clear )
 {
     // Every index below is read through the caller's array, so an absent array is the same as zero targets.
     if ( rasters == nullptr )
         rasterCount = 0;
 
-    auto context = m_pRenderer->getContext();
     // Fixed-size instead of a vector: this runs several times per frame and per shadow cascade, and the binding count is
     // bounded by what Direct3D itself accepts.
     ID3D11RenderTargetView * pRTVs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
@@ -1891,13 +1899,23 @@ void CRwD3D1XEngine::SetRenderTargets( RwRaster ** rasters, RwRaster* zBuffer, R
     }
     else
         g_pStateMgr->SetRenderTargets( boundCount, pRTVs, nullptr );
-    if ( rasterCount >= 1 )
+    if ( clear && rasterCount >= 1 )
     {
         float clearColor[] = { 0.0f, 0.0f, 0.0f, 0.0f };
         for ( RwUInt32 i = 0; i < boundCount; i++ )
             if ( pRTVs[i] != nullptr )
                 context->ClearRenderTargetView( pRTVs[i], clearColor );
     }
+}
+
+void CRwD3D1XEngine::SetRenderTargets( RwRaster ** rasters, RwRaster* zBuffer, RwUInt32 rasterCount )
+{
+    BindRwRenderTargets( m_pRenderer->getContext(), rasters, zBuffer, rasterCount, true );
+}
+
+void CRwD3D1XEngine::BindRenderTargetsNoClear( RwRaster ** rasters, RwRaster* zBuffer, RwUInt32 rasterCount )
+{
+    BindRwRenderTargets( m_pRenderer->getContext(), rasters, zBuffer, rasterCount, false );
 }
 
 void CRwD3D1XEngine::SetRenderTargetsAndUAVs( RwRaster ** rasters, RwRaster ** uavs, RwRaster* zBuffer, RwUInt32 rasterCount, RwUInt32 uavCount, RwUInt32 uavStart )
