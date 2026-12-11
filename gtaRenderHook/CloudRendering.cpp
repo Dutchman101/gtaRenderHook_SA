@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include <algorithm>
 #include <cstdio>
+#include <DirectXPackedVector.h>
 #include "CloudRendering.h"
 #include "D3D1X3DTexture.h"
 #include "D3D1XShader.h"
@@ -51,11 +52,7 @@ bool g_bReportedWeatherWetRoads  = false;
 bool g_bReportedWeatherSandstorm = false;
 bool g_bReportedCloudCoverage    = false;
 
-// Bounds one term into 0..1 and reports the first time the value it was handed was outside that range, naming
-// both the value received and the value served. It returns what the caller must store, so the buffer always
-// holds the value the report named. The flag is tested before the message is built, so a caller that runs
-// every frame allocates nothing in the steady state, and it is set before the report so a report that fails
-// cannot repeat every frame.
+// Bounds into 0..1, returns what to store so buffer and report agree, and sets its flag before building the text.
 template <typename T>
 float ClampUnitOnce( bool &alreadyReported, const char *block, const char *term, T value )
 {
@@ -95,6 +92,9 @@ void CCloudRendering::Init()
         RwRasterCreate( ( RwInt32 )( RsGlobal.maximumWidth * renderingScale ),
                         ( RwInt32 )( RsGlobal.maximumHeight * renderingScale ),
                         32, rwRASTERTYPECAMERATEXTURE | rwRASTERFORMAT1555 );
+    // Out of memory yields null and the pass already reports that every frame, so bail before the volume is built.
+    if ( m_pCloudsRaster == nullptr )
+        return;
     // Volume cloud generation
     GenerateCloudsTexture();
 
@@ -108,6 +108,16 @@ void CCloudRendering::Init()
 
 void CCloudRendering::Shutdown()
 {
+    // Both lists outlive this call, the shader reload and the debug draw walk them, so entries come off first.
+    auto &shaderPointers = gCloudRenderingSettings.m_aShaderPointers;
+    shaderPointers.erase( std::remove( shaderPointers.begin(), shaderPointers.end(), m_pRenderCloudsPS ),
+                          shaderPointers.end() );
+    shaderPointers.erase( std::remove( shaderPointers.begin(), shaderPointers.end(), m_pVolumetricCombinePS ),
+                          shaderPointers.end() );
+    auto &debugTargets = gDebugSettings.DebugRenderTargetList;
+    debugTargets.erase( std::remove( debugTargets.begin(), debugTargets.end(), m_pCloudsRaster ),
+                        debugTargets.end() );
+
     delete m_pCloudRenderingCB;
     delete m_pWeatherCB;
     delete m_pRenderCloudsPS;
@@ -161,8 +171,6 @@ void CCloudRendering::UpdateCloudState()
     if ( m_pCloudRenderingCB == nullptr )
         return;
 
-    // The cloud shader picks its noise exponent with lerp(45, 0.5, CloudCoverage), so this term has to stay
-    // inside the 0..1 that remap was written for.
     m_pCloudRenderingCB->data.CloudCoverage =
         ClampUnitOnce( g_bReportedCloudCoverage, "Cloud block", "CloudCoverage", CWeather::CloudCoverage );
     m_pCloudRenderingCB->data.CloudsColor[0] =
@@ -171,8 +179,7 @@ void CCloudRendering::UpdateCloudState()
         CTimeCycle::m_CurrentColours.m_nFluffyCloudsBottomGreen / 255.0f;
     m_pCloudRenderingCB->data.CloudsColor[2] =
         CTimeCycle::m_CurrentColours.m_nFluffyCloudsBottomBlue / 255.0f;
-    m_pCloudRenderingCB->data.CloudsColor[3] =
-        CTimeCycle::m_CurrentColours.m_fCloudAlpha/255.0f;
+    // rgb only; the float4 stays whole to keep the 4 scalars behind it at byte 32, where Globals.hlsl puts them.
     m_pCloudRenderingCB->data.CloudStartHeight = 
         gCloudRenderingSettings.GetFloat( "CloudStartHeight" );
     m_pCloudRenderingCB->data.CloudEndHeight =
@@ -186,7 +193,8 @@ void CCloudRendering::UpdateCloudState()
     m_pCloudRenderingCB->data.WindDirX = CWeather::WindDir.x;
     m_pCloudRenderingCB->data.WindDirY = CWeather::WindDir.y;
     m_pCloudRenderingCB->data.WindDirZ = CWeather::WindDir.z;
-    constexpr auto time_interval       = 1.0f / ( 0.0005f ) * 3000.0f;
+    // Wrap must land on whole tiles for all 4 octaves; the 0.62 * 1.9 one is 589/500, so CloudSpeed must be whole.
+    constexpr auto time_interval       = 500.0f / 0.00002f;
     if ( m_pCloudRenderingCB->data.Time < time_interval )
         m_pCloudRenderingCB->data.Time += CTimer::ms_fTimeStep;
     else
@@ -221,18 +229,20 @@ bool CCloudRendering::RenderVolumetricEffects( RwRaster *normalsDepth,
             g_pDebug->printError( "Cloud pass skipped: the cloud raster was not created." );
         else if ( m_pNoise3DRaster == nullptr )
             g_pDebug->printError( "Cloud pass skipped: the noise texture was not created." );
-        else if ( m_pRenderCloudsPS == nullptr || m_pVolumetricCombinePS == nullptr )
-            g_pDebug->printError( "Cloud pass skipped: a cloud shader object is absent." );
+        else if ( m_pRenderCloudsPS == nullptr )
+            g_pDebug->printError( "Cloud pass skipped: the cloud raymarch shader is absent." );
+        else if ( m_pVolumetricCombinePS == nullptr )
+            g_pDebug->printError( "Cloud pass skipped: the cloud combine shader is absent." );
+        else if ( !m_pRenderCloudsPS->IsValid() )
+            g_pDebug->printError( "Cloud pass skipped: the cloud raymarch shader did not compile." );
         else
-            g_pDebug->printError( "Cloud pass skipped: a cloud shader did not compile." );
+            g_pDebug->printError( "Cloud pass skipped: the cloud combine shader did not compile." );
         return false;
     }
-    // A shader set that declares cbuffer Clouds at b10 reads b10 during this pass. Binding both slots here is
-    // what keeps the register change additive: a set that reads b12 reads b12, a set that reads b10 reads b10,
-    // and neither reads the light array, which the light pass binds to b10 earlier in the frame. It is one
-    // buffer uploaded once, so offering it on the second bank and putting that bank back afterwards costs two
-    // slot writes and no bandwidth.
-    if ( m_pCloudRenderingCB != nullptr )
+    // The buffer already sits on b12; this pass wants it on b10 too, so fetch the light array that b10 holds first,
+    // then put it back, since the setter cant take null and b10 would otherwise be left holding the cloud buffer.
+    auto light_buffer = CLightManager::GetBuffer();
+    if ( m_pCloudRenderingCB != nullptr && light_buffer != nullptr )
         g_pStateMgr->SetConstantBufferPS( m_pCloudRenderingCB, 10 );
     // First render all volumetric lighting(sun light, volume streetlights,
     // clouds etc.)
@@ -259,10 +269,6 @@ bool CCloudRendering::RenderVolumetricEffects( RwRaster *normalsDepth,
     g_pStateMgr->SetRaster( nullptr, 2 );
     g_pStateMgr->SetRaster( nullptr, 3 );
 
-    // b10 goes back to the light array it held before this pass, so a shader set that reads that bank anywhere
-    // else in the frame sees what it saw before the cloud block was offered there. The light buffer is created
-    // in CLightManager::Init and cleared in Shutdown, so an absent one simply leaves the bank as it is.
-    auto light_buffer = CLightManager::GetBuffer();
     if ( light_buffer != nullptr )
         g_pStateMgr->SetConstantBufferPS( light_buffer, 10 );
 
@@ -291,24 +297,35 @@ void CCloudRendering::QueueTextureReload() {
 }
 
 void CCloudRendering::GenerateCloudsTexture() {
+    // The 555 token maps to R16G16_FLOAT, 2 halves a texel, so 8 MB resident; 565 would be rgba32 at 32 MB.
     m_pNoise3DRaster = RwRasterCreate(
-        128, 128, 128, ( rwRASTERTYPECAMERATEXTURE + 1 ) | rwRASTERFORMAT565 );
+        128, 128, 128, ( rwRASTERTYPECAMERATEXTURE + 1 ) | rwRASTERFORMAT555 );
     // The lookup below is an offset added to the raster, so a raster that was not created is not a null to compare
     // against afterwards, and the texture would be written into the space just past the null address.
     if ( m_pNoise3DRaster == nullptr )
         return;
     auto raster_impl = GetD3D1XRaster( m_pNoise3DRaster );
 
-    std::vector<RwV4d> pixel_array;
-    pixel_array.resize( 128 * 128 * 128 );
+    // Nothing here sets the defaults this remap depends on: seed 1337, frequency 0.01, plain distance return, 0.45 jitter.
+    std::vector<uint16_t> pixel_array;
+    pixel_array.resize( 128 * 128 * 128 * 2 );
     FastNoiseSIMD *noise_gen = FastNoiseSIMD::NewFastNoiseSIMD();
-    float *noiseSet = noise_gen->GetCellularSet( 0, 0, 0, 128, 128, 128, 2.0F );
-    float *noiseSet2 =
+    float *bodySet =
         noise_gen->GetCellularSet( 0, 0, 0, 128, 128, 128, 4.0F );
-    float *noiseSet3 =
+    float *erosionSet =
         noise_gen->GetCellularSet( 0, 0, 0, 128, 128, 128, 8.0F );
-    float *perlinSet =
-        noise_gen->GetPerlinFractalSet( 0, 0, 0, 128, 128, 128, 8.0F );
+    // Each set is 8 MB; the library writes through the pointer while filling, so a failed alloc faults in the call.
+    if ( bodySet == nullptr || erosionSet == nullptr )
+    {
+        FastNoiseSIMD::FreeNoiseSet( bodySet );
+        FastNoiseSIMD::FreeNoiseSet( erosionSet );
+        delete noise_gen;
+        // The gate reads the raster alone, so releasing it is what makes the volume report as missing.
+        RwRasterDestroy( m_pNoise3DRaster );
+        m_pNoise3DRaster = nullptr;
+        return;
+    }
+    // x picks the slice and z runs fastest, so the volume reads back mirrored in x and z; safe only while both fields are cubes.
     size_t idx = 0;
     for ( size_t x = 0; x < 128; x++ )
     {
@@ -317,24 +334,34 @@ void CCloudRendering::GenerateCloudsTexture() {
             size_t y_slice_offset = 128 * 128 * x;
             for ( size_t z = 0; z < 128; z++ )
             {
-                size_t z_slice_offset                            = 128 * y;
-                pixel_array[y_slice_offset + z_slice_offset + z] = {
-                    ( 1.0f - noiseSet[idx] ), ( 1.0f - noiseSet2[idx] ),
-                    ( 1.0f - noiseSet3[idx] ), perlinSet[idx++]};
+                size_t voxel       = ( y_slice_offset + 128 * y + z ) * 2;
+                pixel_array[voxel] = DirectX::PackedVector::XMConvertFloatToHalf( bodySet[idx] );
+                pixel_array[voxel + 1] =
+                    DirectX::PackedVector::XMConvertFloatToHalf( erosionSet[idx] );
+                idx++;
             }
         }
     }
-    FastNoiseSIMD::FreeNoiseSet( noiseSet );
-    FastNoiseSIMD::FreeNoiseSet( noiseSet2 );
-    FastNoiseSIMD::FreeNoiseSet( noiseSet3 );
-    FastNoiseSIMD::FreeNoiseSet( perlinSet );
+    FastNoiseSIMD::FreeNoiseSet( bodySet );
+    FastNoiseSIMD::FreeNoiseSet( erosionSet );
+    delete noise_gen;
 
+    constexpr UINT kNoiseTexelBytes = sizeof( uint16_t ) * 2;
     D3D11_SUBRESOURCE_DATA texture_data{};
     texture_data.pSysMem          = pixel_array.data();
-    texture_data.SysMemPitch      = 128 * sizeof( RwV4d );
-    texture_data.SysMemSlicePitch = 128 * 128 * sizeof( RwV4d );
-    raster_impl->resourse =
-        new CD3D1X3DTexture( m_pNoise3DRaster, &texture_data );
+    texture_data.SysMemPitch      = 128 * kNoiseTexelBytes;
+    texture_data.SysMemSlicePitch = 128 * 128 * kNoiseTexelBytes;
+    auto *noise_texture = new CD3D1X3DTexture( m_pNoise3DRaster, &texture_data );
+    // No view still passes the gate and reads as zero density, which clears the clouds, so drop it before AddNew.
+    if ( noise_texture->GetShaderResourceView() == nullptr )
+    {
+        g_pDebug->printError( "Cloud pass skipped: the noise volume has no shader resource view." );
+        delete noise_texture;
+        RwRasterDestroy( m_pNoise3DRaster );
+        m_pNoise3DRaster = nullptr;
+        return;
+    }
+    raster_impl->resourse = noise_texture;
 
     CD3D1XTextureMemoryManager::AddNew( raster_impl->resourse );
 }
@@ -342,6 +369,8 @@ void CCloudRendering::GenerateCloudsTexture() {
 void CloudRenderingSettingsBlock::Load( const tinyxml2::XMLDocument &doc ) 
 {
     SettingsBlock::Load( doc );
+    // AddDefine appends, so a load that follows a reload would leave the previous pair ahead of this one.
+    m_ShaderDefineList.Reset();
     m_ShaderDefineList.AddDefine(
         "CLOUD_RM_STEPS", std::to_string( gCloudRenderingSettings.GetUInt(
                               "CloudsRaymarchingSteps" ) ) );

@@ -2,19 +2,16 @@
 #define VOLUMETRIC_CLOUDS
 #include "Globals.hlsl"
 
-// Fallbacks, the cloud pass defines both. Ceiling is CLOUD_RM_STEPS * ( 2 + 2 * CLOUD_TO_SUN_RM_STEPS ) taps.
+// Fallbacks, the cloud pass defines both. Ceiling: 2 * CLOUD_RM_STEPS * ( 2 + 2 * CLOUD_TO_SUN_RM_STEPS ) + 2 veil texels.
 #ifndef CLOUD_RM_STEPS
 #define CLOUD_RM_STEPS 16
 #endif
 #ifndef CLOUD_TO_SUN_RM_STEPS
-#define CLOUD_TO_SUN_RM_STEPS 4
+#define CLOUD_TO_SUN_RM_STEPS 2
 #endif
 
-#ifndef CLOUD_NOISE_VOLUME
-#define CLOUD_NOISE_VOLUME
-// Volume is 128^3: rgb are 1 - cellular at 2.0/4.0/8.0, a is fractal Perlin. Body reads .g, erosion .b.
+// The 128^3 noise volume: r the 4.0 set, g the 8.0, both as raw distance so the cutoff subtracts small values.
 Texture3D    txNoise : register( t3 );
-#endif
 
 // Guarded like the rest of the tree, so a second include doesnt redeclare it.
 #ifndef SAMLIN
@@ -24,10 +21,8 @@ SamplerState samLinear : register( s0 );
 
 static const float CLOUD_EXTINCTION      = 0.075;          // per metre at unit density
 static const float CLOUD_OPACITY_CUTOFF  = 0.004;          // stop here; a half float step at 1.0 is ~0.0005
-// Zero coverage tops out the 0..1 coarse channel. Lower leaves every value above the cutoff at
-// full density, so a clear sky still draws solid cloud.
-static const float CLOUD_BODY_CUTOFF_TOP = 1.00;           // body cutoff at zero coverage
-static const float CLOUD_BODY_CUTOFF_LOW = 0.14;           // body cutoff at full coverage
+// A distance, so 0 is a cell core and this is the opening radius at full coverage, scaled down to nothing when clear.
+static const float CLOUD_BODY_OPEN       = 0.86;
 static const float CLOUD_EROSION         = 0.50;
 
 // CLOUD_COARSE_METRES per coarse tile, so drift is authored in metres. The fine octave runs at
@@ -42,19 +37,22 @@ static const float CLOUD_EROSION_LOD     = 4.0;
 // CloudRendering.cpp builds the volume at this size, nothing cross-checks it.
 static const float CLOUD_NOISE_RESOLUTION = 128.0;
 
-// Time wraps at 6e6 ms, advancing 5400 * CloudSpeed whole tiles, so a fractional CloudSpeed jumps per wrap.
-static const float CLOUD_WIND_RATE       = 0.0009;
+// Tiles per millisecond. Time wraps at 2.5e7 ms, that is 500 coarse tiles, so it only lands whole while CloudSpeed is whole.
+static const float CLOUD_WIND_RATE       = 0.00002;
 static const float2 CLOUD_SHEAR          = float2( 0.418, -0.247 );   // metres per metre of altitude
 
 static const float CLOUD_HEIGHT_SOFT_BASE = 0.14;          // base softening, fraction of the deck
 static const float CLOUD_HEIGHT_SOFT_TOP  = 0.55;          // top fraying, fraction of the deck
 
-// Caps the deck-derived first sun step so the nearest sample stays near 1 / CLOUD_EXTINCTION metres.
-static const float CLOUD_LIGHT_STEP_MAX  = 12.0;
 static const float CLOUD_LIGHT_GROWTH    = 2.0;
 static const float CLOUD_LIGHT_DEPTH_MAX = 8.0;            // stop the sun march past this optical depth
 
 static const float CLOUD_STEP_PER_THICK  = 1.0;            // view step cap, multiples of deck thickness
+// Fade width in steps, not metres, so a capped march tapers over at most this many samples at any deck thickness.
+static const float CLOUD_FADE_STEPS      = 4.0;
+// What a sky pixel gets instead of a depth: past every deck, and close enough that float still resolves sub-metre steps.
+static const float CLOUD_SKY_DISTANCE    = 100000.0;
+static const float CLOUD_NO_SLAB_EXIT    = 1e8f;
 
 static const float CLOUD_ALBEDO_WHITEN   = 0.45;
 static const float CLOUD_AMBIENT_GAIN    = 0.60;
@@ -102,7 +100,7 @@ CloudRaySlab CloudSlab( float3 rayOrigin, float3 rayDir, CloudDeck deck )
     {
         slab.hit   = rayOrigin.z >= deck.base && rayOrigin.z <= deck.top;
         slab.entry = 0.0f;
-        slab.exit  = slab.hit ? 1e8f : 0.0f;
+        slab.exit  = slab.hit ? CLOUD_NO_SLAB_EXIT : 0.0f;
         return slab;
     }
 
@@ -128,7 +126,15 @@ float CloudHeightProfile( float altitude, CloudDeck deck )
            ( 1.0f - smoothstep( CLOUD_HEIGHT_SOFT_TOP, 1.0f, fraction ) );
 }
 
-float CloudDensity( float3 position, float2 windOffsetWorld, float stepLength,
+// Share of the erosion octave a step can still show: none once the step spans CLOUD_EROSION_LOD fine texels.
+float CloudErosionLod( float stepLength, CloudDeck deck )
+{
+    float fineTexel = 1.0f / ( deck.uvScale * CLOUD_UV_FINE_SCALE * CLOUD_NOISE_RESOLUTION );
+    return saturate( ( CLOUD_EROSION_LOD - stepLength / fineTexel ) /
+                     ( CLOUD_EROSION_LOD - 1.0f ) );
+}
+
+float CloudDensity( float3 position, float2 windOffsetWorld, float erosionLod,
                     CloudDeck deck )
 {
     float profile = CloudHeightProfile( position.z, deck );
@@ -142,27 +148,22 @@ float CloudDensity( float3 position, float2 windOffsetWorld, float stepLength,
 
     float4 coarse = txNoise.SampleLevel( samLinear, sampled * deck.uvScale, 0 );
 
-    float cutoff = lerp( CLOUD_BODY_CUTOFF_TOP, CLOUD_BODY_CUTOFF_LOW,
-                         saturate( deck.coverage ) );
-    float body = saturate( ( coarse.g - cutoff ) / max( 1.0f - cutoff, 1e-3f ) );
+    float cutoff = CLOUD_BODY_OPEN * saturate( deck.coverage );
+    float body   = saturate( ( cutoff - coarse.r ) / max( cutoff, 1e-3f ) );
 
     // Nothing survived the cutoff, so the fine octave cant change it. Most rays bail here.
     if ( body <= 0.0f )
         return 0.0f;
 
-    float fineScale = deck.uvScale * CLOUD_UV_FINE_SCALE;
-    float fineTexel = 1.0f / ( fineScale * CLOUD_NOISE_RESOLUTION );
-    float lod = saturate( ( CLOUD_EROSION_LOD - stepLength / fineTexel ) /
-                          ( CLOUD_EROSION_LOD - 1.0f ) );
-
-    if ( lod > 0.0f )
+    if ( erosionLod > 0.0f )
     {
+        float fineScale    = deck.uvScale * CLOUD_UV_FINE_SCALE;
         float3 sampledFine = position + float3( driftWorld * CLOUD_FINE_DRIFT, 0.0f );
         float4 fine = txNoise.SampleLevel( samLinear,
                                            sampledFine * fineScale +
                                                float3( 0.0f, 0.0f, CLOUD_FINE_VERTICAL ), 0 );
 
-        body = saturate( body - ( 1.0f - fine.b ) * deck.erosion * lod );
+        body = saturate( body - fine.g * deck.erosion * erosionLod );
     }
 
     return body * profile * deck.density;
@@ -191,17 +192,17 @@ float3 CloudSunTransmittance( float3 position, float3 sunDir, float2 windOffsetW
 {
     float depth = 0.0f;
 
-    // reach / series puts the series across exactly the deck. CLOUD_LIGHT_STEP_MAX then caps the first
-    // step near 1 mean free path, or the nearest sample reads clear and the whole slab lights up.
+    // reach / series spans the deck exactly, so any CLOUD_TO_SUN_RM_STEPS covers the whole slab with no step cap.
     float reach  = max( deck.top - deck.base, 1.0f );
     float series = ( pow( CLOUD_LIGHT_GROWTH, (float)CLOUD_TO_SUN_RM_STEPS ) - 1.0f ) /
                    ( CLOUD_LIGHT_GROWTH - 1.0f );
-    float step   = min( reach / max( series, 1.0f ), CLOUD_LIGHT_STEP_MAX );
+    float step   = reach / max( series, 1.0f );
 
     for ( int i = 0; i < CLOUD_TO_SUN_RM_STEPS; i++ )
     {
         position += sunDir * step;
-        depth += CloudDensity( position, windOffsetWorld, step, deck ) * step;
+        depth += CloudDensity( position, windOffsetWorld, CloudErosionLod( step, deck ),
+                               deck ) * step;
 
         // exp( -8 ) is ~3e-4 in every channel, so the rest of the series cant move the result.
         if ( depth * CLOUD_EXTINCTION > CLOUD_LIGHT_DEPTH_MAX )
@@ -227,18 +228,27 @@ void MarchDeck( float3 rayOrigin, float3 rayDir, CloudDeck deck, CloudRaySlab sl
     if ( !slab.hit || slab.exit <= slab.entry )
         return;
 
-    // Uniform steps over a fixed count are cheaper than growing them and always reach the far end.
-    // The cap stops a grazing ray spreading 16 samples over km; it only binds below ~3.6 degrees.
+    // Uniform steps cost less than growing ones. The cap stops a grazing ray from spending the whole budget over km.
     float step = min( ( slab.exit - slab.entry ) / max( (float)CLOUD_RM_STEPS, 1.0f ),
                       ( deck.top - deck.base ) * CLOUD_STEP_PER_THICK );
     float travel = slab.entry + jitter * step;
+
+    // A capped step leaves a grazing slab's far end unmarched; the fade hides that edge and doesnt dim a short march.
+    float reach    = (float)CLOUD_RM_STEPS * step;
+    float fadeSpan = min( max( slab.exit - slab.entry - reach, 0.0f ),
+                          min( CLOUD_FADE_STEPS, (float)CLOUD_RM_STEPS ) * step );
+    float fadeEnd  = slab.entry + reach;
+    float fadeMul  = fadeSpan > 0.0f ? 1.0f / fadeSpan : 0.0f;
+    float fadeAdd  = fadeSpan > 0.0f ? 0.0f : 1.0f;
 
     float thickness = max( deck.top - deck.base, 1.0f );
 
     for ( int i = 0; i < CLOUD_RM_STEPS && transmittance > CLOUD_OPACITY_CUTOFF; i++ )
     {
         float3 position = rayOrigin + rayDir * travel;
-        float density = CloudDensity( position, windOffsetWorld, step, deck );
+        float density = CloudDensity( position, windOffsetWorld, CloudErosionLod( step, deck ),
+                                     deck );
+        density *= saturate( ( fadeEnd - travel ) * fadeMul + fadeAdd );
 
         if ( density > 0.0f )
         {
@@ -291,9 +301,8 @@ float4 GatherCloudscape( float3 rayOrigin, float3 rayDir, float sceneDistance,
     highDeck.uvScale  = lowDeck.uvScale * CLOUD_HIGH_DECK_UV;
     highDeck.erosion  = CLOUD_EROSION * CLOUD_HIGH_DECK_ERODE;
 
-    // Offset is built in world metres so each octave can scale it. Divided by a floored length
-    // because CWeather::WindDir arrives here unnormalised.
-    float2 windDir = float2( WindDir.x, WindDir.y );
+    // Normalised since CWeather::WindDir isnt proven unit length; the max keeps a still air frame off a divide by zero.
+    float2 windDir         = float2( WindDir.x, WindDir.y );
     float2 windOffsetWorld = windDir / max( length( windDir ), 1e-4f ) *
                              ( Time * CLOUD_WIND_RATE * CLOUD_COARSE_METRES *
                                max( CloudSpeed, 0.0f ) );
@@ -311,23 +320,21 @@ float4 GatherCloudscape( float3 rayOrigin, float3 rayDir, float sceneDistance,
     lowSlab.exit  = min( lowSlab.exit, sceneDistance );
     highSlab.exit = min( highSlab.exit, sceneDistance );
 
-    // The veil sits above the cumulus so it shadows them, and a march inside a deck never sees the
-    // other. 1 probe is enough: sunlight travels 36 m, the default decks are 800 m apart.
     float3 veilShadow = float3( 1.0f, 1.0f, 1.0f );
-    if ( sunDir.z > 0.0f && lowSlab.hit && lowSlab.exit > lowSlab.entry )
+    if ( lowSlab.hit && lowSlab.exit > lowSlab.entry )
     {
-        // Dividing by sun.z turns height and thickness into ray distances. Keep the floor tiny, or
-        // the veil gets sampled from the wrong point and under-integrates.
+        // sun.z turns heights into ray distances; .05 floors it near 3 degrees and keeps the climb inside one coarse tile.
         float3 lowEntry  = rayOrigin + rayDir * lowSlab.entry;
         float  midHeight = 0.5f * ( highDeck.base + highDeck.top );
-        float  sunDirZ   = max( sunDir.z, 1e-4f );
-        float  climb     = ( midHeight - lowEntry.z ) / sunDirZ;
+        float  sunDirZ   = max( sunDir.z, 0.05f );
+        float  climb     = min( ( midHeight - lowEntry.z ) / sunDirZ, CLOUD_COARSE_METRES );
 
         if ( climb > 0.0f )
         {
             float  veilPath = ( highDeck.top - highDeck.base ) / sunDirZ;
             float3 probePos = float3( lowEntry.xy + sunDir.xy * climb, midHeight );
-            float  veilDensity = CloudDensity( probePos, windOffsetWorld, veilPath, highDeck );
+            // One fetch covers the whole deck, so there is no step to derive a lod from and the octave runs at full.
+            float  veilDensity = CloudDensity( probePos, windOffsetWorld, 1.0f, highDeck );
             veilShadow = exp( -veilDensity * veilPath * CLOUD_EXTINCTION );
         }
     }
@@ -368,9 +375,8 @@ float4 GatherCloudscape( float3 rayOrigin, float3 rayDir, float sceneDistance,
     if ( transmittance >= 0.999f )
         return result;
 
-    // Colour and coverage ride separately so the combine stays 1 lerp, and the early return above
-    // keeps the divisor at 0.001 or more.
-    result.rgb = scattered / ( 1.0f - transmittance );
+    // Premultiplied, so the combine does bg * ( 1 - a ) + rgb. Normalising by a instead divides by 0 where there is no cloud.
+    result.rgb = scattered;
     result.a   = saturate( 1.0f - transmittance );
 
     return result;

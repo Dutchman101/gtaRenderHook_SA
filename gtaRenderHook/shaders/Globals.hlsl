@@ -126,6 +126,7 @@ cbuffer TemporalAA : register(b9)
 cbuffer Clouds : register( b12 )
 {
     float3 WindDir;
+    // A drift phase in ms, not elapsed time: CloudRendering.cpp wraps it at 2.5e7 before every upload.
     float Time;
     float4 CloudsColor;
 

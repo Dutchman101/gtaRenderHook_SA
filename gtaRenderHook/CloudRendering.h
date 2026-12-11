@@ -18,10 +18,7 @@ struct CBCloudRendering
     float CloudSpeed;
 };
 
-// Globals.hlsl declares these same members in cbuffer Clouds. The size is checked here so a member added on one
-// side without the other fails the build instead of quietly shifting every later field. Size is all it can
-// check: a reorder of same-sized members keeps 48 and compiles, so the two member lists have to be kept in the
-// same order by hand.
+// Globals.hlsl declares the same members, so order matters as much as size; a reorder keeps 48 and compiles either way.
 static_assert( sizeof( CBCloudRendering ) == 48,
                "CBCloudRendering must match the Clouds cbuffer in Globals.hlsl" );
 
@@ -53,11 +50,11 @@ class CCloudRendering
     static void UpdateWeatherState();
     static void UpdateCloudState();
     static void QueueTextureReload();
-    static void GenerateCloudsTexture();
 
     static bool m_bRequiresReloading;
 
   private:
+    static void GenerateCloudsTexture();
     static CD3D1XShader *m_pRenderCloudsPS;
     static CD3D1XShader *m_pVolumetricCombinePS;
     static RwRaster *    m_pCloudsRaster;
@@ -86,6 +83,7 @@ class CloudRenderingSettingsBlock : public SettingsBlock
         m_aFields["CloudSpeed"] =
             new FloatSField( "CloudSpeed", false, false, false, m_sName,
                              1.0f, 0.0f, 100.0f, 1.f );
+        // One bilinear tap, so the pass cost goes with the square of the scale: 2.0 is 4 texels per pixel, 4.0 is 16.
         m_aFields["CloudsRenderingScale"] =
             new FloatSField( "CloudsRenderingScale", false, false, false,
                              m_sName, 0.95f, 0.25f, 4.0f, 0.01f );
