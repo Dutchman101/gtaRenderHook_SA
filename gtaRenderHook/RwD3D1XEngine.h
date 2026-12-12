@@ -19,6 +19,31 @@ struct RwGraphicsMatrix
 {
     RwV4d m[4];
 };
+// RwFrameGetLTM walks the parent chain; its result cant change between the meshes of 1 atomic, so 1 fetch per atomic is safe.
+class CLazyAtomicFrameLtm
+{
+public:
+    // The type is checked rather than assumed, so a non-atomic yields no matrix; the default pipeline passes its own type because it already tested it.
+    explicit CLazyAtomicFrameLtm( void* pObject, RwUInt8 type = rpATOMIC )
+        : m_pAtomic( ( pObject != nullptr && type == rpATOMIC ) ? static_cast<RpAtomic*>( pObject ) : nullptr ) {}
+
+    RwMatrix* Get()
+    {
+        if ( !m_bFetched )
+        {
+            m_bFetched = true;
+            m_pLtm = ( m_pAtomic != nullptr && m_pAtomic->object.object.parent != nullptr )
+                         ? RwFrameGetLTM( static_cast<RwFrame*>( m_pAtomic->object.object.parent ) )
+                         : nullptr;
+        }
+        return m_pLtm;
+    }
+
+private:
+    RpAtomic* m_pAtomic = nullptr;
+    RwMatrix* m_pLtm = nullptr;
+    bool      m_bFetched = false;
+};
 class CRwD3D1XEngine :
     public CIRwRenderEngine
 {

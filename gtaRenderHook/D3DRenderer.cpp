@@ -38,8 +38,27 @@ static const DXGI_FORMAT kDisplayModeFormats[] = {
 // state from a host that chose index zero and is reported as such.
 static const uintptr_t kHostModeIndexAddress = 0xBA681C;
 
-// True only when the address is a mapped, readable page belonging to the host image's own allocation. Membership is the
-// property that makes the number mean anything: the same address in another allocation is a different quantity.
+// The host image range cant move or be replaced while the process runs, and resolving it through the loader every frame would
+// take the process-wide lock on the render thread; so it is cached in plain statics, safe because both callers are on 1 thread.
+static bool HostImageRange( uintptr_t& baseOut, uintptr_t& sizeOut )
+{
+    static uintptr_t s_uiHostImageBase = 0;
+    static uintptr_t s_uiHostImageSize = 0;
+    if ( s_uiHostImageBase == 0 )
+    {
+        UINT_PTR base = 0;
+        UINT_PTR size = 0;
+        if ( !GetHostImageRange( base, size ) )
+            return false;
+        s_uiHostImageBase = static_cast<uintptr_t>( base );
+        s_uiHostImageSize = static_cast<uintptr_t>( size );
+    }
+    baseOut = s_uiHostImageBase;
+    sizeOut = s_uiHostImageSize;
+    return true;
+}
+
+// True only when the address is a mapped, readable page inside the host image's own allocation and size.
 static bool ReadHostModeIndex( unsigned int& indexOut )
 {
     indexOut = 0;
@@ -52,9 +71,17 @@ static bool ReadHostModeIndex( unsigned int& indexOut )
     if ( protection != PAGE_READONLY && protection != PAGE_READWRITE && protection != PAGE_WRITECOPY &&
          protection != PAGE_EXECUTE_READ && protection != PAGE_EXECUTE_READWRITE && protection != PAGE_EXECUTE_WRITECOPY )
         return false;
+    uintptr_t imageBase = 0;
+    uintptr_t imageSize = 0;
+    if ( !HostImageRange( imageBase, imageSize ) )
+        return false;
     // Image mappings report the module base as the allocation base, so this rejects a mapped page that belongs to
     // something other than the executable the plugin was loaded into.
-    if ( reinterpret_cast<uintptr_t>( mbi.AllocationBase ) != reinterpret_cast<uintptr_t>( GetModuleHandleA( nullptr ) ) )
+    if ( reinterpret_cast<uintptr_t>( mbi.AllocationBase ) != imageBase )
+        return false;
+    const uintptr_t address = static_cast<uintptr_t>( kHostModeIndexAddress );
+    if ( address < imageBase || address - imageBase > imageSize ||
+         sizeof( DWORD ) > imageSize - ( address - imageBase ) )
         return false;
     indexOut = *reinterpret_cast<const DWORD*>( kHostModeIndexAddress );
     return true;
@@ -229,8 +256,8 @@ CD3DRenderer::CD3DRenderer( HWND& window )
     SetProcessDPIAware();
     m_hWnd = window;
     // dxgi factory initialization
-    if ( !CALL_D3D_API( CreateDXGIFactory( __uuidof( IDXGIFactory ), reinterpret_cast<void**>( &m_pdxgiFactory ) ),
-                        "Failed to create DXGI Factory." ) ) return;
+    CALL_D3D_API( CreateDXGIFactory( __uuidof( IDXGIFactory ), reinterpret_cast<void**>( &m_pdxgiFactory ) ),
+                  "Failed to create DXGI Factory." );
 
     IDXGIAdapter * pAdapter = nullptr;
     // Init adapter list. EnumAdapters only writes the output on success, so the enumeration ends
@@ -261,9 +288,12 @@ CD3DRenderer::CD3DRenderer( HWND& window )
     }
 
     // Cleared before the call that fills it in, because the wrapper below only guarantees the pointer on success.
+    // DXGI_ERROR_NOT_FOUND ends the enumeration rather than being an error: no attached output returns it, normal for a headless session.
     IDXGIOutput *pOutput = nullptr;
-    if ( !CALL_D3D_API( m_vAdapters[m_uiCurrentAdapter]->EnumOutputs( 0, &pOutput ),
-                        "Failed to enumerate adapter output #0." ) ) return;
+    if ( !CALL_D3D_API_SILENT( m_vAdapters[m_uiCurrentAdapter]->EnumOutputs( 0, &pOutput ),
+                               "Adapter output #0 was not enumerated." ) ||
+         pOutput == nullptr )
+        return;
 
     // Read before the mode list: this rect survives an empty list, and it is real device pixels.
     DXGI_OUTPUT_DESC outputDesc{};
@@ -750,8 +780,7 @@ bool CD3DRenderer::InitDevice()
     m_pd3dDevice->QueryInterface( __uuidof( ID3D11Debug ), (void**)&m_pDebug );
 
     // Create swap chain for device.
-    // Held by a smart pointer rather than released by hand below, because both calls in that block throw instead of
-    // returning a failure value: a throw skips every statement after it, so a release written last never runs.
+    // Held by a smart pointer because neither call in that block reaches the statements after it on failure, so a release written last never runs.
     CComPtr<IDXGIFactory2> dxgiFactory2;
     m_pdxgiFactory->QueryInterface( __uuidof( IDXGIFactory2 ), reinterpret_cast<void**>( &dxgiFactory2 ) );
     if ( dxgiFactory2 != nullptr )
@@ -779,14 +808,16 @@ bool CD3DRenderer::InitDevice()
         fsd.Windowed = isWindowed;
         fsd.RefreshRate = currentAdapterMode.RefreshRate;
 
-        CALL_D3D_API( dxgiFactory2->CreateSwapChainForHwnd( m_pd3dDevice, m_hWnd, &sd, &fsd, nullptr, &m_pSwapChain1 ),
-                      "Failed to create swap chain using DX11.1 API." );
+        // Both return rather than throw, which is the point: this runs from the host's device setup, and unwinding out of that isnt survivable.
+        if ( !CALL_D3D_API_SILENT( dxgiFactory2->CreateSwapChainForHwnd( m_pd3dDevice, m_hWnd, &sd, &fsd, nullptr, &m_pSwapChain1 ),
+                                   "Failed to create swap chain using DX11.1 API." ) )
+            return false;
         // Second reference to the chain above, typed as the base interface the rest of the engine keeps. DeInitDevice releases
-        // both and nulls each, which is what keeps them balanced. A test wedged around these calls would be a constant true,
-        // because CALL_D3D_API returns only after it has succeeded.
-        CALL_D3D_API( m_pSwapChain1->QueryInterface( __uuidof( IDXGISwapChain1 ),
-                                                    reinterpret_cast<void**>( &m_pSwapChain ) ),
-                      "Failed to query the created swap chain for IDXGISwapChain1." );
+        // both and nulls each, which is what keeps them balanced.
+        if ( !CALL_D3D_API_SILENT( m_pSwapChain1->QueryInterface( __uuidof( IDXGISwapChain1 ),
+                                                                 reinterpret_cast<void**>( &m_pSwapChain ) ),
+                                   "Failed to query the created swap chain for IDXGISwapChain1." ) )
+            return false;
     }
     else
     {
@@ -804,7 +835,9 @@ bool CD3DRenderer::InitDevice()
         sd.SampleDesc.Quality = 0;
         sd.Windowed = isWindowed;
         sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
-        CALL_D3D_API( m_pdxgiFactory->CreateSwapChain( m_pd3dDevice, &sd, &m_pSwapChain ), "Failed to create swap chain using DX11 API" );
+        // Non-throwing for the reason above: a swap chain that cannot be created is reported through the return value.
+        if ( !CALL_D3D_API_SILENT( m_pdxgiFactory->CreateSwapChain( m_pd3dDevice, &sd, &m_pSwapChain ), "Failed to create swap chain using DX11 API" ) )
+            return false;
     }
 
     // MTA hooks the d3d9.dll factory export, so this device is the one it attaches to and flips the
@@ -990,6 +1023,7 @@ void CD3DRenderer::ObserveHostMode()
     // m_uiObservedHostMode so a later frame that can read the address still records its choice.
     if ( !ReadHostModeIndex( hostModeIndex ) )
         return;
+    // A single field answers 2 questions and the answers coincide: "already observed" and "boot value seen and skipped".
     if ( hostModeIndex == m_uiObservedHostMode )
         return;
     // Zero is both unset and the entry the host dialog refuses, so it records nothing.

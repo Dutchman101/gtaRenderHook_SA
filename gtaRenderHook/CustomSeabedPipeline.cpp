@@ -161,4 +161,7 @@ void CCustomSeabedPipeline::RenderSeabed( RwIm3DVertex * verticles, UINT vertexC
 
     g_pStateMgr->FlushStates();
     GET_D3D_RENDERER->DrawIndexed( indexCount, 0, 0 );
+    // Released on the same condition it was bound under, so a draw binding only a vertex and pixel program skips this stage.
+    if ( m_uiDeferredStage == 3 || m_uiDeferredStage == 4 )
+        m_pVoxelGS->ReSet();
 }

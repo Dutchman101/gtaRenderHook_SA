@@ -30,9 +30,8 @@ CD3D1XStateManager::CD3D1XStateManager()
     m_blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     m_blendDescOld = m_blendDesc;
     // create blend state
-    if ( !CALL_D3D_API( dev->CreateBlendState( &m_blendDesc, &m_pBlendState ),
-                        "Failed to create blend state with default blend description." ) )
-        return;
+    CALL_D3D_API( dev->CreateBlendState( &m_blendDesc, &m_pBlendState ),
+                  "Failed to create blend state with default blend description." );
 
     // depth test parameters
     m_depthStencilDesc.DepthEnable = true;
@@ -61,9 +60,8 @@ CD3D1XStateManager::CD3D1XStateManager()
     m_depthStencilDescOld = m_depthStencilDesc;
 
     // create depth stencil state
-    if ( !CALL_D3D_API( dev->CreateDepthStencilState( &m_depthStencilDesc, &m_pDepthStencilState ),
-                        "Failed to create depth stencil state" ) )
-        return;
+    CALL_D3D_API( dev->CreateDepthStencilState( &m_depthStencilDesc, &m_pDepthStencilState ),
+                  "Failed to create depth stencil state" );
 
     // default rasterizer state description
     // TODO: review parameters, maybe add some of them to setting file or set better values  
@@ -81,9 +79,8 @@ CD3D1XStateManager::CD3D1XStateManager()
     m_rasterDescOld = m_rasterDesc;
 
     // create the rasterizer state.
-    if ( !CALL_D3D_API( dev->CreateRasterizerState( &m_rasterDesc, &m_pRasterState ),
-                        "Failed to create rasterizer state." ) )
-        return;
+    CALL_D3D_API( dev->CreateRasterizerState( &m_rasterDesc, &m_pRasterState ),
+                  "Failed to create rasterizer state." );
 
     // default sampler state
     // TODO: add control for anisotropy as well as lod quality
@@ -99,8 +96,7 @@ CD3D1XStateManager::CD3D1XStateManager()
     m_sampDescOld = m_sampDesc;
 
     // create default sampler state
-    if ( !CALL_D3D_API( dev->CreateSamplerState( &m_sampDesc, &m_pSamplerState ), "Failed to create sampler state" ) )
-        return;
+    CALL_D3D_API( dev->CreateSamplerState( &m_sampDesc, &m_pSamplerState ), "Failed to create sampler state" );
 
     // default shadow sampler state
     // TODO: remove it from here, maybe add some sampler state array to handle different sampler states for different stuff. also decide on format of structure filling 
@@ -116,8 +112,7 @@ CD3D1XStateManager::CD3D1XStateManager()
         0//MaxLOD;
     };
     // create shadow sampler state
-    if ( !CALL_D3D_API( dev->CreateSamplerState( &m_compSampDesc, &m_pCompSamplerState ), "Failed to create shadow sampler state" ) )
-        return;
+    CALL_D3D_API( dev->CreateSamplerState( &m_compSampDesc, &m_pCompSamplerState ), "Failed to create shadow sampler state" );
 
     // initialize global shader render state buffer
     // TODO: convert it to existing buffer template
@@ -130,9 +125,8 @@ CD3D1XStateManager::CD3D1XStateManager()
     bd.ByteWidth = sizeof( ShaderRenderStateBuffer );
     bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     bd.CPUAccessFlags = 0;
-    if ( !CALL_D3D_API( dev->CreateBuffer( &bd, nullptr, &m_pGlobalValuesBuffer ),
-                        "Failed to create constant buffer" ) )
-        return;
+    CALL_D3D_API( dev->CreateBuffer( &bd, nullptr, &m_pGlobalValuesBuffer ),
+                  "Failed to create constant buffer" );
     // set render states
     context->OMSetBlendState( m_pBlendState, 0, UINT_MAX );
     context->OMSetDepthStencilState( m_pDepthStencilState, m_currentStencilRef );
@@ -153,27 +147,23 @@ CD3D1XStateManager::CD3D1XStateManager()
     m_pBlendState_Default->AddRef();
     // default alpha blending state
     m_blendDesc.RenderTarget[0].BlendEnable = true;
-    if ( !CALL_D3D_API( dev->CreateBlendState( &m_blendDesc, &m_pBlendState_AlphaBlend ),
-                        "Failed to create alpha blending state." ) )
-        return;
+    CALL_D3D_API( dev->CreateBlendState( &m_blendDesc, &m_pBlendState_AlphaBlend ),
+                  "Failed to create alpha blending state." );
     // blend source*alpha over destination
     m_blendDesc.RenderTarget[0].DestBlend = D3D11_BLEND::D3D11_BLEND_ONE;
-    if ( !CALL_D3D_API( dev->CreateBlendState( &m_blendDesc, &m_pBlendState_BlendDestOne ),
-                        "Failed to create blend state" ) )
-        return;
+    CALL_D3D_API( dev->CreateBlendState( &m_blendDesc, &m_pBlendState_BlendDestOne ),
+                  "Failed to create blend state" );
     // some other blending used in gta sa, probably should remove this
     m_blendDesc.RenderTarget[0].BlendEnable = false;
-    if ( !CALL_D3D_API( dev->CreateBlendState( &m_blendDesc, &m_pBlendState_NoBlendDestOne ),
-                        "Failed to create blend state" ) )
-        return;
+    CALL_D3D_API( dev->CreateBlendState( &m_blendDesc, &m_pBlendState_NoBlendDestOne ),
+                  "Failed to create blend state" );
     // additive blending(alpha is additive as well)
     m_blendDesc.RenderTarget[0].BlendEnable = true;
     m_blendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND::D3D11_BLEND_ONE;
     m_blendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND::D3D11_BLEND_ONE;
     m_blendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND::D3D11_BLEND_ONE;
-    if ( !CALL_D3D_API( dev->CreateBlendState( &m_blendDesc, &m_pBlendState_BlendAdditive ),
-                        "Failed to create blend state" ) )
-        return;
+    CALL_D3D_API( dev->CreateBlendState( &m_blendDesc, &m_pBlendState_BlendAdditive ),
+                  "Failed to create blend state" );
 }
 
 CD3D1XStateManager::~CD3D1XStateManager()
@@ -243,19 +233,19 @@ void CD3D1XStateManager::SetDepthClipEnable( bool enable )
 void CD3D1XStateManager::SetAlphaTestEnable( bool bEnable )
 {
     auto context = GET_D3D_CONTEXT;
+    // Disabling remembers the live type and writes the no-test marker; enabling puts it back. Both branches end in the same upload.
     if ( !bEnable )
         m_currentAlphaTestType = g_shaderRenderStateBuffer.uiAlphaTestType;
-
-    if ( bEnable )
-    {
-        g_shaderRenderStateBuffer.uiAlphaTestType = m_currentAlphaTestType;
+    const unsigned int wanted = bEnable ? m_currentAlphaTestType : 7u;
+    // Guarded like every other setter here, so an unchanged value isnt written twice; its 3 callers each change another field first.
+    if ( g_shaderRenderStateBuffer.uiAlphaTestType == wanted )
+        return;
+    g_shaderRenderStateBuffer.uiAlphaTestType = wanted;
+    // Marked for the deferred upload as well as written now: FlushStates only publishes when the flag is set.
+    m_bGlobalValuesReqUpdate = true;
+    // Assigned by the constructor and released only by the destructor, so the test guards a future reset path.
+    if ( m_pGlobalValuesBuffer != nullptr )
         context->UpdateSubresource( m_pGlobalValuesBuffer, 0, nullptr, &g_shaderRenderStateBuffer, 0, 0 );
-    }
-    else
-    {
-        g_shaderRenderStateBuffer.uiAlphaTestType = 7;
-        context->UpdateSubresource( m_pGlobalValuesBuffer, 0, nullptr, &g_shaderRenderStateBuffer, 0, 0 );
-    }
 }
 
 void CD3D1XStateManager::SetDepthEnable( BOOL bEnable )
@@ -754,6 +744,8 @@ void CD3D1XStateManager::FlushStates()
     if ( IsDepthDescRequiresUpdate() )
     {
         if ( m_pDepthStencilState ) m_pDepthStencilState->Release();
+        // Cleared after the release: D3D11 leaves the out-parameter untouched on failure, so it would still name the freed object.
+        m_pDepthStencilState = nullptr;
 
         CALL_D3D_API( dev->CreateDepthStencilState( &m_depthStencilDesc, &m_pDepthStencilState ),
                       "Failed to create depth stencil state" );
@@ -848,6 +840,8 @@ void CD3D1XStateManager::FlushStates()
     if ( IsRasterDescRequiresUpdate() )
     {
         if ( m_pRasterState ) m_pRasterState->Release();
+        // Cleared after the release for the same reason as the depth block above.
+        m_pRasterState = nullptr;
 
         CALL_D3D_API( dev->CreateRasterizerState( &m_rasterDesc, &m_pRasterState ), "Failed to create rasterizer state" );
 
@@ -858,6 +852,8 @@ void CD3D1XStateManager::FlushStates()
     if ( IsSamplerDescRequiresUpdate() )
     {
         if ( m_pSamplerState ) m_pSamplerState->Release();
+        // Cleared after the release for the same reason as the depth block above.
+        m_pSamplerState = nullptr;
 
         CALL_D3D_API( dev->CreateSamplerState( &m_sampDesc, &m_pSamplerState ), "Failed to create sampler state" );
 
@@ -880,6 +876,8 @@ void CD3D1XStateManager::FlushStates()
         m_bInputLayoutReqUpdate = false;
     }
     // First texture.
+    // The test is on the raster pointer, but its bound view can be replaced while the raster survives and that doesnt show here;
+    // so every path that replaces a resource must call InvalidateStateCache, which writes the always-different value below.
     if ( m_pOldRaster != m_pCurrentRaster )
     {
 
@@ -969,6 +967,7 @@ void CD3D1XStateManager::FlushRenderTargets()
 
 bool CD3D1XStateManager::IsDepthDescRequiresUpdate()
 {
+    // Every field the create call reads is compared, back face included; those setters keep both faces equal, so an omission looks harmless.
     return m_depthStencilDescOld.DepthEnable != m_depthStencilDesc.DepthEnable ||
         m_depthStencilDescOld.StencilWriteMask != m_depthStencilDesc.StencilWriteMask ||
         m_depthStencilDescOld.StencilReadMask != m_depthStencilDesc.StencilReadMask ||
@@ -976,35 +975,53 @@ bool CD3D1XStateManager::IsDepthDescRequiresUpdate()
         m_depthStencilDescOld.FrontFace.StencilPassOp != m_depthStencilDesc.FrontFace.StencilPassOp ||
         m_depthStencilDescOld.FrontFace.StencilDepthFailOp != m_depthStencilDesc.FrontFace.StencilDepthFailOp ||
         m_depthStencilDescOld.FrontFace.StencilFailOp != m_depthStencilDesc.FrontFace.StencilFailOp ||
+        m_depthStencilDescOld.BackFace.StencilFunc != m_depthStencilDesc.BackFace.StencilFunc ||
+        m_depthStencilDescOld.BackFace.StencilPassOp != m_depthStencilDesc.BackFace.StencilPassOp ||
+        m_depthStencilDescOld.BackFace.StencilDepthFailOp != m_depthStencilDesc.BackFace.StencilDepthFailOp ||
+        m_depthStencilDescOld.BackFace.StencilFailOp != m_depthStencilDesc.BackFace.StencilFailOp ||
         m_depthStencilDescOld.StencilEnable != m_depthStencilDesc.StencilEnable ||
         m_depthStencilDescOld.DepthWriteMask != m_depthStencilDesc.DepthWriteMask ||
         m_depthStencilDescOld.DepthFunc != m_depthStencilDesc.DepthFunc;
 }
 bool CD3D1XStateManager::IsRasterDescRequiresUpdate()
 {
-    // The raster flush reads only this test, so a bias left out of it never reaches the GPU.
+    // Every field the create call reads is compared: the raster flush reads only this test, so a field left out never reaches the GPU.
     return	m_rasterDescOld.CullMode != m_rasterDesc.CullMode ||
         m_rasterDescOld.FillMode != m_rasterDesc.FillMode ||
         m_rasterDescOld.DepthClipEnable != m_rasterDesc.DepthClipEnable ||
+        m_rasterDescOld.FrontCounterClockwise != m_rasterDesc.FrontCounterClockwise ||
+        m_rasterDescOld.MultisampleEnable != m_rasterDesc.MultisampleEnable ||
+        m_rasterDescOld.ScissorEnable != m_rasterDesc.ScissorEnable ||
+        m_rasterDescOld.AntialiasedLineEnable != m_rasterDesc.AntialiasedLineEnable ||
         m_rasterDescOld.DepthBias != m_rasterDesc.DepthBias ||
         m_rasterDescOld.DepthBiasClamp != m_rasterDesc.DepthBiasClamp ||
         m_rasterDescOld.SlopeScaledDepthBias != m_rasterDesc.SlopeScaledDepthBias;
 }
 bool CD3D1XStateManager::IsBlendDescRequiresUpdate()
 {
+    // Every field the create call reads is compared, operation and write mask included; a field left out never reaches the GPU.
     return	m_blendDescOld.RenderTarget[0].SrcBlend != m_blendDesc.RenderTarget[0].SrcBlend ||
         m_blendDescOld.RenderTarget[0].DestBlend != m_blendDesc.RenderTarget[0].DestBlend ||
+        m_blendDescOld.RenderTarget[0].BlendOp != m_blendDesc.RenderTarget[0].BlendOp ||
         m_blendDescOld.RenderTarget[0].SrcBlendAlpha != m_blendDesc.RenderTarget[0].SrcBlendAlpha ||
         m_blendDescOld.RenderTarget[0].DestBlendAlpha != m_blendDesc.RenderTarget[0].DestBlendAlpha ||
+        m_blendDescOld.RenderTarget[0].BlendOpAlpha != m_blendDesc.RenderTarget[0].BlendOpAlpha ||
+        m_blendDescOld.RenderTarget[0].RenderTargetWriteMask != m_blendDesc.RenderTarget[0].RenderTargetWriteMask ||
         m_blendDescOld.RenderTarget[0].BlendEnable != m_blendDesc.RenderTarget[0].BlendEnable;
 }
 
 bool CD3D1XStateManager::IsSamplerDescRequiresUpdate()
 {
+    // MaxAnisotropy is compared for the same reason as every other field: the first anisotropic texture set Filter, and later ones differed only in degree.
     return		m_sampDescOld.AddressU != m_sampDesc.AddressU ||
         m_sampDescOld.AddressV != m_sampDesc.AddressV ||
         m_sampDescOld.AddressW != m_sampDesc.AddressW ||
         m_sampDescOld.Filter != m_sampDesc.Filter ||
+        m_sampDescOld.MaxAnisotropy != m_sampDesc.MaxAnisotropy ||
+        m_sampDescOld.ComparisonFunc != m_sampDesc.ComparisonFunc ||
+        fabs( m_sampDescOld.MipLODBias - m_sampDesc.MipLODBias ) > 0.0001f ||
+        fabs( m_sampDescOld.MinLOD - m_sampDesc.MinLOD ) > 0.0001f ||
+        fabs( m_sampDescOld.MaxLOD - m_sampDesc.MaxLOD ) > 0.0001f ||
         fabs( m_sampDescOld.BorderColor[0] - m_sampDesc.BorderColor[0] ) > 0.01 ||
         fabs( m_sampDescOld.BorderColor[1] - m_sampDesc.BorderColor[1] ) > 0.01 ||
         fabs( m_sampDescOld.BorderColor[2] - m_sampDesc.BorderColor[2] ) > 0.01 ||
@@ -1037,6 +1054,7 @@ void CD3D1XStateManager::InvalidateStateCache()
     context->CSSetConstantBuffers( 0, 1, &m_pGlobalValuesBuffer );
 
     m_viewportOld.Width          = -1.0f;
+    // A value no raster can hold rather than null: null is a legitimate current raster, so it couldnt force the block to run.
     m_pOldRaster                 = reinterpret_cast<RwRaster *>( -1 );
     m_bRasterDescReqUpdate       = true;
     m_bDepthStencilDescReqUpdate = true;

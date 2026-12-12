@@ -1622,6 +1622,7 @@ RxInstanceData * CRwD3D1XEngine::m_D3DInstance( void * object, void * owner,
     memset( &entry->header, 0, size );
     entry->header.serialNumber = mesh->serialNum;
     entry->header.numMeshes = mesh->numMeshes;
+    // totalNumIndex is the index count and indexBuffer the buffer built from it; the tristrip conversion can clamp the count, so a null buffer implies a zero count.
     entry->header.indexBuffer = nullptr;
     entry->header.totalNumIndex = 0;
 

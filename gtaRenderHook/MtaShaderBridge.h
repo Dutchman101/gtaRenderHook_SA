@@ -59,6 +59,8 @@ public:
 
     private:
         MtaAlphaEntityInfo m_prev{};
+        // The object the previous context was read from. The hand-back writes here, since a later draw has moved the bridge's pointer on.
+        void*              m_pTarget = nullptr;
         bool               m_bActive = false;
     };
 

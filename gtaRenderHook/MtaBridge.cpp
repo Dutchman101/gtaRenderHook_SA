@@ -1481,6 +1481,32 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
     return bSceneDrawn ? EMtaCompositeOutcome::Presented : EMtaCompositeOutcome::PresentedWithoutScene;
 }
 
+void CMtaBridge::ResetReportFlags()
+{
+    m_bIntervalMismatchReported             = false;
+    m_bSizeMismatchReported                 = false;
+    m_bResetFailureReported                 = false;
+    m_bBackBufferFailureReported            = false;
+    m_bBackBufferSizeReported               = false;
+    m_bWindowRefusalReported                = false;
+    m_bDepthUploadFailedReported            = false;
+    m_bDepthUploadSkippedReported           = false;
+    m_bDepthConversionFailedReported        = false;
+    m_bResolveOutcomeReported               = false;
+    m_uiFrameCopyFailuresReported           = 0;
+    m_bSceneDrawFailedReported              = false;
+    m_bDeviceBackBufferReported             = false;
+    m_bTargetBindReported                   = false;
+    m_bDepthAttachRefusedReported           = false;
+    m_bFrameClearReported                   = false;
+    m_bPresentRefusedReported               = false;
+    m_bTargetRebuildReported                = false;
+    m_bWindowGateSkippedReported            = false;
+    m_bStateRestoreFailedReported           = false;
+    m_bDepthUploadStateReported             = false;
+    m_bEntityCallbacksUndecidedReported     = false;
+}
+
 void CMtaBridge::ReleaseTargets()
 {
     CMtaShaderBridge::Instance().OnD3D9Reset();
@@ -1497,7 +1523,7 @@ void CMtaBridge::ReleaseTargets()
     m_bShared = false;
     m_bTextureHasFrame = false;
     m_bReadbackCopyInFlight = false;
-    m_uiFrameCopyFailuresReported = 0;
+    ResetReportFlags();
 }
 
 void CMtaBridge::ReleaseDepthAndCompositeTargets()

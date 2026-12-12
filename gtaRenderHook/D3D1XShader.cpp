@@ -326,22 +326,17 @@ CD3D1XPixelShader::CD3D1XPixelShader(
     m_sFilePath    = fileName;
     m_sEntryPoint  = entryPoint;
 
-    if ( !CALL_D3D_API(
-             CompileShaderFromFile( m_sFilePath, m_sEntryPoint, m_sShaderModel,
-                                    &m_pBlob, localShaderDefineList ),
-             "Pixel shader compilation error:" + fileName + "/" + entryPoint ) )
-        return;
+    CALL_D3D_API(
+        CompileShaderFromFile( m_sFilePath, m_sEntryPoint, m_sShaderModel,
+                               &m_pBlob, localShaderDefineList ),
+        ( "Pixel shader compilation error:" + fileName + "/" + entryPoint ).c_str() );
 
     // Create shader resource
-    if ( !CALL_D3D_API(
-             GET_D3D_DEVICE->CreatePixelShader(
-                 m_pBlob->GetBufferPointer(), m_pBlob->GetBufferSize(), nullptr,
-                 reinterpret_cast<ID3D11PixelShader **>( &m_pShaderDC ) ),
-             "Failed to create pixel shader:" + fileName + "/" + entryPoint ) )
-    {
-        m_pBlob->Release();
-        m_pBlob = nullptr;
-    }
+    CALL_D3D_API(
+        GET_D3D_DEVICE->CreatePixelShader(
+            m_pBlob->GetBufferPointer(), m_pBlob->GetBufferSize(), nullptr,
+            reinterpret_cast<ID3D11PixelShader **>( &m_pShaderDC ) ),
+        ( "Failed to create pixel shader:" + fileName + "/" + entryPoint ).c_str() );
     g_pDebug->SetD3DName( m_pShaderDC, fileName + "/" + entryPoint );
 }
 
@@ -375,8 +370,8 @@ void CD3D1XPixelShader::Reload( CD3D1XShaderDefineList *localShaderDefineList )
     if ( !CALL_D3D_API_SILENT(
              CompileShaderFromFile( m_sFilePath, m_sEntryPoint, m_sShaderModel,
                                     &pBlob, localShaderDefineList ),
-             "Pixel shader compilation error:" + m_sFilePath + "/" +
-                 m_sEntryPoint ) )
+             ( "Pixel shader compilation error:" + m_sFilePath + "/" +
+               m_sEntryPoint ).c_str() ) )
         return;
     // A successful compile is expected to hand back a blob, but the two are separate contracts, so the blob is
     // checked rather than assumed: dereferencing a null one here would fault inside the D3D call.
@@ -386,8 +381,8 @@ void CD3D1XPixelShader::Reload( CD3D1XShaderDefineList *localShaderDefineList )
     if ( !CALL_D3D_API_SILENT( GET_D3D_DEVICE->CreatePixelShader(
                                    pBlob->GetBufferPointer(),
                                    pBlob->GetBufferSize(), nullptr, &pShader ),
-                               "Failed to create pixel shader:" + m_sFilePath +
-                                   "/" + m_sEntryPoint ) )
+                               ( "Failed to create pixel shader:" + m_sFilePath +
+                                 "/" + m_sEntryPoint ).c_str() ) )
     {
         pBlob->Release();
         pBlob = nullptr;

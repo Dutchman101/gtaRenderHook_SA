@@ -19,9 +19,8 @@ CD3D1XDepthStencilTexture::CD3D1XDepthStencilTexture( RwRaster * parent )
     descDSV.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
     descDSV.Texture2D.MipSlice = 0;
 
-    if ( !CALL_D3D_API( dev->CreateDepthStencilView( m_pTextureResource, &descDSV, &m_pDepthStencilView ),
-                        "Failed to create depth stencil view" ) )
-        return;
+    CALL_D3D_API( dev->CreateDepthStencilView( m_pTextureResource, &descDSV, &m_pDepthStencilView ),
+                  "Failed to create depth stencil view" );
 }
 
 CD3D1XDepthStencilTexture::~CD3D1XDepthStencilTexture()
@@ -60,7 +59,6 @@ void CD3D1XDepthStencilTexture::Reallocate()
     descDSV.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
     descDSV.Texture2D.MipSlice = 0;
 
-    if ( !CALL_D3D_API( dev->CreateDepthStencilView( m_pTextureResource, &descDSV, &m_pDepthStencilView ),
-                        "Failed to create depth stencil view" ) )
-        return;
+    CALL_D3D_API( dev->CreateDepthStencilView( m_pTextureResource, &descDSV, &m_pDepthStencilView ),
+                  "Failed to create depth stencil view" );
 }

@@ -26,12 +26,11 @@ CD3D1X3DTexture::CD3D1X3DTexture(
     desc.MiscFlags      = 0;
 
 
-    if ( !CALL_D3D_API(
-             dev->CreateTexture3D(
-                 &desc, resourse_data,
-                 reinterpret_cast<ID3D11Texture3D **>( &m_pTextureResource ) ),
-             "Failed to create 2D texture" ) )
-        return;
+    CALL_D3D_API(
+        dev->CreateTexture3D(
+            &desc, resourse_data,
+            reinterpret_cast<ID3D11Texture3D **>( &m_pTextureResource ) ),
+        "Failed to create 2D texture" );
     if ( m_pTextureResource == nullptr )
         return;
     D3D11_SHADER_RESOURCE_VIEW_DESC SRVDesc{};
@@ -40,11 +39,10 @@ CD3D1X3DTexture::CD3D1X3DTexture(
         CD3D1XEnumParser::ConvertToSRVSupportedFormat( d3dRaster->format );
     SRVDesc.ViewDimension       = D3D11_SRV_DIMENSION_TEXTURE3D;
     SRVDesc.Texture3D.MipLevels = UINT32_MAX;
-    if ( !CALL_D3D_API(
-             dev->CreateShaderResourceView( m_pTextureResource, &SRVDesc,
-                                            &m_pShaderView ),
-             "Failed to create shader resource view for 2D texture" ) )
-        return;
+    CALL_D3D_API(
+        dev->CreateShaderResourceView( m_pTextureResource, &SRVDesc,
+                                       &m_pShaderView ),
+        "Failed to create shader resource view for 2D texture" );
 }
 
 CD3D1X3DTexture::~CD3D1X3DTexture() {

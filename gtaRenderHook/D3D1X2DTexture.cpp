@@ -34,10 +34,8 @@ CD3D1X2DTexture::CD3D1X2DTexture( RwRaster * parent, D3D11_BIND_FLAG bindFlags,
     desc.CPUAccessFlags = 0;
     desc.MiscFlags = 0;
 
-    if ( !CALL_D3D_API( dev->CreateTexture2D( &desc, NULL,
-                                              reinterpret_cast<ID3D11Texture2D**>( &m_pTextureResource ) ),
-                        "Failed to create 2D texture" ) )
-        return;
+    CALL_D3D_API( dev->CreateTexture2D( &desc, NULL, reinterpret_cast<ID3D11Texture2D**>( &m_pTextureResource ) ),
+                  "Failed to create 2D texture" );
     // If texture has no shader access(e.g. depth stencil surface for camera), than we don't need shader resource view
     if ( !m_bShaderAccess || m_pTextureResource == nullptr )
         return;
@@ -48,9 +46,8 @@ CD3D1X2DTexture::CD3D1X2DTexture( RwRaster * parent, D3D11_BIND_FLAG bindFlags,
     SRVDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     SRVDesc.Texture2D.MipLevels = UINT32_MAX;
 
-    if ( !CALL_D3D_API( dev->CreateShaderResourceView( m_pTextureResource, &SRVDesc, &m_pShaderView ),
-                        "Failed to create shader resource view for 2D texture" ) )
-        return;
+    CALL_D3D_API( dev->CreateShaderResourceView( m_pTextureResource, &SRVDesc, &m_pShaderView ),
+                  "Failed to create shader resource view for 2D texture" );
 
 }
 
@@ -117,10 +114,8 @@ void CD3D1X2DTexture::Reallocate()
     desc.CPUAccessFlags = 0;
     desc.MiscFlags = 0;
 
-    if ( !CALL_D3D_API( dev->CreateTexture2D( &desc, NULL,
-                                              reinterpret_cast<ID3D11Texture2D**>( &m_pTextureResource ) ),
-                        "Failed to create 2D texture" ) )
-        return;
+    CALL_D3D_API( dev->CreateTexture2D( &desc, NULL, reinterpret_cast<ID3D11Texture2D**>( &m_pTextureResource ) ),
+                  "Failed to create 2D texture" );
     // If texture has no shader access(e.g. depth stencil surface for camera), than we don't need shader resource view
     if ( !m_bShaderAccess || m_pTextureResource == nullptr )
         return;
@@ -130,9 +125,8 @@ void CD3D1X2DTexture::Reallocate()
     SRVDesc.Format = CD3D1XEnumParser::ConvertToSRVSupportedFormat( d3dRaster->format );
     SRVDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     SRVDesc.Texture2D.MipLevels = UINT32_MAX;
-    if ( !CALL_D3D_API( dev->CreateShaderResourceView( m_pTextureResource, &SRVDesc, &m_pShaderView ),
-                        "Failed to create shader resource view for 2D texture" ) )
-        return;
+    CALL_D3D_API( dev->CreateShaderResourceView( m_pTextureResource, &SRVDesc, &m_pShaderView ),
+                  "Failed to create shader resource view for 2D texture" );
 }
 
 void * CD3D1X2DTexture::LockToRead()
@@ -159,9 +153,8 @@ void * CD3D1X2DTexture::LockToRead()
         desc.BindFlags = 0;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
 
-        if ( !CALL_D3D_API( GET_D3D_DEVICE->CreateTexture2D( &desc, NULL, reinterpret_cast<ID3D11Texture2D**>( &m_pLockedResource ) ),
-                            "Failed to create staging texture" ) )
-            return nullptr;
+        CALL_D3D_API( GET_D3D_DEVICE->CreateTexture2D( &desc, NULL, reinterpret_cast<ID3D11Texture2D**>( &m_pLockedResource ) ),
+                      "Failed to create staging texture" );
         g_pDebug->SetD3DName( m_pLockedResource, "CD3D1X2DTexture::StagingTexture" );
     }
     // TODO: Add paletted texture support
@@ -171,12 +164,8 @@ void * CD3D1X2DTexture::LockToRead()
     if ( m_pLockedResource == nullptr )
         return nullptr;
     context->CopyResource( m_pLockedResource, m_pTextureResource );
-    if ( !CALL_D3D_API( context->Map( m_pLockedResource, 0, D3D11_MAP_READ_WRITE, 0, &m_lockedSubRes ),
-                        "Failed to map staging texture to sub-resource" ) )
-    {
-        m_bIsLocked = false;
-        return nullptr;
-    }
+    CALL_D3D_API( context->Map( m_pLockedResource, 0, D3D11_MAP_READ_WRITE, 0, &m_lockedSubRes ),
+                  "Failed to map staging texture to sub-resource" );
     m_pParent->stride = m_lockedSubRes.RowPitch;
     return m_lockedSubRes.pData;
     //}

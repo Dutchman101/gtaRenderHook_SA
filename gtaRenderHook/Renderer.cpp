@@ -633,7 +633,7 @@ void CRendererRH::RenderCubemapEntities()
     // The reference set below displaces whatever the previous pass left, and nothing restores it until DefinedState
     // runs after the G-buffer pass. Captured and put back per face, since this is the per face callback.
     const UINT uiSavedAlphaTestRef = g_pStateMgr->GetAlphaTestRef();
-    // Before the enable, which is what uploads the buffer; the other order leaves the first face stale.
+    // The ref goes in before the enable, since the enable writes the remembered alpha-test type back; either change marks the buffer.
     g_pStateMgr->SetAlphaTestRef( 0.8f );
     g_pStateMgr->SetAlphaTestEnable( true );
     for ( auto entity : ms_aVisibleReflectionObjects )

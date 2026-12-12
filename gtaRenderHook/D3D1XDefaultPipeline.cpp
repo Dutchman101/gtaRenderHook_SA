@@ -145,6 +145,8 @@ void CD3D1XDefaultPipeline::Render( RwResEntry * repEntry, void * object, RwUInt
 {
     //RpAtomic* atomic = static_cast<RpAtomic*>(object);
     RxInstanceData* entryData = static_cast<RxInstanceData*>( repEntry );
+    // Forwarded because this caller tested the type before the helper existed; the other 4 read the parent frame with no test.
+    CLazyAtomicFrameLtm frameLtm( object, type );
     // early return
     if ( entryData->header.totalNumIndex == 0 )
     {
@@ -152,14 +154,26 @@ void CD3D1XDefaultPipeline::Render( RwResEntry * repEntry, void * object, RwUInt
         g_pDebug->printError( "D3D1XDefaultPipeline: instance data carries no indices" );
         return;
     }
+    if ( !entryData->header.indexBuffer )
+    {
+        // Separate from the count above: the two fields are independent, and the bind below calls through the pointer.
+        g_pDebug->printError( "D3D1XDefaultPipeline: empty index buffer found" );
+        return;
+    }
+    if ( !entryData->header.vertexStream[0].vertexBuffer )
+    {
+        g_pDebug->printError( "D3D1XDefaultPipeline: empty vertex buffer found" );
+        return;
+    }
     // initialize mesh states
     // TODO: reduce casts
     g_pStateMgr->SetInputLayout( static_cast<ID3D11InputLayout*>( entryData->header.vertexDeclaration ) );
-    g_pStateMgr->SetVertexBuffer( ( (CD3D1XVertexBuffer*)entryData->header.vertexStream[0].vertexBuffer )->getBuffer(), sizeof( SimpleVertex ), 0 );
+    g_pStateMgr->SetVertexBuffer( ( (CD3D1XBuffer*)entryData->header.vertexStream[0].vertexBuffer )->getBuffer(), sizeof( SimpleVertex ), 0 );
     g_pStateMgr->SetIndexBuffer( ( (CD3D1XIndexBuffer*)entryData->header.indexBuffer )->getBuffer() );
     g_pStateMgr->SetPrimitiveTopology( CD3D1XEnumParser::ConvertPrimTopology( (RwPrimitiveType)entryData->header.primType ) );
     m_pVS->Set();
     m_pPS->Set();
+    // No stage guard and no voxel program pair, where Building, BuildingDN, Seabed and CarFX select one. Left as committed.
 
     // iterate over materials and draw them
     RwUInt8 alphaBlend;
@@ -169,6 +183,7 @@ void CD3D1XDefaultPipeline::Render( RwResEntry * repEntry, void * object, RwUInt
     {
         model = &GetModelsData( entryData )[i];
         material = model->material;
+        // A fully transparent material drops the mesh before any flush and draws nothing; CarFX excludes it from its alpha list instead.
         if ( material->color.alpha == 0 ) continue;
         alphaBlend = material->color.alpha != 255 || model->vertexAlpha;
 
@@ -191,28 +206,21 @@ void CD3D1XDefaultPipeline::Render( RwResEntry * repEntry, void * object, RwUInt
         bool mtaBaseOverride = false;
         if ( ( m_uiDeferredStage == 0 || m_uiDeferredStage == 1 ) && dgGGlobals != nullptr && dgGGlobals == Scene.m_pRwCamera )
         {
-            RwMatrix* ltm = nullptr;
-            if ( type == rpATOMIC && object != nullptr )
-            {
-                RpAtomic* atomic = static_cast<RpAtomic*>( object );
-                if ( atomic->object.object.parent != nullptr )
-                    ltm = RwFrameGetLTM( static_cast<RwFrame*>( atomic->object.object.parent ) );
-            }
             RwRaster* meshRaster = ( material->texture && material->texture->raster )
                                    ? material->texture->raster : nullptr;
             if ( const auto* pMtaLayers = CMtaShaderBridge::Instance().ResolveAppliedShader( meshRaster ) )
             {
                 RwV3d        sampleCentre{};
                 const RwV3d* pSamplePos = CMtaShaderBridge::MeshWorldCentre(
-                    ( type == rpATOMIC ) ? object : nullptr, ltm, sampleCentre );
+                    ( type == rpATOMIC ) ? object : nullptr, frameLtm.Get(), sampleCentre );
                 CMtaShaderBridge::Instance().QueueIndexedMeshDraw(
                     meshRaster, pMtaLayers, EMtaVertexFormat::Simple,
-                    ( (CD3D1XVertexBuffer*)entryData->header.vertexStream[0].vertexBuffer )->getBuffer(),
+                    ( (CD3D1XBuffer*)entryData->header.vertexStream[0].vertexBuffer )->getBuffer(),
                     sizeof( SimpleVertex ), 0,
                     ( (CD3D1XIndexBuffer*)entryData->header.indexBuffer )->getBuffer(),
                     CD3D1XEnumParser::ConvertPrimTopology( (RwPrimitiveType)entryData->header.primType ),
                     model->numIndex, model->startIndex, model->minVert,
-                    ltm, material->color, nullptr, &mtaBaseOverride, pSamplePos );
+                    frameLtm.Get(), material->color, nullptr, &mtaBaseOverride, pSamplePos );
             }
         }
         // Suppressing the native draw is only correct in the forward stage, where it and the post-tonemap replay both

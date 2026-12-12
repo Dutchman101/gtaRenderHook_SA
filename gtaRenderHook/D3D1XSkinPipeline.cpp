@@ -55,6 +55,7 @@ bool CD3D1XSkinPipeline::Instance( void *object, RxD3D9ResEntryHeader *resEntryH
 
     resEntryHeader->totalNumVertex = geom->numVertices;
     // for some reason cutscene crashes with kernel error if we set vertex declaration
+    // A null declaration is a designed state, produced here and by RwD3D1XEngine's instance paths; Render guards vertexStream[0].vertexBuffer, not this.
     resEntryHeader->vertexDeclaration = nullptr;//m_pVertexDeclaration->getInputLayout();
 
     SimpleVertexSkin* vertexData = new SimpleVertexSkin[resEntryHeader->totalNumVertex];
@@ -119,10 +120,12 @@ bool CD3D1XSkinPipeline::Instance( void *object, RxD3D9ResEntryHeader *resEntryH
 
 void CD3D1XSkinPipeline::Render( RwResEntry * repEntry, void * object, RwUInt8 type, RwUInt32 flags )
 {
-    // TODO: replace this ugly hardcoded stuff with something nice, e.g. don't render skinned objects in these stages 
+    // TODO: replace this ugly hardcoded stuff with something nice, e.g. dont render skinned objects in these stages
+    // Refused in the voxel stage (3) and the present stage (5), drawn in stage 4. No voxel program pair here or in the default pipeline.
     if ( m_uiDeferredStage == 3 || m_uiDeferredStage == 5 )
         return;
     RpAtomic* atomic = (RpAtomic*)object;
+    CLazyAtomicFrameLtm frameLtm( object );
 
     RxInstanceData* entryData = (RxInstanceData*)repEntry;
     if ( entryData->header.totalNumIndex == 0 )
@@ -131,9 +134,20 @@ void CD3D1XSkinPipeline::Render( RwResEntry * repEntry, void * object, RwUInt8 t
         g_pDebug->printError( "D3D1XSkinPipeline: instance data carries no indices" );
         return;
     }
+    if ( !entryData->header.indexBuffer )
+    {
+        // Separate from the count above: the two fields are independent, and the bind below calls through the pointer.
+        g_pDebug->printError( "D3D1XSkinPipeline: empty index buffer found" );
+        return;
+    }
+    if ( !entryData->header.vertexStream[0].vertexBuffer )
+    {
+        g_pDebug->printError( "D3D1XSkinPipeline: empty vertex buffer found" );
+        return;
+    }
     // initialize mesh states
     g_pStateMgr->SetInputLayout( m_pVertexDeclaration->getInputLayout() );
-    g_pStateMgr->SetVertexBuffer( ( (CD3D1XVertexBuffer*)entryData->header.vertexStream[0].vertexBuffer )->getBuffer(), sizeof( SimpleVertexSkin ), 0 );
+    g_pStateMgr->SetVertexBuffer( ( (CD3D1XBuffer*)entryData->header.vertexStream[0].vertexBuffer )->getBuffer(), sizeof( SimpleVertexSkin ), 0 );
     g_pStateMgr->SetIndexBuffer( ( (CD3D1XIndexBuffer*)entryData->header.indexBuffer )->getBuffer() );
     g_pStateMgr->SetPrimitiveTopology( CD3D1XEnumParser::ConvertPrimTopology( (RwPrimitiveType)entryData->header.primType ) );
     m_pVS->Set();
@@ -239,20 +253,18 @@ void CD3D1XSkinPipeline::Render( RwResEntry * repEntry, void * object, RwUInt8 t
         bool mtaBaseOverride = false;
         if ( ( m_uiDeferredStage == 0 || m_uiDeferredStage == 1 ) && dgGGlobals != nullptr && dgGGlobals == Scene.m_pRwCamera )
         {
-            RwMatrix* ltm = ( atomic != nullptr && atomic->object.object.parent != nullptr )
-                            ? RwFrameGetLTM( static_cast<RwFrame*>( atomic->object.object.parent ) ) : nullptr;
             RwRaster* meshRaster = ( material->texture && material->texture->raster != nullptr )
                                    ? material->texture->raster : nullptr;
             if ( const auto* pMtaLayers = CMtaShaderBridge::Instance().ResolveAppliedShader( meshRaster ) )
             {
                 CMtaShaderBridge::Instance().QueueIndexedMeshDraw(
                     meshRaster, pMtaLayers, EMtaVertexFormat::Skin,
-                    ( (CD3D1XVertexBuffer*)entryData->header.vertexStream[0].vertexBuffer )->getBuffer(),
+                    ( (CD3D1XBuffer*)entryData->header.vertexStream[0].vertexBuffer )->getBuffer(),
                     sizeof( SimpleVertexSkin ), 0,
                     ( (CD3D1XIndexBuffer*)entryData->header.indexBuffer )->getBuffer(),
                     CD3D1XEnumParser::ConvertPrimTopology( (RwPrimitiveType)entryData->header.primType ),
                     model->numIndex, model->startIndex, model->minVert,
-                    ltm, material->color, m_pSkinningDataBuffer->data.mSkinToWorldMatrices, &mtaBaseOverride );
+                    frameLtm.Get(), material->color, m_pSkinningDataBuffer->data.mSkinToWorldMatrices, &mtaBaseOverride );
             }
         }
         // Suppressing the native draw is only correct in the forward stage, where it and the post-tonemap replay both

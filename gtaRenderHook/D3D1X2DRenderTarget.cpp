@@ -16,9 +16,8 @@ CD3D1X2DRenderTarget::CD3D1X2DRenderTarget( RwRaster* parent ) :
     descRTSV.Format = d3dRaster->format;
     descRTSV.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
     descRTSV.Texture2D.MipSlice = 0;
-    if ( !CALL_D3D_API( dev->CreateRenderTargetView( m_pTextureResource, &descRTSV, &m_pRenderTargetView ),
-                        "Failed to create render target view." ) )
-        return;
+    CALL_D3D_API( dev->CreateRenderTargetView( m_pTextureResource, &descRTSV, &m_pRenderTargetView ),
+                  "Failed to create render target view." );
 }
 
 
@@ -58,7 +57,6 @@ void CD3D1X2DRenderTarget::Reallocate()
     descRTSV.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
     descRTSV.Texture2D.MipSlice = 0;
 
-    if ( !CALL_D3D_API( dev->CreateRenderTargetView( m_pTextureResource, &descRTSV, &m_pRenderTargetView ),
-                        "Failed to create render target view." ) )
-        return;
+    CALL_D3D_API( dev->CreateRenderTargetView( m_pTextureResource, &descRTSV, &m_pRenderTargetView ),
+                  "Failed to create render target view." );
 }

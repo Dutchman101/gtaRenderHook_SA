@@ -39,6 +39,9 @@ CCustomBuildingDNPipeline::~CCustomBuildingDNPipeline() {}
 void CCustomBuildingDNPipeline__Render( RwResEntry *repEntry, void *object,
                                         RwUInt8 type, RwUInt32 flags )
 {
+    // Installed at load time, before the game creates the object this forwards through, so a callback firing in between is a no-op.
+    if ( g_pCustomBuildingDNPipe == nullptr )
+        return;
     g_pCustomBuildingDNPipe->Render( repEntry, object, type, flags );
 }
 void CCustomBuildingDNPipeline::Patch()
@@ -59,6 +62,8 @@ void CCustomBuildingDNPipeline::Render( RwResEntry *repEntry, void *object,
 {
     RpAtomic *      atomic    = (RpAtomic *)object;
     RxInstanceData *entryData = (RxInstanceData *)repEntry;
+    // Read per mesh by NotifyBuildingDraw, and the helper fetches nothing until Get(), so the drop below costs nothing.
+    CLazyAtomicFrameLtm frameLtm( object );
 
     if ( entryData->header.totalNumIndex == 0 )
     {
@@ -69,6 +74,12 @@ void CCustomBuildingDNPipeline::Render( RwResEntry *repEntry, void *object,
 
     g_pStateMgr->SetInputLayout(
         (ID3D11InputLayout *)entryData->header.vertexDeclaration );
+    if ( !entryData->header.vertexStream[0].vertexBuffer )
+    {
+        // Tested before the bind below, which calls through the pointer before any setter can tolerate a null.
+        g_pDebug->printError( "CustomBuildingDNPipeline: empty vertex buffer found" );
+        return;
+    }
     g_pStateMgr->SetVertexBuffer(
         ( (CD3D1XBuffer *)entryData->header.vertexStream[0].vertexBuffer )
             ->getBuffer(),
@@ -90,7 +101,7 @@ void CCustomBuildingDNPipeline::Render( RwResEntry *repEntry, void *object,
     bool hasAlphaTextures = false;
     for ( RwUInt32 i = 0; i < entryData->header.numMeshes; i++ )
     {
-        auto mesh = GetModelsData( entryData )[i];
+        auto& mesh = GetModelsData( entryData )[i];
         if ( mesh.material->texture && mesh.material->texture->raster )
             hasAlphaTextures =
                 hasAlphaTextures ||
@@ -128,7 +139,7 @@ void CCustomBuildingDNPipeline::Render( RwResEntry *repEntry, void *object,
     const bool  blendEdges  = gDeferredSettings.GetToggleField( "AlphaObjectsBlendEdges" ) &&
                              !( m_uiDeferredStage == 1 && CRendererRH::FadingPass );
     const float mipCoverage = blendEdges ? 0.0f : gDeferredSettings.GetFloat( "AlphaObjectsMipCoverage" );
-    RwMatrix *  ltm  = RwFrameGetLTM( static_cast<RwFrame *>( atomic->object.object.parent ) );
+    RwMatrix *  ltm  = frameLtm.Get();
     const int   pass = CurrentBuildingDrawPass();
 
     // set<RpMaterial*> materialSet{};
@@ -142,8 +153,9 @@ void CCustomBuildingDNPipeline::Render( RwResEntry *repEntry, void *object,
     for ( RwUInt32 i = 0; i < entryData->header.numMeshes; i++ )
     {
         RwUInt8 bAlphaEnable = 0;
-        auto    mesh         = GetModelsData( entryData )[i];
+        auto&   mesh         = GetModelsData( entryData )[i];
         bAlphaEnable         = 0;
+        // A fully transparent material drops the mesh before any flush and draws nothing; CarFX excludes it from its alpha list instead.
         if ( mesh.material->color.alpha == 0 )
             continue;
         const unsigned int drawFlags = NotifyBuildingDraw( atomic, ltm, (int)i, pass, false );

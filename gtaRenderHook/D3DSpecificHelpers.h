@@ -1,37 +1,50 @@
 #pragma once
 #include "CDebug.h"
-/*!
-    \brief D3D API specific wrapper.
-    D3D API specific wrapper, prints out debug message and error code in debug file and throws runtime error.
- */
-inline bool CALL_D3D_API( HRESULT callResult, const std::string& errorMessage )
+#include <cstdio>
+// Fixed buffer on purpose: this is thrown on D3D failure, often an out-of-memory one, so it cant allocate.
+class CD3DApiFailure
+{
+  public:
+    explicit CD3DApiFailure( const char* message ) noexcept
+    {
+        size_t written = 0;
+        if ( message != nullptr )
+        {
+            for ( ; written + 1 < sizeof( m_szMessage ) && message[written] != '\0'; ++written )
+                m_szMessage[written] = message[written];
+        }
+        m_szMessage[written] = '\0';
+    }
+    const char* what() const noexcept { return m_szMessage; }
+
+  private:
+    char m_szMessage[256]{};
+};
+
+// No heap on this path: call sites pass literals, and the code line is formatted on the stack because a failed allocation cant report itself.
+inline void CALL_D3D_API( HRESULT callResult, const char* errorMessage )
 {
     if ( FAILED( callResult ) )
     {
-        MessageBox( nullptr, errorMessage.c_str(), "RUNTIME ERROR", 0 );
+        char codeLine[64];
+        std::snprintf( codeLine, sizeof( codeLine ), "ERROR_CODE:%ld\n", static_cast<long>( callResult ) );
+        MessageBoxA( nullptr, errorMessage, "RUNTIME ERROR", 0 );
         g_pDebug->printMsg( errorMessage, 0 );
         // TODO: add more readable results(for ex. convert HRESULT to string, based on result description)
-        g_pDebug->printError( "ERROR_CODE:" + std::to_string( callResult ) + "\n" );
-        // The hard stop belongs here, not in printError: several call sites use this wrapper without
-        // inspecting the result, and they depend on a failed Direct3D call terminating the process
-        // rather than continuing with a half-created resource.
-        throw std::runtime_error( errorMessage );
+        g_pDebug->printError( codeLine );
+        // Throw stays here: call sites dont inspect the result and depend on a failed call stopping before a half-created resource is used.
+        throw CD3DApiFailure( errorMessage );
     }
-    return true;
 }
 
-/*!
-    \brief D3D API specific wrapper.
-    D3D API specific wrapper, prints out debug message and error code in debug file.
-*/
-inline bool CALL_D3D_API_SILENT( HRESULT callResult, const std::string& errorMessage )
+inline bool CALL_D3D_API_SILENT( HRESULT callResult, const char* errorMessage )
 {
     if ( FAILED( callResult ) )
     {
         g_pDebug->printMsg( errorMessage, 0 );
         // TODO: add more readable results(for ex. convert HRESULT to string, based on result description)
         g_pDebug->printMsg( "ERROR_CODE:" + std::to_string( callResult ), 0 );
-        MessageBox( nullptr, errorMessage.c_str(), "RUNTIME SILENT ERROR", 0 );
+        MessageBoxA( nullptr, errorMessage, "RUNTIME SILENT ERROR", 0 );
         return false;
     }
     return true;

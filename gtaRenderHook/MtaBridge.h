@@ -60,6 +60,7 @@ public:
 
     IDirect3DDevice9* GetD3D9Device() const { return m_pDevice9; }
     void* GetCoreInterface() const { return m_pCore; }
+    // Both return the pointer the last resolve stored; neither is a lifetime guarantee, since the object belongs to the game.
     void* GetRenderItemManager() const { return m_pRenderItemMgr; }
     void* GetRenderWare() const { return m_pRenderWare; }
     IDirect3DTexture9* GetSavedSceneDepthTex9() const { return m_pSavedSceneDepthTex9; }
@@ -180,6 +181,8 @@ private:
     EMtaCompositeOutcome DrawAndPresent();
     void ReleaseTargets();
     void ReleaseDepthAndCompositeTargets();
+    // Every report-once flag in 1 list, so a device loss or target rebuild re-arms the whole diagnostic set as a group.
+    void ResetReportFlags();
 
     ID3D11Device*             m_pDevice = nullptr;
     ID3D11DeviceContext*      m_pContext = nullptr;

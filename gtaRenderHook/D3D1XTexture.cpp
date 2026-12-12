@@ -39,8 +39,7 @@ CD3D1XTexture::CD3D1XTexture( RwRaster* pParent, bool mipMaps, bool hasPalette )
         desc.CPUAccessFlags = 0;
         desc.MiscFlags = 0;
 
-        if ( !CALL_D3D_API( dev->CreateTexture3D( &desc, NULL, &m_p3DTexture ), "Failed to create 3D texture buffer." ) )
-            return;
+        CALL_D3D_API( dev->CreateTexture3D( &desc, NULL, &m_p3DTexture ), "Failed to create 3D texture buffer." );
 
         if ( m_p3DTexture == nullptr )
             return;
@@ -54,8 +53,7 @@ CD3D1XTexture::CD3D1XTexture( RwRaster* pParent, bool mipMaps, bool hasPalette )
         uavdesc.Texture3D.WSize = -1;
         uavdesc.ViewDimension = D3D11_UAV_DIMENSION::D3D11_UAV_DIMENSION_TEXTURE3D;
 
-        if ( !CALL_D3D_API( dev->CreateUnorderedAccessView( m_p3DTexture, &uavdesc, &m_unorderedAV ), "Failed to create 3D unordered access view" ) )
-            return;
+        CALL_D3D_API( dev->CreateUnorderedAccessView( m_p3DTexture, &uavdesc, &m_unorderedAV ), "Failed to create 3D unordered access view" );
         g_pDebug->SetD3DName( m_unorderedAV, "CD3D1XTexture::3dUAV" );
 
         D3D11_SHADER_RESOURCE_VIEW_DESC SRVDesc{};
@@ -90,8 +88,7 @@ CD3D1XTexture::CD3D1XTexture( RwRaster* pParent, bool mipMaps, bool hasPalette )
             desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
             desc.CPUAccessFlags = 0;
             desc.MiscFlags = 0;
-            if ( !CALL_D3D_API( dev->CreateTexture2D( &desc, NULL, &m_pTexture ), "Failed to create texture" ) )
-                return;
+            CALL_D3D_API( dev->CreateTexture2D( &desc, NULL, &m_pTexture ), "Failed to create texture" );
             if ( m_pTexture == nullptr )
                 return;
             g_pDebug->SetD3DName( m_pTexture, "CD3D1XTexture::Texture" );
@@ -102,8 +99,7 @@ CD3D1XTexture::CD3D1XTexture( RwRaster* pParent, bool mipMaps, bool hasPalette )
             SRVDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
             SRVDesc.Texture2D.MipLevels = UINT32_MAX;
 
-            if ( !CALL_D3D_API( dev->CreateShaderResourceView( m_pTexture, &SRVDesc, &m_shaderRV ), "Failed to create shader resource view" ) )
-                return;
+            CALL_D3D_API( dev->CreateShaderResourceView( m_pTexture, &SRVDesc, &m_shaderRV ), "Failed to create shader resource view" );
             g_pDebug->SetD3DName( m_shaderRV, "CD3D1XTexture::ShaderRV" );
         }
         break;
@@ -120,8 +116,7 @@ CD3D1XTexture::CD3D1XTexture( RwRaster* pParent, bool mipMaps, bool hasPalette )
             desc.CPUAccessFlags = 0;
             desc.MiscFlags = 0;
 
-            if ( !CALL_D3D_API( dev->CreateTexture2D( &desc, NULL, &m_pTexture ), "Failed to create depth texture" ) )
-                return;
+            CALL_D3D_API( dev->CreateTexture2D( &desc, NULL, &m_pTexture ), "Failed to create depth texture" );
             if ( m_pTexture == nullptr )
                 return;
             g_pDebug->SetD3DName( m_pTexture, "CD3D1XTexture::DSTexture" );
@@ -131,8 +126,7 @@ CD3D1XTexture::CD3D1XTexture( RwRaster* pParent, bool mipMaps, bool hasPalette )
             descDSV.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
             descDSV.Texture2D.MipSlice = 0;
 
-            if ( !CALL_D3D_API( dev->CreateDepthStencilView( m_pTexture, &descDSV, &m_depthStencilRV ), "Failed to create depth stencil view" ) )
-                return;
+            CALL_D3D_API( dev->CreateDepthStencilView( m_pTexture, &descDSV, &m_depthStencilRV ), "Failed to create depth stencil view" );
             g_pDebug->SetD3DName( m_depthStencilRV, "CD3D1XTexture::DepthStencilRV" );
 
             D3D11_SHADER_RESOURCE_VIEW_DESC SRVDesc{};
@@ -140,8 +134,7 @@ CD3D1XTexture::CD3D1XTexture( RwRaster* pParent, bool mipMaps, bool hasPalette )
             SRVDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
             SRVDesc.Texture2D.MipLevels = UINT32_MAX;
 
-            if ( !CALL_D3D_API( dev->CreateShaderResourceView( m_pTexture, &SRVDesc, &m_shaderRV ), "Failed to create shader resource view" ) )
-                return;
+            CALL_D3D_API( dev->CreateShaderResourceView( m_pTexture, &SRVDesc, &m_shaderRV ), "Failed to create shader resource view" );
             g_pDebug->SetD3DName( m_shaderRV, "CD3D1XTexture::ShaderRV" );
         }
         break;
@@ -166,8 +159,7 @@ void CD3D1XTexture::InitCameraTextureRaster( ID3D11Device * dev, D3D11_TEXTURE2D
     desc->CPUAccessFlags = 0;
     desc->MiscFlags = mipmaps ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0;
 
-    if ( !CALL_D3D_API( dev->CreateTexture2D( desc, NULL, &m_pTexture ), "Failed to create camera texture" ) )
-        return;
+    CALL_D3D_API( dev->CreateTexture2D( desc, NULL, &m_pTexture ), "Failed to create camera texture" );
     if ( m_pTexture == nullptr )
         return;
     g_pDebug->SetD3DName( m_pTexture, "CD3D1XTexture::CameraTexTexture" );
@@ -176,16 +168,14 @@ void CD3D1XTexture::InitCameraTextureRaster( ID3D11Device * dev, D3D11_TEXTURE2D
     descRTSV.Format = d3dRaster->format;
     descRTSV.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
     descRTSV.Texture2D.MipSlice = 0;
-    if ( !CALL_D3D_API( dev->CreateRenderTargetView( m_pTexture, &descRTSV, &m_renderTargetRV ), "Failed to create render target view." ) )
-        return;
+    CALL_D3D_API( dev->CreateRenderTargetView( m_pTexture, &descRTSV, &m_renderTargetRV ), "Failed to create render target view." );
     g_pDebug->SetD3DName( m_renderTargetRV, "CD3D1XTexture::CameraTexRTV" );
 
     D3D11_SHADER_RESOURCE_VIEW_DESC SRVDesc{};
     SRVDesc.Format = d3dRaster->format;
     SRVDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
     SRVDesc.Texture2D.MipLevels = UINT32_MAX;
-    if ( !CALL_D3D_API( dev->CreateShaderResourceView( m_pTexture, &SRVDesc, &m_shaderRV ), "Failed to create shader resource view" ) )
-        return;
+    CALL_D3D_API( dev->CreateShaderResourceView( m_pTexture, &SRVDesc, &m_shaderRV ), "Failed to create shader resource view" );
     g_pDebug->SetD3DName( m_shaderRV, "CD3D1XTexture::CameraTexSRV" );
 }
 
@@ -194,13 +184,11 @@ void CD3D1XTexture::InitCameraRaster( ID3D11Device * dev )
 {
     ID3D11Texture2D* pBackBuffer = nullptr;
 
-    if ( !CALL_D3D_API( GET_D3D_SWAP_CHAIN->GetBuffer( 0, __uuidof( ID3D11Texture2D ), reinterpret_cast<void**>( &pBackBuffer ) ), "Failed to get back buffer texture." ) )
-        return;
+    CALL_D3D_API( GET_D3D_SWAP_CHAIN->GetBuffer( 0, __uuidof( ID3D11Texture2D ), reinterpret_cast<void**>( &pBackBuffer ) ), "Failed to get back buffer texture." );
     if ( pBackBuffer == nullptr )
         return;
 
-    if ( !CALL_D3D_API( dev->CreateRenderTargetView( pBackBuffer, nullptr, &m_renderTargetRV ), "Failed to create render target view." ) )
-        return;
+    CALL_D3D_API( dev->CreateRenderTargetView( pBackBuffer, nullptr, &m_renderTargetRV ), "Failed to create render target view." );
 
     g_pDebug->SetD3DName( m_renderTargetRV, "CD3D1XTexture::CameraRTV" );
     pBackBuffer->Release();
@@ -281,8 +269,7 @@ void* CD3D1XTexture::LockToRead()
         desc.BindFlags = 0;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
 
-        if ( !CALL_D3D_API( GET_D3D_DEVICE->CreateTexture2D( &desc, NULL, &m_pStagingTexture ), "Failed to create staging texture" ) )
-            return nullptr;
+        CALL_D3D_API( GET_D3D_DEVICE->CreateTexture2D( &desc, NULL, &m_pStagingTexture ), "Failed to create staging texture" );
         g_pDebug->SetD3DName( m_pStagingTexture, "CD3D1XTexture::StagingTexture" );
     }
 
@@ -391,8 +378,7 @@ void CD3D1XTexture::Resize( UINT newWidth, UINT newHeight )
         desc.CPUAccessFlags = 0;
         desc.MiscFlags = 0;
 
-        if ( !CALL_D3D_API( dev->CreateTexture2D( &desc, NULL, &m_pTexture ), "Failed to create depth texture" ) )
-            return;
+        CALL_D3D_API( dev->CreateTexture2D( &desc, NULL, &m_pTexture ), "Failed to create depth texture" );
         if ( m_pTexture == nullptr )
             return;
         g_pDebug->SetD3DName( m_pTexture, "CD3D1XTexture::DSTexture" );
@@ -401,8 +387,7 @@ void CD3D1XTexture::Resize( UINT newWidth, UINT newHeight )
         descDSV.Format = d3dRaster->format;
         descDSV.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
         descDSV.Texture2D.MipSlice = 0;
-        if ( !CALL_D3D_API( dev->CreateDepthStencilView( m_pTexture, &descDSV, &m_depthStencilRV ), "Failed to create depth stencil view" ) )
-            return;
+        CALL_D3D_API( dev->CreateDepthStencilView( m_pTexture, &descDSV, &m_depthStencilRV ), "Failed to create depth stencil view" );
         g_pDebug->SetD3DName( m_depthStencilRV, "CD3D1XTexture::DepthStencilRV" );
 
         D3D11_SHADER_RESOURCE_VIEW_DESC SRVDesc{};
@@ -410,8 +395,7 @@ void CD3D1XTexture::Resize( UINT newWidth, UINT newHeight )
         SRVDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
         SRVDesc.Texture2D.MipLevels = UINT32_MAX;
 
-        if ( !CALL_D3D_API( dev->CreateShaderResourceView( m_pTexture, &SRVDesc, &m_shaderRV ), "Failed to create shader resource view" ) )
-            return;
+        CALL_D3D_API( dev->CreateShaderResourceView( m_pTexture, &SRVDesc, &m_shaderRV ), "Failed to create shader resource view" );
         g_pDebug->SetD3DName( m_shaderRV, "CD3D1XTexture::ShaderRV" );
     }
     break;
@@ -475,8 +459,7 @@ void CD3D1XTexture::Reload()
         desc.CPUAccessFlags = 0;
         desc.MiscFlags = 0;
 
-        if ( !CALL_D3D_API( dev->CreateTexture2D( &desc, NULL, &m_pTexture ), "Failed to create depth texture" ) )
-            return;
+        CALL_D3D_API( dev->CreateTexture2D( &desc, NULL, &m_pTexture ), "Failed to create depth texture" );
 
         if ( m_pTexture == nullptr )
             return;
@@ -487,8 +470,7 @@ void CD3D1XTexture::Reload()
         descDSV.Format = d3dRaster->format;
         descDSV.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
         descDSV.Texture2D.MipSlice = 0;
-        if ( !CALL_D3D_API( dev->CreateDepthStencilView( m_pTexture, &descDSV, &m_depthStencilRV ), "Failed to create depth stencil view" ) )
-            return;
+        CALL_D3D_API( dev->CreateDepthStencilView( m_pTexture, &descDSV, &m_depthStencilRV ), "Failed to create depth stencil view" );
         g_pDebug->SetD3DName( m_depthStencilRV, "CD3D1XTexture::DepthStencilRV" );
 
         D3D11_SHADER_RESOURCE_VIEW_DESC SRVDesc{};
@@ -496,8 +478,7 @@ void CD3D1XTexture::Reload()
         SRVDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
         SRVDesc.Texture2D.MipLevels = UINT32_MAX;
 
-        if ( !CALL_D3D_API( dev->CreateShaderResourceView( m_pTexture, &SRVDesc, &m_shaderRV ), "Failed to create shader resource view" ) )
-            return;
+        CALL_D3D_API( dev->CreateShaderResourceView( m_pTexture, &SRVDesc, &m_shaderRV ), "Failed to create shader resource view" );
         g_pDebug->SetD3DName( m_shaderRV, "CD3D1XTexture::ShaderRV" );
     }
     break;

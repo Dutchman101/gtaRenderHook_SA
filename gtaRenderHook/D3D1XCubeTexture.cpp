@@ -27,10 +27,8 @@ CD3D1XCubeTexture::CD3D1XCubeTexture( RwRaster* parent, bool createMipMaps ) :
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
     desc.MiscFlags = D3D11_RESOURCE_MISC_TEXTURECUBE;
     desc.MipLevels = createMipMaps ? max( (int)log2( min( desc.Width, desc.Height ) ) - 2, 0 ) : 1;
-    if ( !CALL_D3D_API( dev->CreateTexture2D( &desc, nullptr,
-                                              reinterpret_cast<ID3D11Texture2D**>( &m_pTextureResource ) ),
-                        "Failed to create cubemap texture" ) )
-        return;
+    CALL_D3D_API( dev->CreateTexture2D( &desc, nullptr, reinterpret_cast<ID3D11Texture2D**>( &m_pTextureResource ) ),
+                  "Failed to create cubemap texture" );
     if ( m_pTextureResource == nullptr )
         return;
 
@@ -39,9 +37,8 @@ CD3D1XCubeTexture::CD3D1XCubeTexture( RwRaster* parent, bool createMipMaps ) :
     SRVDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
     SRVDesc.TextureCube.MipLevels = createMipMaps ? max( (int)log2( min( desc.Width, desc.Height ) ) - 2, 0 ) : 1;
     SRVDesc.TextureCube.MostDetailedMip = 0;
-    if ( !CALL_D3D_API( dev->CreateShaderResourceView( m_pTextureResource, &SRVDesc, &m_pShaderView ),
-                        "Failed to create shader resource view for cubemap texture" ) )
-        return;
+    CALL_D3D_API( dev->CreateShaderResourceView( m_pTextureResource, &SRVDesc, &m_pShaderView ),
+                  "Failed to create shader resource view for cubemap texture" );
 }
 
 

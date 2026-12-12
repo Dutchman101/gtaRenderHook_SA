@@ -53,6 +53,9 @@ CCustomCarFXPipeline::~CCustomCarFXPipeline()
 
 void CCustomCarFXPipeline__Render( RwResEntry * repEntry, void * object, RwUInt8 type, RwUInt32 flags )
 {
+    // Installed at load time, before the game creates the object this forwards through, so a callback firing in between is a no-op.
+    if ( g_pCustomCarFXPipe == nullptr )
+        return;
     g_pCustomCarFXPipe->Render( repEntry, object, type, flags );
 }
 void CCustomCarFXPipeline::Patch()
@@ -176,6 +179,8 @@ void CCustomCarFXPipeline::Render( RwResEntry * repEntry, void * object, RwUInt8
         return;
     RpAtomic* atomic = (RpAtomic*)object;
     RxInstanceData* entryData = (RxInstanceData*)repEntry;
+    // A single frame walk for the atomic, shared by the alpha list and the queued draw, and skipped when neither asks.
+    CLazyAtomicFrameLtm frameLtm( object );
 
     if ( entryData->header.totalNumIndex == 0 )
     {
@@ -187,6 +192,12 @@ void CCustomCarFXPipeline::Render( RwResEntry * repEntry, void * object, RwUInt8
     {
         // Once per run, because this is reached for every object drawn and printMsg writes every call.
         g_pDebug->printError( "CCustomCarFXPipeline: empty index buffer found" );
+        return;
+    }
+    if ( !entryData->header.vertexStream[0].vertexBuffer )
+    {
+        // Apart from the count above: a record can carry indices with no vertex stream, and the bind calls through it.
+        g_pDebug->printError( "CCustomCarFXPipeline: empty vertex buffer found" );
         return;
     }
 
@@ -223,10 +234,12 @@ void CCustomCarFXPipeline::Render( RwResEntry * repEntry, void * object, RwUInt8
 
 
     // Render each material in model
+    // A zero material alpha draws here and is skipped by the building and default pipelines. A vehicle mesh carries alpha
+    // through its own paint and vertex channels, so this is 1 contribution, and the alpha list below refuses it explicitly.
     for ( size_t i = 0; i < static_cast<size_t>( entryData->header.numMeshes ); i++ )
     {
         RwUInt8 bAlphaEnable = 0;
-        auto mesh = GetModelsData( entryData )[i];
+        auto& mesh = GetModelsData( entryData )[i];
         bAlphaEnable = 0;
         // Setup material properties
         if ( m_uiDeferredStage != 2 )
@@ -281,7 +294,7 @@ void CCustomCarFXPipeline::Render( RwResEntry * repEntry, void * object, RwUInt8
             if ( bAlphaEnable > 0 && mesh.material->color.alpha != 0 )// If mesh has alpha chanel and it's not hiden than we need to add it to alpha render list  
             {
                 const MtaAlphaEntityInfo entityInfo = CMtaShaderBridge::Instance().CaptureCurrentEntity();
-                m_aAlphaMeshList.Push( { entryData, RwFrameGetLTM( static_cast<RwFrame*>( atomic->object.object.parent ) ), (int)i,
+                m_aAlphaMeshList.Push( { entryData, frameLtm.Get(), (int)i,
                                          0, atomic, entityInfo.pClientEntity, entityInfo.usModelId, entityInfo.iTypeMask } );
                 continue;
             }
@@ -289,8 +302,6 @@ void CCustomCarFXPipeline::Render( RwResEntry * repEntry, void * object, RwUInt8
         bool mtaBaseOverride = false;
         if ( ( m_uiDeferredStage == 0 || m_uiDeferredStage == 1 ) && dgGGlobals != nullptr && dgGGlobals == Scene.m_pRwCamera )
         {
-            RwMatrix* ltm = ( atomic != nullptr && atomic->object.object.parent != nullptr )
-                            ? RwFrameGetLTM( static_cast<RwFrame*>( atomic->object.object.parent ) ) : nullptr;
             RwRaster* meshRaster = ( mesh.material->texture && mesh.material->texture->raster != nullptr )
                                    ? mesh.material->texture->raster : nullptr;
             if ( const auto* pMtaLayers = CMtaShaderBridge::Instance().ResolveAppliedShader( meshRaster ) )
@@ -302,7 +313,7 @@ void CCustomCarFXPipeline::Render( RwResEntry * repEntry, void * object, RwUInt8
                     ( (CD3D1XIndexBuffer*)entryData->header.indexBuffer )->getBuffer(),
                     CD3D1XEnumParser::ConvertPrimTopology( (RwPrimitiveType)entryData->header.primType ),
                     mesh.numIndex, mesh.startIndex, mesh.minVert,
-                    ltm, MtaDiffuseFromMaterial( mesh.material->color ), nullptr, &mtaBaseOverride );
+                    frameLtm.Get(), MtaDiffuseFromMaterial( mesh.material->color ), nullptr, &mtaBaseOverride );
             }
         }
         // Suppressing the native draw is only correct in the forward stage, where it and the post-tonemap replay both

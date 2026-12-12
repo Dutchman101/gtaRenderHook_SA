@@ -142,6 +142,89 @@ namespace
         return true;
     }
 
+    // Bumped per frame. Kept here so it cannot restart with a new Impl and revive a verdict from an earlier one.
+    unsigned int g_validationEpoch = 1;
+
+    // Split between queries taken and reused. BeginFrame's reporting interval clears both.
+    unsigned long long g_spanProofsTaken = 0;
+    unsigned long long g_spanProofsReused = 0;
+
+    // A verdict is held for its frame only: a proof costs a kernel query, and the frame thread both draws and evicts in it.
+    enum : size_t { kValidatedSlots = 64 };
+
+    struct SValidatedObject
+    {
+        // Kept as states rather than a bool: "not asked" must query while "asked and not readable" is reusable for the frame.
+        enum class ESpan : unsigned char { Unproved, Readable, Unreadable };
+
+        const void*      pSubject = nullptr;
+        unsigned int     frame = 0;
+        size_t           spanBytes = 0;
+        ESpan            objectSpan = ESpan::Unproved;
+        // Own 3 states and byte count: a longer table span can cross a boundary a shorter one doesnt. pVtbl is null unless Readable.
+        size_t           tableSpanBytes = 0;
+        ESpan            tableSpan = ESpan::Unproved;
+        const uintptr_t* pVtbl = nullptr;
+    };
+
+    SValidatedObject g_validatedObjects[kValidatedSlots];
+
+    // Folds address bits in, not just the low few: pool blocks share a stride, so masking would map 1 class onto 1 slot.
+    SValidatedObject& ClaimValidated( const void* pSubject, unsigned int frame )
+    {
+        const uintptr_t base = reinterpret_cast<uintptr_t>( pSubject );
+        SValidatedObject& slot = g_validatedObjects[(( base >> 4 ) ^ ( base >> 12 )) % kValidatedSlots];
+        if ( slot.pSubject != pSubject || slot.frame != frame )
+            slot = SValidatedObject{};
+        slot.pSubject = pSubject;
+        slot.frame = frame;
+        return slot;
+    }
+
+    // Proves only the bytes the caller reads. Span is part of the key: the entity capture reads 3 fields, the shader resolve a pointer.
+    bool IsObjectSpanReadable( const void* pSubject, size_t spanBytes, unsigned int frame )
+    {
+        const uintptr_t base = reinterpret_cast<uintptr_t>( pSubject );
+        if ( base == 0 )
+            return false;
+        SValidatedObject& slot = ClaimValidated( pSubject, frame );
+        if ( slot.objectSpan != SValidatedObject::ESpan::Unproved && slot.spanBytes == spanBytes )
+        {
+            ++g_spanProofsReused;
+            return slot.objectSpan == SValidatedObject::ESpan::Readable;
+        }
+        slot.spanBytes = spanBytes;
+        ++g_spanProofsTaken;
+        slot.objectSpan = IsReadableMem( base, spanBytes ) ? SValidatedObject::ESpan::Readable
+                                                           : SValidatedObject::ESpan::Unreadable;
+        return slot.objectSpan == SValidatedObject::ESpan::Readable;
+    }
+
+    // Proves the table entries this file calls. Kept apart from the object span so a caller reading only fields is never refused.
+    const uintptr_t* ReadMethodTable( const void* pSubject, size_t objectSpanBytes, size_t uiLastSlot,
+                                      unsigned int frame )
+    {
+        if ( !IsObjectSpanReadable( pSubject, objectSpanBytes, frame ) )
+            return nullptr;
+        SValidatedObject& slot = ClaimValidated( pSubject, frame );
+        const size_t tableSpanBytes = ( uiLastSlot + 1 ) * sizeof( void* );
+        if ( slot.tableSpan != SValidatedObject::ESpan::Unproved && slot.tableSpanBytes == tableSpanBytes )
+        {
+            ++g_spanProofsReused;
+            return slot.pVtbl;
+        }
+        const auto* vtbl = *reinterpret_cast<const uintptr_t* const*>( pSubject );
+        ++g_spanProofsTaken;
+        slot.pVtbl = nullptr;
+        slot.tableSpanBytes = tableSpanBytes;
+        slot.tableSpan = IsReadableMem( reinterpret_cast<uintptr_t>( vtbl ), tableSpanBytes )
+                             ? SValidatedObject::ESpan::Readable
+                             : SValidatedObject::ESpan::Unreadable;
+        if ( slot.tableSpan == SValidatedObject::ESpan::Readable )
+            slot.pVtbl = vtbl;
+        return slot.pVtbl;
+    }
+
     float DwordToFloat( DWORD dw )
     {
         float f = 0.0f;
@@ -1942,21 +2025,10 @@ struct CachedPSEntry
     unsigned           writesColorMask = 1u;
 };
 
-// A shader that writes more than oC0 was built for a multi-target pass. The post-tonemap replay binds the finished
-// scene colour to target 0 alone, so replaying one replaces the tonemapped frame with the shader's flat fallback.
-//
-// This map is an index over psCache, keyed on the shader object rather than on the cache key because the replay has
-// the object in hand. A reader that misses it cannot tell an unclassified shader from a single-target one, and a miss
-// therefore lets a multi-target draw run, so every path that serves an entry out of psCache writes it back here. A
-// producer that returns a cached shader without doing so leaves the index empty for a shader that is still live.
+// Index over psCache, keyed by the shader object. A miss lets a multi-target draw run, so a mask is published once and never replaced.
 std::unordered_map<ID3D11PixelShader*, unsigned> g_psColorMasks;
 
-// The compiled shader is the authority on its own outputs, so reflection is asked before the emitted text is scanned.
-// A text scan matches a substring anywhere, including a declaration the compiler discarded, and it cannot see a target
-// reached through an indirection the text spells once; both err permissively, which is the direction that binds one
-// target and lets a multi-target draw run. The two answers are kept apart rather than collapsed into zero, because a
-// shader that declares no SV_Target at all is a definite answer and a blob reflection cannot read is not: the first
-// returns an empty mask, the second returns the unreadable marker that lets the caller keep the scan as a fallback.
+// Reflection is the authority; the text scan is a fallback that can match a discarded declaration. UINT32_MAX means unreadable.
 uint32_t WritesColorMaskFromReflection( const void* pBytecode, size_t bytecodeSize )
 {
     if ( pBytecode == nullptr || bytecodeSize == 0 )
@@ -1975,24 +2047,22 @@ uint32_t WritesColorMaskFromReflection( const void* pBytecode, size_t bytecodeSi
     for ( UINT i = 0; i < shaderDesc.OutputParameters; ++i )
     {
         D3D11_SIGNATURE_PARAMETER_DESC paramDesc{};
-        // A parameter this class cannot read leaves the mask unknown rather than short. Every other failure in this
-        // function answers with the same marker, and a mask that is short by one output is the permissive answer:
-        // the consumer reads a mask with no bit above bit 0 as permission to replay.
+        // A parameter this class cannot read leaves the mask unknown rather than short, since a mask with no bit above bit 0 permits a replay.
         if ( FAILED( reflection->GetOutputParameterDesc( i, &paramDesc ) ) || paramDesc.SemanticName == nullptr )
             return UINT32_MAX;
-        // Semantics compare without regard to case, so the shared name is matched the same way the text detector
-        // matches it. A parameter that is not a colour output is not this question at all and is passed over.
         if ( !EqualsIgnoringCase( paramDesc.SemanticName, kColorOutputSemantic ) )
             continue;
-        // A slot the mask cannot carry is the same unknown as an unreadable parameter and is answered the same way.
-        // Slots 4 through 31 are carried rather than dropped: the mask holds a bit for each, and the consumer refuses
-        // a draw whose mask carries any bit above bit 0, which is the answer a fifth output needs.
+        // A slot the mask cannot carry is unknown too. Slots 4 to 31 are carried, since the consumer refuses any bit above bit 0.
         if ( paramDesc.SemanticIndex >= 32u )
             return UINT32_MAX;
         mask |= ( 1u << paramDesc.SemanticIndex );
     }
     return mask;
 }
+
+// Each regime is a pair: how much of the texture 1 hash covers, and how many record slots it occupies. Switching regime re-uploads everything.
+constexpr uint32_t kManagedBandsAll      = 1u;
+constexpr uint32_t kManagedBandsRotating = 16u;
 
 struct MirroredTexEntry
 {
@@ -2009,27 +2079,28 @@ struct MirroredTexEntry
     bool                      isDynamic = false;
     UINT                      srcMipLevels = 1;
     bool                      mipAuto = false;
-    // Levels the mirror actually holds. Levels past the first are filled by hand for the formats the device will not
-    // generate a chain for, and this is also the stride the subresource index needs.
+    // Levels the mirror holds, also the stride the subresource index needs. Later levels are filled by hand for formats without a chain.
     UINT                      mipMirror = 1;
     uint64_t                  abaToken = 0;
     bool                      hasAbaToken = false;
-    uint64_t                  bandHashes[16]{};
+    uint64_t                  bandHashes[kManagedBandsRotating]{};
     bool                      hasBandHashes = false;
-    unsigned int              lastCheckedFrame = 0;
-    unsigned int              lastUpdatedFrame = 0;
+    // Records that the entry was examined this frame, not that the mirror matched: the rotating regime compares 1 band in 16.
+    unsigned int              lastExaminedFrame = 0;
+    // Last frame the entry was served or created. The prune reads it, so a texture in continuous use is never recycled.
     unsigned int              lastUsedFrame = 0;
 };
 
 struct CapturedPassDraw
 {
     EMtaVertexFormat         vertexFormat = EMtaVertexFormat::Simple;
+    // The data discriminates the 2 representations: vb with vbStride/vbOffset, or a non-empty inlineVertices. The replay prefers the inline copy.
     ID3D11Buffer*            vb = nullptr;
     UINT                     vbStride = 0;
     UINT                     vbOffset = 0;
     // Sixteen-bit indices. The record carries the buffer and not a width, so the replay binds R16_UINT from this
     // field: every index buffer these pipelines hand over is 16-bit, and the inline path copies its indices as
-    // uint16_t for the same reason. A caller that starts sending 32-bit indices has to widen this record first.
+    // uint16_t because the bound is shared: 32-bit indices need this record and the R16_UINT format in FlushStates widened together.
     ID3D11Buffer*            ib = nullptr;
     D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     UINT                     indexCount = 0;
@@ -2057,22 +2128,20 @@ struct CapturedPassDraw
     DepthStateKey            depthKey{};
     RasterStateKey           rasterKey{};
 
-    // Bound per draw rather than folded into a state key, because D3D11 hands these to the bind call instead of
-    // storing them in the state object.
+    // Bind arguments in D3D11, so not part of a state key. Held in D3D9 form because that is how the capture reads them.
     D3D11_RECT               scissorRect{};
     DWORD                    blendFactor = 0xFFFFFFFF;
-    // The per-sample write mask D3D9 kept in render state. Folded into neither key for the same reason: it is a bind
-    // argument in Direct3D 11. The capture reads it per draw so a draw that masked samples stays masked.
+    // D3D9 per-sample write mask, also a bind argument in D3D11. Read per draw so a masked draw stays masked.
     DWORD                    sampleMask = 0xFFFFFFFF;
+    // Narrow because D3D9's whole stencil reference range fits in 8 bits. Read as a DWORD, bound as a UINT, so the type states it.
     uint8_t                  stencilRef = 0;
 };
 
-// One bit per reason the replay reports a queued draw it could not reproduce faithfully. Each reason reaches the log
-// once per session rather than once per frame, because a draw affected on every frame would otherwise write without
-// bound. Most reasons decline the draw; the depth reasons keep it and report that what it samples is degraded.
+// A single bit per reason the replay reports a queued draw it could not reproduce. Each reaches the log once per session.
 enum EReplayIssue : uint32_t
 {
     ReplayIssueNoShaders = 1u << 0,
+    // Both shapes of a mask the replay cannot serve - more than 1 target, or none - share 1 bit; the message names the mask.
     ReplayIssueMultiTarget = 1u << 1,
     ReplayIssueVertexData = 1u << 2,
     ReplayIssueIndexData = 1u << 3,
@@ -2083,43 +2152,28 @@ enum EReplayIssue : uint32_t
     ReplayIssueScissorRect = 1u << 8,
     ReplayIssueSamplerState = 1u << 9,
     ReplayIssueStencilTarget = 1u << 10,
-    // The restore path reports here rather than on the rectangle issue above, because the two are different questions
-    // about the same mechanism: one says a rectangle was captured against another extent, the other says there was no
-    // rectangle to hand back. Reported on one bit, whichever fired first would silence the other for the session.
+    // Apart from the rectangle bit: that one says a rectangle was captured against another extent, this says none was found.
     ReplayIssueScissorRestore = 1u << 11,
-    // The two capture-side answers a scissor test can give are kept apart for the same reason: a rectangle that could
-    // not be read and a rectangle measured against another extent are different observations about the content, and a
-    // shared bit would report whichever happened first and stay silent about the other for the rest of the session.
     ReplayIssueScissorUnread = 1u << 12,
-    // The capture baseline is written straight onto the live device, so a baseline that cannot be recorded is a
-    // refusal rather than a degraded capture: without the block that hands the found state back, every write below
-    // would outlive the capture. Reported on its own bit so the refusal is not read as one of the draw-level reasons.
+    // The baseline is written straight onto the live device, so a baseline that cannot be recorded is a refusal, not a degraded capture.
     ReplayIssueCaptureBaseline = 1u << 13,
-    // A bound stage texture that could not be mirrored is not an untextured stage, and the two are read differently
-    // downstream: an untextured stage takes the diffuse colour, while a stage whose mirror failed samples nothing.
-    // Reported on its own bit so the loss of a texture is never mistaken for content that never had one.
+    // A failed mirror samples nothing, while an untextured stage takes the diffuse colour. Its own bit so the 2 arent confused.
     ReplayIssueTextureMirror = 1u << 14,
-    // The scoped entity context writes through MTA's renderware object and hands the previous context back at scope
-    // exit. A restore the destructor cannot perform leaves the replayed draw's entity installed for whatever runs
-    // next, so a declined restore is reported rather than passed over in silence.
+    // A restore the destructor couldnt perform leaves the replayed draw's entity installed for whatever runs next.
     ReplayIssueEntityContextRestore = 1u << 15,
-    // The replay refuses the whole queue before it reaches any draw when the bridge is no longer active or when the
-    // device and the shared buffers are not there to replay onto. Those are two questions and get two bits: a queue
-    // dropped because the bridge stopped and a queue dropped because the device went away are read differently by
-    // whoever follows the trace, and one bit would record whichever happened first.
+    // The queue is refused before any draw when the bridge is gone or the device is not there. 2 bits, since they read as different causes.
     ReplayIssueReplayBridgeGone = 1u << 16,
     ReplayIssueReplayDeviceGone = 1u << 17,
-    // The replay binds the camera framebuffer as its destination, so a frame with no camera has nothing to replay
-    // onto. Kept apart from the two above because the queue is intact and the device is intact: what is missing is the
-    // surface, and the draws are dropped rather than replayed onto whatever the engine last bound.
     ReplayIssueReplayNoCamera = 1u << 18,
-    // The colour-output mask is the record of what a shader writes, and every shader the replay can reach is
-    // classified when it is compiled or when it is republished from the cache. A draw reaching the queue with no entry
-    // was therefore never classified, and an absent entry is not evidence of a single target: it is the same answer a
-    // single-target shader gives, and that answer is the one that overwrites the scene. Reported on its own bit so an
-    // unclassified shader is never read as a classified one.
+    // Every reachable shader is classified where it is compiled and stored, so no entry means never classified, not single-target.
     ReplayIssueColorMaskUnclassified = 1u << 19,
+    // Not unclassified: that shader was never classified, this one was classified twice and the index kept the first answer.
+    ReplayIssueColorMaskRepublished = 1u << 20,
 };
+
+// Both named because the quantity is written in 4 places - initial value, reset, caps derivation and the clamp on the read.
+constexpr UINT kPsFloatConstBudgetMax = 224u;
+constexpr UINT kPsFloatConstBudgetMin = 32u;
 
 struct CMtaShaderBridge::Impl
 {
@@ -2138,15 +2192,15 @@ struct CMtaShaderBridge::Impl
     IDirect3DBaseTexture9* realStage0Token9 = nullptr;
     IDirect3DStateBlock9*  captureResetState9 = nullptr;
     IDirect3DDevice9*      cachedDevice9 = nullptr;
-    UINT                   psFloatConstCount9 = 224;
+    // Awarded by the caps query in CaptureShaderItemPasses. Starts at the ceiling, since a failed query leaves it and too low truncates silently.
+    UINT                   psFloatConstCount9 = kPsFloatConstBudgetMax;
     uint64_t               nextTexToken = 1;
 
     unsigned int frameCounter = 1;
 
     std::unordered_map<uint64_t, CachedVSEntry> vsCache;
     std::unordered_map<uint64_t, CachedPSEntry> psCache;
-    // Maps a shader object to the hash of bytecode already read from it. Each entry holds one reference so the
-    // address cannot be recycled under the mapping, and both maps are emptied with the compile caches.
+    // Shader object to the hash of bytecode read from it. Each entry holds a reference so the address cannot be recycled.
     std::unordered_map<IDirect3DVertexShader9*, uint64_t> vsBytecodeKey;
     std::unordered_map<IDirect3DPixelShader9*, uint64_t> psBytecodeKey;
     std::unordered_map<IDirect3DBaseTexture9*, MirroredTexEntry> texCache;
@@ -2157,9 +2211,7 @@ struct CMtaShaderBridge::Impl
 
     std::vector<CapturedPassDraw> queuedDraws;
 
-    // One sampler for every slot a captured texture could not be reduced to a state object. A slot whose capture fails
-    // is a slot the replay knows nothing about, and replacing it with a defined sampler keeps the other seven bindings
-    // and the draw itself; declining the draw instead would lose the whole pass over one unusable texture.
+    // Stands in for every slot whose capture failed, so 1 unusable texture doesnt lose the draw and its other 7 bindings.
     ID3D11SamplerState* defaultSampler11 = nullptr;
 
     ID3D11SamplerState* GetDefaultSamplerState()
@@ -2237,8 +2289,7 @@ struct CMtaShaderBridge::Impl
 
     bool depthNudgeRecorded = false;
     bool replayQueueRecorded = false;
-    // Set when a baseline state block could not be created, so the hundred writes below are not paid again on every
-    // captured pass for the rest of the device's life. Cleared with the rest of the device-scoped records below.
+    // Set when a baseline state block could not be created, so the baseline writes below arent paid again every pass.
     bool captureBaselineDeclined = false;
 
     uint32_t replayIssuesReported = 0;
@@ -2248,13 +2299,21 @@ struct CMtaShaderBridge::Impl
         if ( ( replayIssuesReported & bit ) != 0 )
             return;
         replayIssuesReported |= bit;
-        if ( g_pDebug != nullptr )
+        if ( g_pDebug == nullptr )
+            return;
+        // Built in this caller's argument list, outside printError's own guard, so an allocation failure here escapes as an exception.
+        try
+        {
             g_pDebug->printError( std::string( "RenderHook MTA replay: " ) + text );
+        }
+        catch ( ... )
+        {
+            // Cleared so the next occurrence reports again instead of losing it to 1 allocation failure. A declined write isnt covered.
+            replayIssuesReported &= ~bit;
+        }
     }
 
-    // A cache miss translates and compiles inside the draw that met it, so its cost is paid by the frame that draw
-    // belongs to and is invisible in any count of compiled shaders. Building the record is itself work on that path, so
-    // it is confined to the first frames, where the cost first shows, rather than paid on every miss for the session.
+    // A cache miss translates and compiles inside the draw that met it, so its cost is paid by that draw's frame. Confined to the first frames.
     void RecordShaderTranslate( const char* stage, uint64_t shaderKey, ULONGLONG startTick )
     {
         if ( g_pDebug == nullptr || startTick == 0 || frameCounter > 5 )
@@ -2285,10 +2344,9 @@ struct CMtaShaderBridge::Impl
         ReleaseCom( originalStage0Token9 );
         ReleaseCom( captureResetState9 );
         cachedDevice9 = nullptr;
-        psFloatConstCount9 = 224;
-        // Everything above described the device that just went away, and so did every record that says "already
-        // reported". A reset or a replacement device starts a context in which the same fault is a new fault, and a
-        // record left set would silence its own class of failure for the rest of the process.
+        // Back to the ceiling because the re-awarding caps query can fail, and a failure leaving the floor truncates silently.
+        psFloatConstCount9 = kPsFloatConstBudgetMax;
+        // Every "already reported" record belongs to the device that just went away, so a stale record would silence its class.
         scissorProbeRecorded = false;
         depthNudgeRecorded = false;
         replayQueueRecorded = false;
@@ -2314,8 +2372,7 @@ struct CMtaShaderBridge::Impl
         for ( auto& kv : psCache )
             ReleaseCom( kv.second.ps );
         psCache.clear();
-        // Keyed by the shader pointer, so it has to be dropped with the shaders it names: a recompiled shader can take
-        // over a released address, and the previous occupant's target mask would then decide whether the replay runs.
+        // Keyed by the shader pointer, so it drops with the shaders: a recompiled shader can take over a released address.
         g_psColorMasks.clear();
         for ( auto& kv : blendCache ) ReleaseCom( kv.second );
         blendCache.clear();
@@ -2325,8 +2382,7 @@ struct CMtaShaderBridge::Impl
         rasterCache.clear();
         for ( auto& kv : samplerCache ) ReleaseCom( kv.second );
         samplerCache.clear();
-        // Owned by Direct3D 11 rather than by the proxy device, so it is dropped here with the sampler cache and not by
-        // the release path that runs on a device reset.
+        // Owned by D3D11, not by the proxy device, so it drops here rather than on a device reset.
         ReleaseCom( defaultSampler11 );
 
         ReleaseCom( im3dDynVB );
@@ -2400,7 +2456,8 @@ struct CMtaShaderBridge::Impl
             cachedDevice9 = pDev9;
             D3DCAPS9 caps9{};
             if ( SUCCEEDED( pDev9->GetDeviceCaps( &caps9 ) ) )
-                psFloatConstCount9 = ( caps9.PixelShaderVersion >= D3DPS_VERSION( 3, 0 ) ) ? 224u : 32u;
+                psFloatConstCount9 = ( caps9.PixelShaderVersion >= D3DPS_VERSION( 3, 0 ) ) ? kPsFloatConstBudgetMax
+                                                                                         : kPsFloatConstBudgetMin;
         }
         if ( originalStage0Token9 == nullptr )
         {
@@ -2669,6 +2726,11 @@ struct CMtaShaderBridge::Impl
         if ( FAILED( device->CreateInputLayout( layout.data(), layout.size(), dxbc->GetBufferPointer(),
                                                 dxbc->GetBufferSize(), &entry.il ) ) )
         {
+            // Reported like the create gate above: the negative entry below is permanent, and a refused mesh renders with nothing saying why.
+            std::ostringstream text;
+            text << "MtaShaderBridge VS input layout create failed for key " << std::hex << key
+                 << " and vertex format " << static_cast<int>( fmt );
+            g_pDebug->printError( text.str() );
             ReleaseCom( entry.vs );
             vsCache[key] = CachedVSEntry{};
             return false;
@@ -2693,8 +2755,6 @@ struct CMtaShaderBridge::Impl
                 auto cacheIt = psCache.find( ptrIt->second );
                 if ( cacheIt != psCache.end() )
                 {
-                    if ( cacheIt->second.ps != nullptr )
-                        g_psColorMasks[cacheIt->second.ps] = cacheIt->second.writesColorMask;
                     outPS = cacheIt->second.ps;
                     return outPS != nullptr;
                 }
@@ -2720,8 +2780,6 @@ struct CMtaShaderBridge::Impl
         auto it = psCache.find( key );
         if ( it != psCache.end() )
         {
-            if ( it->second.ps != nullptr )
-                g_psColorMasks[it->second.ps] = it->second.writesColorMask;
             outPS = it->second.ps;
             return outPS != nullptr;
         }
@@ -2767,6 +2825,10 @@ struct CMtaShaderBridge::Impl
         CachedPSEntry entry{};
         if ( FAILED( device->CreatePixelShader( dxbc->GetBufferPointer(), dxbc->GetBufferSize(), nullptr, &entry.ps ) ) )
         {
+            // Reported like the vertex create gate: the negative entry below is permanent, so later draws are refused in silence.
+            std::ostringstream text;
+            text << "MtaShaderBridge PS create failed for key " << std::hex << key;
+            g_pDebug->printError( text.str() );
             psCache[key] = CachedPSEntry{};
             return false;
         }
@@ -2798,7 +2860,10 @@ struct CMtaShaderBridge::Impl
             }
         }
         psCache[key] = entry;
-        g_psColorMasks[entry.ps] = entry.writesColorMask;
+        // Insert-only: an existing key is refused, since a second mask for 1 shader object is how this index loses its meaning.
+        if ( !g_psColorMasks.emplace( entry.ps, entry.writesColorMask ).second )
+            ReportReplayIssue( ReplayIssueColorMaskRepublished,
+                               "a shader object already carried a colour-output mask when this one was published" );
         RecordShaderTranslate( "ps", key, translateStart );
         outPS = entry.ps;
         return true;
@@ -2931,12 +2996,12 @@ struct CMtaShaderBridge::Impl
         {
             if ( checkAllManagedRows )
             {
-                entry.bandHashes[0] = hashManagedBand( bits, pitch, rows, srcRowBytes, 0u, 1u );
+                entry.bandHashes[0] = hashManagedBand( bits, pitch, rows, srcRowBytes, 0u, kManagedBandsAll );
             }
             else
             {
-                for ( uint32_t b = 0; b < 16u; ++b )
-                    entry.bandHashes[b] = hashManagedBand( bits, pitch, rows, srcRowBytes, b, 16u );
+                for ( uint32_t b = 0; b < kManagedBandsRotating; ++b )
+                    entry.bandHashes[b] = hashManagedBand( bits, pitch, rows, srcRowBytes, b, kManagedBandsRotating );
             }
             entry.hasBandHashes = true;
         };
@@ -3061,9 +3126,9 @@ struct CMtaShaderBridge::Impl
 
         if ( entryValid )
         {
-            if ( entry.lastCheckedFrame == frameCounter || ( !isDynamic && !isManaged ) )
+            if ( entry.lastExaminedFrame == frameCounter || ( !isDynamic && !isManaged ) )
             {
-                entry.lastCheckedFrame = frameCounter;
+                entry.lastExaminedFrame = frameCounter;
                 entry.srv11->AddRef();
                 return entry.srv11;
             }
@@ -3076,14 +3141,14 @@ struct CMtaShaderBridge::Impl
                     hrLock = tex2d->LockRect( 0, &locked, nullptr, 0 );
                 if ( SUCCEEDED( hrLock ) && locked.pBits != nullptr && locked.Pitch > 0 )
                 {
-                    const uint32_t band = checkAllManagedRows ? 0u : ( frameCounter & 15u );
-                    const uint32_t stride = checkAllManagedRows ? 1u : 16u;
+                    const uint32_t band = checkAllManagedRows ? 0u : ( frameCounter % kManagedBandsRotating );
+                    const uint32_t stride = checkAllManagedRows ? kManagedBandsAll : kManagedBandsRotating;
                     const uint64_t curHash = hashManagedBand( static_cast<const unsigned char*>( locked.pBits ),
                                                               locked.Pitch, rows, srcRowBytes, band, stride );
                     if ( entry.hasBandHashes && curHash == entry.bandHashes[band] )
                     {
                         tex2d->UnlockRect( 0 );
-                        entry.lastCheckedFrame = frameCounter;
+                        entry.lastExaminedFrame = frameCounter;
                         entry.srv11->AddRef();
                         return entry.srv11;
                     }
@@ -3093,14 +3158,14 @@ struct CMtaShaderBridge::Impl
                     if ( entry.mipAuto )
                         context->GenerateMips( entry.srv11 );
                     tex2d->UnlockRect( 0 );
-                    entry.lastUpdatedFrame = frameCounter;
-                    entry.lastCheckedFrame = frameCounter;
+                    entry.lastExaminedFrame = frameCounter;
                     entry.srv11->AddRef();
                     return entry.srv11;
                 }
                 if ( SUCCEEDED( hrLock ) )
                     tex2d->UnlockRect( 0 );
-                entry.lastCheckedFrame = frameCounter;
+                // Stamped although the lock failed: the entry was examined and answered from the mirror it already holds.
+                entry.lastExaminedFrame = frameCounter;
                 entry.srv11->AddRef();
                 return entry.srv11;
             }
@@ -3305,8 +3370,7 @@ struct CMtaShaderBridge::Impl
                 unlockSlice();
         }
 
-        entry.lastCheckedFrame = frameCounter;
-        entry.lastUpdatedFrame = frameCounter;
+        entry.lastExaminedFrame = frameCounter;
         if ( entry.mipAuto )
             context->GenerateMips( entry.srv11 );
         entry.srv11->AddRef();
@@ -3420,10 +3484,7 @@ struct CMtaShaderBridge::Impl
         return ss;
     }
 
-    // The proxy hands every render state straight to the device, so a state read back here is the value the apply
-    // restored and the write that follows leaves the device on it. No cache sits between the two, so this is a
-    // re-assertion of the restored values rather than the refresh of a mirror.
-    //
+    // Re-asserts the render states the capture baseline touches. The proxy writes straight to the device, so a read-back is its value.
     // Read it as the set of states this function re-asserts through the proxy, not as the list that restores them. The
     // restore is the state block recorded before the capture ran, and one of those puts back every state the capture
     // touched, so a state missing from this list is restored by the block rather than left behind; what an omission
@@ -3442,10 +3503,7 @@ struct CMtaShaderBridge::Impl
             D3DRS_FOGENABLE, D3DRS_FOGCOLOR, D3DRS_FOGSTART, D3DRS_FOGEND, D3DRS_FOGDENSITY,
             D3DRS_TEXTUREFACTOR, D3DRS_COLORVERTEX, D3DRS_DIFFUSEMATERIALSOURCE, D3DRS_AMBIENTMATERIALSOURCE,
             D3DRS_EMISSIVEMATERIALSOURCE, D3DRS_SPECULARMATERIALSOURCE,
-            // The remaining three states the baseline sets. The list is the operand of the loop below, not a note
-            // about it: every state named here is read back and written again, and every state left out is neither read
-            // nor written. The restore itself is the state block recorded before the baseline ran, which is what hands
-            // every state back, so a state the baseline gains later is covered without an edit here.
+            // The last 3 states the baseline sets. Named here means read and written by the loop below; the restore is the state block.
             D3DRS_LOCALVIEWER, D3DRS_NORMALIZENORMALS, D3DRS_BLENDOPALPHA };
 
         for ( D3DRENDERSTATETYPE state : kStates )
@@ -3678,8 +3736,10 @@ struct CMtaShaderBridge::Impl
             return false;
 
         // Apply default clean state + Reversed-Z camera matrices + material diffuse onto D3D9.
-        captureResetState9->Apply();
-        ResyncProxyRenderStates( pDev9 );
+        // D3DSBT_ALL hands back every render state on apply, so this is needed only where that apply failed.
+        const HRESULT restoreResult = captureResetState9->Apply();
+        if ( FAILED( restoreResult ) )
+            ResyncProxyRenderStates( pDev9 );
 
         IDirect3DVertexDeclaration9* savedDecl9 = nullptr;
         pDev9->GetVertexDeclaration( &savedDecl9 );
@@ -3870,13 +3930,14 @@ struct CMtaShaderBridge::Impl
                 // device, so the count the caps query reported is left as it was: narrowing it here would confine
                 // every later capture to the retry width for the rest of the device's life. The block is cleared
                 // first so the registers above the retry hold a defined zero instead of an earlier draw's values.
-                const UINT psConstsToRead = (std::min)( psFloatConstCount9, 224u );
+                // Cannot fire: the ensure above derives the budget from the caps. Kept as the bound on the read.
+                const UINT psConstsToRead = (std::min)( psFloatConstCount9, kPsFloatConstBudgetMax );
                 HRESULT hrPsConsts = pDev9->GetPixelShaderConstantF( 0, &cap.psCB.pc[0][0], psConstsToRead );
                 if ( FAILED( hrPsConsts ) )
                 {
                     std::memset( &cap.psCB.pc[0][0], 0, sizeof( cap.psCB.pc ) );
-                    if ( psConstsToRead > 32u )
-                        hrPsConsts = pDev9->GetPixelShaderConstantF( 0, &cap.psCB.pc[0][0], 32u );
+                    if ( psConstsToRead > kPsFloatConstBudgetMin )
+                        hrPsConsts = pDev9->GetPixelShaderConstantF( 0, &cap.psCB.pc[0][0], kPsFloatConstBudgetMin );
                     if ( FAILED( hrPsConsts ) )
                     {
                         std::memset( &cap.psCB.pc[0][0], 0, sizeof( cap.psCB.pc ) );
@@ -4247,12 +4308,37 @@ void CMtaShaderBridge::BeginFrame()
 
     m_pImpl->ClearQueuedDraws();
     ++m_pImpl->frameCounter;
+    ++g_validationEpoch;
 
-    // Prune stale D3D9->DX11 mirrored textures not referenced in recent frames.
-    for ( auto it = m_pImpl->texCache.begin(); it != m_pImpl->texCache.end(); )
+    // Sampled on a frame interval: the span caches hold nothing during their first frames, so an early record would report the fill cost.
+    constexpr unsigned int kProofReportIntervalFrames = 600;
+    if ( m_pImpl->frameCounter % kProofReportIntervalFrames == 0 )
     {
-        if ( m_pImpl->frameCounter - it->second.lastUsedFrame > 180u )
+        if ( g_pDebug != nullptr )
         {
+            std::ostringstream text;
+            text << "MTA span proofs: taken=" << g_spanProofsTaken << " reused=" << g_spanProofsReused
+                 << " frames=" << kProofReportIntervalFrames;
+            g_pDebug->printRecord( text.str() );
+        }
+        g_spanProofsTaken = 0;
+        g_spanProofsReused = 0;
+    }
+
+    // Drop the D3D9->DX11 mirrors that have not been served for a while. kTextureIdleFrames counts frames rather than
+    // wall time. kMaxPrunedPerFrame bounds releases per frame, and kPruneIntervalFrames bounds the scan itself.
+    constexpr unsigned int kTextureIdleFrames   = 180;
+    constexpr unsigned int kMaxPrunedPerFrame   = 32;
+    constexpr unsigned int kPruneIntervalFrames = 60;
+    if ( m_pImpl->frameCounter % kPruneIntervalFrames != 0 )
+        return;
+
+    size_t prunedThisFrame = 0;
+    for ( auto it = m_pImpl->texCache.begin(); it != m_pImpl->texCache.end() && prunedThisFrame < kMaxPrunedPerFrame; )
+    {
+        if ( m_pImpl->frameCounter - it->second.lastUsedFrame > kTextureIdleFrames )
+        {
+            ++prunedThisFrame;
             ReleaseCom( it->second.srv11 );
             ReleaseCom( it->second.tex11 );
             ReleaseCom( it->second.sysSurf9 );
@@ -4274,7 +4360,8 @@ MtaAlphaEntityInfo CMtaShaderBridge::CaptureCurrentEntity() const
     if ( bridge == nullptr || !bridge->IsActive() )
         return info;
     void* pRW = bridge->GetRenderWare();
-    if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pRW ), kRwOffTypeMask + sizeof( int ) ) )
+    // Only the fields this call reads are proved, shared by every mesh. The method table isnt part of it - this never calls through it.
+    if ( !IsObjectSpanReadable( pRW, kRwOffTypeMask + sizeof( int ), g_validationEpoch ) )
         return info;
 
     const uintptr_t base = reinterpret_cast<uintptr_t>( pRW );
@@ -4290,16 +4377,20 @@ CMtaShaderBridge::ScopedEntityContext::ScopedEntityContext( const MtaAlphaEntity
     if ( bridge == nullptr || !bridge->IsActive() )
         return;
     void* pRW = bridge->GetRenderWare();
+    // Remembered so the hand-back targets the object this context was installed on: a later draw has already moved the bridge's pointer.
+    m_pTarget = pRW;
     // The span is the one the context capture reads, not just the one the vtable pointer needs: a constructor that
     // marked itself active after reading only the vtable pointer would claim a previous context it had never read, and
     // the destructor would then write that unread context back over the real one.
-    if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pRW ), kRwOffTypeMask + sizeof( int ) ) )
-        return;
-    const uintptr_t* rwVtbl = *reinterpret_cast<const uintptr_t* const*>( pRW );
-    if ( !IsReadableMem( reinterpret_cast<uintptr_t>( rwVtbl ), ( kRwSlotSetClientEntity + 1 ) * sizeof( void* ) ) )
+    const uintptr_t* rwVtbl = ReadMethodTable( pRW, kRwOffTypeMask + sizeof( int ), kRwSlotSetClientEntity,
+                                               g_validationEpoch );
+    if ( rwVtbl == nullptr )
         return;
 
-    m_prev = CMtaShaderBridge::Instance().CaptureCurrentEntity();
+    const uintptr_t rwBase = reinterpret_cast<uintptr_t>( pRW );
+    m_prev.pClientEntity = *reinterpret_cast<void* const*>( rwBase + kRwOffClientEntity );
+    m_prev.usModelId     = *reinterpret_cast<const unsigned short*>( rwBase + kRwOffModelId );
+    m_prev.iTypeMask     = *reinterpret_cast<const int*>( rwBase + kRwOffTypeMask );
     using TSetEntityFn = void ( __thiscall * )( void*, void*, unsigned short, int );
     reinterpret_cast<TSetEntityFn>( rwVtbl[kRwSlotSetClientEntity] )( pRW, info.pClientEntity, info.usModelId, info.iTypeMask );
     m_bActive = true;
@@ -4310,9 +4401,17 @@ CMtaShaderBridge::ScopedEntityContext::~ScopedEntityContext()
     if ( !m_bActive )
         return;
     CMtaBridge* bridge = CMtaBridge::GetActiveBridge();
+    void* pRW = m_pTarget;
+    // The context is installed and this destructor wont remove it, so this is reported like the unreadable case below.
     if ( bridge == nullptr || !bridge->IsActive() )
+    {
+        if ( CMtaShaderBridge::Instance().m_pImpl != nullptr )
+            CMtaShaderBridge::Instance().m_pImpl->ReportReplayIssue(
+                ReplayIssueEntityContextRestore,
+                "the bridge became inactive before the previous entity context could be handed back" );
         return;
-    void* pRW = bridge->GetRenderWare();
+    }
+    // Proved again rather than from the frame cache: this is the last point where an object that went away can be noticed.
     if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pRW ), sizeof( void* ) ) )
     {
         // The capture could reach this object and the restore cannot, so the replayed draw's entity stays installed
@@ -4323,6 +4422,7 @@ CMtaShaderBridge::ScopedEntityContext::~ScopedEntityContext()
                 "the renderware object became unreadable before the previous entity context could be handed back" );
         return;
     }
+
     const uintptr_t* rwVtbl = *reinterpret_cast<const uintptr_t* const*>( pRW );
     if ( !IsReadableMem( reinterpret_cast<uintptr_t>( rwVtbl ), ( kRwSlotSetClientEntity + 1 ) * sizeof( void* ) ) )
     {
@@ -4344,11 +4444,10 @@ const MtaShaderItemLayersView* CMtaShaderBridge::ResolveAppliedShader( RwRaster*
         return nullptr;
 
     void* pRIM = bridge->GetRenderItemManager();
-    if ( pRIM == nullptr || !IsReadableMem( reinterpret_cast<uintptr_t>( pRIM ), sizeof( void* ) ) )
-        return nullptr;
-
-    const uintptr_t* rimVtbl = *reinterpret_cast<const uintptr_t* const*>( pRIM );
-    if ( !IsReadableMem( reinterpret_cast<uintptr_t>( rimVtbl ), ( kRimSlotGetAppliedShader + 1 ) * sizeof( void* ) ) )
+    // One proof of the manager and its table per frame, instead of 2 kernel queries per mesh. The span asked for starts at the pointer.
+    const uintptr_t* rimVtbl =
+        ReadMethodTable( pRIM, sizeof( void* ), kRimSlotGetAppliedShader, g_validationEpoch );
+    if ( rimVtbl == nullptr )
         return nullptr;
 
     void* pD3DData = ( pRaster != nullptr ) ? static_cast<void*>( GetD3D1XRaster( pRaster )->resourse ) : nullptr;
@@ -4508,9 +4607,17 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
         // captured nothing and a frame that replayed nothing leave the same trace. One record separates them, and it
         // is written before the return so a permanently empty queue is visible rather than silent.
         m_pImpl->replayQueueRecorded = true;
-        std::ostringstream text;
-        text << "MTA replay queue on first pass: " << static_cast<unsigned int>( m_pImpl->queuedDraws.size() ) << " draws";
-        g_pDebug->printRecord( text.str() );
+        try
+        {
+            std::ostringstream text;
+            text << "MTA replay queue on first pass: " << static_cast<unsigned int>( m_pImpl->queuedDraws.size() ) << " draws";
+            g_pDebug->printRecord( text.str() );
+        }
+        catch ( ... )
+        {
+            // Cleared on a failed build so a later pass records it; a record the channel declined isnt covered, since printRecord returns 1 bool for both.
+            m_pImpl->replayQueueRecorded = false;
+        }
     }
     if ( m_pImpl == nullptr || m_pImpl->queuedDraws.empty() )
         return;
@@ -4635,6 +4742,16 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
     // hands the slot back as it found it rather than as the replay left it.
     ID3D11Buffer* prevVsCB3 = nullptr;
     ctx->VSGetConstantBuffers( 3, 1, &prevVsCB3 );
+    // Only a vertex and pixel shader are bound below, so the other 3 stages are cleared once here and restored at the end.
+    ID3D11HullShader* prevHullShader = nullptr;
+    ID3D11DomainShader* prevDomainShader = nullptr;
+    ID3D11GeometryShader* prevGeometryShader = nullptr;
+    ctx->HSGetShader( &prevHullShader, nullptr, nullptr );
+    ctx->DSGetShader( &prevDomainShader, nullptr, nullptr );
+    ctx->GSGetShader( &prevGeometryShader, nullptr, nullptr );
+    ctx->HSSetShader( nullptr, nullptr, 0 );
+    ctx->DSSetShader( nullptr, nullptr, 0 );
+    ctx->GSSetShader( nullptr, nullptr, 0 );
     for ( const auto& draw : m_pImpl->queuedDraws )
     {
         if ( draw.dx11VS == nullptr || draw.dx11IL == nullptr || draw.dx11PS == nullptr )
@@ -4646,10 +4763,7 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
         // Only target 0 is bound for this replay, so a shader built for a multi-target pass has nowhere to put its
         // auxiliary outputs and would overwrite the tonemapped scene with its own fallback colour instead.
         //
-        // A shader with no entry is refused rather than passed: the mask is published when a shader is compiled and
-        // again when one is served from the cache, so the only way to reach this point without an entry is a shader
-        // that was never classified, and an unclassified shader is not a single-target one. Reading absence as
-        // permission would let exactly the draw this check exists for through.
+        // A shader with no entry is refused, not passed: the mask is published only where a shader is compiled and stored.
         auto maskIt = g_psColorMasks.find( draw.dx11PS );
         if ( maskIt == g_psColorMasks.end() )
         {
@@ -4657,10 +4771,13 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
                                         "a queued draw uses a shader whose colour outputs were never classified" );
             continue;
         }
-        if ( ( maskIt->second & ~1u ) != 0 )
+        // Membership in the admitted set, which holds exactly 1 value; a mask of 0 means the shader declares no colour output.
+        if ( maskIt->second != 1u )
         {
+            // One message for both reasons the mask fails: a bit above bit 0 is multi-target, a mask of 0 declares no colour output.
             m_pImpl->ReportReplayIssue( ReplayIssueMultiTarget,
-                                        "a queued draw writes more than one render target, so it cannot be replayed here" );
+                                        "a queued draw's colour-output mask is not the single render target this "
+                                        "replay supplies, so it cannot be replayed here" );
             continue;
         }
 
@@ -4790,10 +4907,18 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
                 // only a zero bias, so what this names is the bias the nudge replaced rather than a contrast with one
                 // the content set.
                 m_pImpl->depthNudgeRecorded = true;
-                std::ostringstream text;
-                text << "MTA replay depth nudge applied: captured bias=" << draw.rasterKey.depthBias
-                     << " slope=" << draw.rasterKey.slopeBias;
-                g_pDebug->printRecord( text.str() );
+                // Built inside a guard because this runs between the capture and the restore: an escaping failure would skip the restore.
+                try
+                {
+                    std::ostringstream text;
+                    text << "MTA replay depth nudge applied: captured bias=" << draw.rasterKey.depthBias
+                         << " slope=" << draw.rasterKey.slopeBias;
+                    g_pDebug->printRecord( text.str() );
+                }
+                catch ( ... )
+                {
+                    m_pImpl->depthNudgeRecorded = false;
+                }
             }
         }
         // A draw that asks for a stencil test against a view with no stencil plane compares against a plane that does
@@ -4844,9 +4969,6 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
         ctx->IASetPrimitiveTopology( draw.topology );
         ctx->VSSetShader( draw.dx11VS, nullptr, 0 );
         ctx->PSSetShader( draw.dx11PS, nullptr, 0 );
-        ctx->HSSetShader( nullptr, nullptr, 0 );
-        ctx->DSSetShader( nullptr, nullptr, 0 );
-        ctx->GSSetShader( nullptr, nullptr, 0 );
 
         ID3D11ShaderResourceView* srvs[8]{};
         for ( int s = 0; s < 8; ++s )
@@ -4950,6 +5072,13 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
     ReleaseCom( prevBlendState );
     ReleaseCom( prevDepthState );
     ReleaseCom( prevRasterState );
+    // The stages go back as this function found them. The invalidation at the end empties every shader record, these 3 included.
+    ctx->HSSetShader( prevHullShader, nullptr, 0 );
+    ctx->DSSetShader( prevDomainShader, nullptr, 0 );
+    ctx->GSSetShader( prevGeometryShader, nullptr, 0 );
+    ReleaseCom( prevHullShader );
+    ReleaseCom( prevDomainShader );
+    ReleaseCom( prevGeometryShader );
     ctx->VSSetShader( nullptr, nullptr, 0 );
     ctx->PSSetShader( nullptr, nullptr, 0 );
     ctx->IASetInputLayout( nullptr );
@@ -4969,8 +5098,7 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
     // The slot 13 vertex and pixel block is not handed back: only the generated shaders here use b13, and no pass
     // outside this replay reads that slot without binding its own first. The blend, depth and rasterizer states are
     // the exception above because a state cannot be null without the pipeline losing its definition, so those three
-    // are captured and returned instead. The state manager re-issues each slot from its own records, because the
-    // invalidation below marks them for update before the next pass binds anything.
+    // are captured and returned instead. The hull, domain and geometry stages go back because those 3 were taken from a pass.
 
     // Synchronize RenderHook state manager & constant buffer caches after custom replay.
     if ( g_pStateMgr != nullptr )

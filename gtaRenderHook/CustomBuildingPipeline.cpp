@@ -43,6 +43,9 @@ CCustomBuildingPipeline::~CCustomBuildingPipeline()
 void CCustomBuildingPipeline__Render( RwResEntry *repEntry, void *object,
                                       RwUInt8 type, RwUInt32 flags )
 {
+    // Installed at load time, before the game creates this object, so a callback firing in between is a no-op rather than a null dereference.
+    if ( g_pCustomBuildingPipe == nullptr )
+        return;
     g_pCustomBuildingPipe->Render( repEntry, object, type, flags );
 }
 void CCustomBuildingPipeline::Patch()
@@ -147,6 +150,8 @@ void CCustomBuildingPipeline::Render( RwResEntry *repEntry, void *object,
 {
     RpAtomic *      atomic    = (RpAtomic *)object;
     RxInstanceData *entryData = (RxInstanceData *)repEntry;
+    // Read per mesh by NotifyBuildingDraw, and the helper fetches nothing until Get(), so the drop below costs nothing.
+    CLazyAtomicFrameLtm frameLtm( object );
     if ( entryData->header.totalNumIndex == 0 )
     {
         // Dropped, not empty: nothing draws and only this line says so.
@@ -164,6 +169,12 @@ void CCustomBuildingPipeline::Render( RwResEntry *repEntry, void *object,
     //}
     UINT stride = sizeof( SimpleVertex );
     UINT offset = 0;
+    if ( !entryData->header.vertexStream[0].vertexBuffer )
+    {
+        // Tested before the bind below, which calls through the pointer before any setter can tolerate a null.
+        g_pDebug->printError( "CustomBuildingPipeline: empty vertex buffer found" );
+        return;
+    }
     g_pStateMgr->SetVertexBuffer(
         ( (CD3D1XBuffer *)entryData->header.vertexStream[0].vertexBuffer )
             ->getBuffer(),
@@ -197,12 +208,13 @@ void CCustomBuildingPipeline::Render( RwResEntry *repEntry, void *object,
         m_pPS->Set();
     BOOL    oldBlendState = g_pStateMgr->GetAlphaBlendEnable();
     RwUInt8 bAlphaEnable  = 0;
-    RwMatrix *ltm  = RwFrameGetLTM( static_cast<RwFrame *>( atomic->object.object.parent ) );
+    RwMatrix *ltm  = frameLtm.Get();
     const int pass = CurrentBuildingDrawPass();
     for ( size_t i = 0; i < static_cast<size_t>( entryData->header.numMeshes );
           i++ )
     {
-        auto mesh = GetModelsData( entryData )[i];
+        auto& mesh = GetModelsData( entryData )[i];
+        // A fully transparent material drops the mesh before any flush and draws nothing; CarFX excludes it from its alpha list instead.
         if ( mesh.material->color.alpha == 0 )
             continue;
         bAlphaEnable = 0;
