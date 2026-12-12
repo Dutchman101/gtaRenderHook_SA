@@ -1,6 +1,7 @@
 #pragma once
 #include <game_sa\CEntity.h>
 #include <game_sa\CLinkList.h>
+
 class CStreamingRH
 {
 public:
@@ -10,10 +11,13 @@ public:
         streamed simultaneously.
     */
     static CLink<CEntity*>* AddEntity( CEntity *pEntity );
-    // Raises both streamed rw object list limits to the byte count we size the list for. Called from the patch batch at load,
-    // again from the hook over CStreaming::Init2, and again from AddEntity every sixty fourth call so a host that never
-    // reaches Init2 still re-raises them. Every caller but the load time one runs on the streaming path and passes false.
+    // Set while the streamed rw object list refused an insert; the shadow scan checks it before recreating a caster.
+    static bool IsStreamedObjectListFull();
+    // Raises both limits; called at load and from the hook over CStreaming::Init2. The frame path re-raises a lowering.
     static void RaiseStreamedObjectLimits( bool bReport = true );
+    // Asks the frame path to re-raise the 2 Init2 operands; the streaming thread cant write code bytes, so it only flags.
+    static void RequestStreamedObjectLimitReassert();
+    static void ReassertStreamedObjectLimitsOnFrame();
     // Runs in place of the call to CExternalScripts::initialize inside CStreaming::Init2, which is after every module has
     // written and before the list is sized. Its argument list is the displaced stub's, forwarded as is.
     static int __fastcall ReassertStreamedObjectLimits( int iThis, int iReserved );

@@ -19,6 +19,7 @@
 #include <game_sa\CVehicle.h>
 #include "DeferredRenderer.h"
 #include "CVisibilityPluginsRH.h"
+#include "StreamingRH.h"
 #include "D3D1XStateManager.h"
 #include "SAIdleHook.h"
 #include "DebugBBox.h"
@@ -340,6 +341,85 @@ enum : unsigned
 // Capacity of a list this code did not allocate: unknown, so the run being walked is the only extent to check.
 constexpr SIZE_T kAdoptedListCapacity = static_cast<SIZE_T>( -1 );
 
+// PC_Scratch[24..0x2000], 8 bytes each: 1021 LOD entries before the dont-render list; the game insert doesnt bound itself.
+constexpr SIZE_T kLodRenderListCapacity = ( 0xC900C8u - 0xC8E0E0u ) / sizeof( sLodListEntry );
+static_assert( kLodRenderListCapacity == 1021, "the LOD render list ends where the don't-render list begins" );
+
+// Bare subscript with no range check: null means not loaded; the index is unsigned, and no cap fits adjuster models.
+static CBaseModelInfo *SafeModelInfo( unsigned short modelID )
+{
+    return CModelInfo::GetModelInfo( modelID );
+}
+
+static SIZE_T VisibleEntityCapacity( CEntity **pArray )
+{
+    return pArray == kGameVisibleEntityPtrs ? kGameVisibleEntityCapacity : kAdoptedListCapacity;
+}
+
+static SIZE_T VisibleLodCapacity( CEntity **pArray )
+{
+    return pArray == kGameVisibleLodPtrs ? kGameVisibleLodCapacity : kAdoptedListCapacity;
+}
+
+static bool HasVisibleArrayCapacity( CEntity *entity )
+{
+    if ( entity == nullptr )
+        return false;
+    // Same array AddEntityToRenderList picks: lod when there are lod children and it isnt underwater.
+    const bool bLod = entity->m_nNumLodChildren != 0u && !entity->m_bUnderwater;
+    CEntity **pArray = bLod ? CRendererRH::ms_aVisibleLodPtrs : CRendererRH::ms_aVisibleEntityPtrs;
+    const SIZE_T nCapacity = bLod ? VisibleLodCapacity( pArray ) : VisibleEntityCapacity( pArray );
+    if ( nCapacity == kAdoptedListCapacity )
+        return true;
+    return ( bLod ? CRendererRH::ms_nNoOfVisibleLods : CRendererRH::ms_nNoOfVisibleEntities ) < nCapacity;
+}
+
+static bool IsVisibleListAtCapacity()
+{
+    CEntity **pEntityPtrs = CRendererRH::ms_aVisibleEntityPtrs;
+    CEntity **pLodPtrs = CRendererRH::ms_aVisibleLodPtrs;
+    const SIZE_T nEntityCapacity = VisibleEntityCapacity( pEntityPtrs );
+    const SIZE_T nLodCapacity = VisibleLodCapacity( pLodPtrs );
+    const bool bEntityFull = nEntityCapacity != kAdoptedListCapacity &&
+                             CRendererRH::ms_nNoOfVisibleEntities >= nEntityCapacity;
+    const bool bLodFull = nLodCapacity != kAdoptedListCapacity &&
+                         CRendererRH::ms_nNoOfVisibleLods >= nLodCapacity;
+    const bool bLodScratchFull =
+        CRendererRH::ms_pLodRenderList >= CRendererRH::GetLodRenderListBase() + kLodRenderListCapacity;
+    return bEntityFull || bLodFull || bLodScratchFull;
+}
+
+static void ReportVisibleListFull()
+{
+    // s_bReported stays false while the slot still holds a note, so the report is retried on a later frame.
+    static bool s_bReported = false;
+    if ( s_bReported )
+        return;
+    char note[LATCHED_NOTE_TEXT_LENGTH];
+    _snprintf_s( note, sizeof( note ), _TRUNCATE,
+                 "one of the visible render lists is at capacity (entities %u, LODs %u, LOD scratch at %p), so this "
+                 "frame refuses the append rather than writing past the array; the shipped entity and LOD arrays hold "
+                 "1000 each, the LOD scratch holds 1021, and an adopted array's capacity is unknown",
+                 static_cast<unsigned>( CRendererRH::ms_nNoOfVisibleEntities ),
+                 static_cast<unsigned>( CRendererRH::ms_nNoOfVisibleLods ),
+                 static_cast<const void *>( CRendererRH::ms_pLodRenderList ) );
+    s_bReported = LatchPatchNote( ELatchedNoteSlot::VisibleCapacity, "Visible capacity", note );
+}
+
+static void ReportModelInfoMissing( CEntity *entity )
+{
+    static bool s_bReported = false;
+    if ( s_bReported || g_pDebug == nullptr )
+        return;
+    s_bReported = true;
+    char report[256];
+    _snprintf_s( report, sizeof( report ), _TRUNCATE,
+                 "Render list: an entity names model index %u, which has no model-info slot this build can read, so the "
+                 "entity was skipped rather than dereferenced",
+                 entity != nullptr ? static_cast<unsigned>( entity->m_nModelIndex ) : 0u );
+    g_pDebug->printError( report );
+}
+
 // Entries each pass may walk this frame. Zero means draw nothing rather than walk a base that cant hold the count.
 static SIZE_T g_nVisibleEntityWalk = 0;
 static SIZE_T g_nVisibleLodWalk = 0;
@@ -541,7 +621,7 @@ void CRendererRH::RenderRoads()
         if ( entity == nullptr || entity->m_nType != eEntityType::ENTITY_TYPE_BUILDING )
             continue;
         // Through the model table, skipping an unloaded model rather than asking IsRoad through a null entry.
-        CBaseModelInfo *modelInfo = CModelInfo::ms_modelInfoPtrs[entity->m_nModelIndex];
+        CBaseModelInfo *modelInfo = SafeModelInfo( entity->m_nModelIndex );
         if ( modelInfo == nullptr || !modelInfo->IsRoad() )
             continue;
         RenderOneRoad( entity );
@@ -574,7 +654,13 @@ void CRendererRH::RenderEverythingBarRoads()
         CEntity *entity = ms_aVisibleEntityPtrs[i];
         if ( entity == nullptr )
             continue;
-        CBaseModelInfo *modelInfo = CModelInfo::ms_modelInfoPtrs[entity->m_nModelIndex];
+        CBaseModelInfo *modelInfo = SafeModelInfo( entity->m_nModelIndex );
+        // The game's draw reads the slot with no null test, so refuse before inserting.
+        if ( modelInfo == nullptr )
+        {
+            ReportModelInfoMissing( entity );
+            continue;
+        }
         if ( entity->m_nType == eEntityType::ENTITY_TYPE_BUILDING && modelInfo != nullptr && modelInfo->IsRoad() )
             continue;
         bool bInserted = false;
@@ -584,7 +670,7 @@ void CRendererRH::RenderEverythingBarRoads()
         if ( isVehicle )
         {
             // Physics water contact sends a vehicle to the underwater list even when its own flag is clear, as the game does.
-            const bool bBoat = CModelInfo::IsBoatModel( entity->m_nModelIndex );
+            const bool bBoat = modelInfo != nullptr && CModelInfo::IsBoatModel( entity->m_nModelIndex );
             bool bInsertIntoSortedList = !bBoat && !( (CVehicle *)entity )->m_nPhysicalFlags.bTouchingWater;
             // A boat goes to the sorted list only while mid fade; camera modes are not reproduced, no clump keeps underwater.
             if ( bBoat && entity->m_pRwObject != nullptr )
@@ -647,7 +733,7 @@ void CRendererRH::RenderTOBJs()
         CEntity *entity = ms_aVisibleEntityPtrs[i];
         if ( entity == nullptr )
             continue;
-        CBaseModelInfo *modelInfo = CModelInfo::ms_modelInfoPtrs[entity->m_nModelIndex];
+        CBaseModelInfo *modelInfo = SafeModelInfo( entity->m_nModelIndex );
         if ( modelInfo != nullptr && modelInfo->GetModelType() == ModelInfoType::MODEL_INFO_TIME )
             ( ( void( __cdecl * )( CEntity * ) )0x553230 )( entity );
     }
@@ -656,7 +742,7 @@ void CRendererRH::RenderTOBJs()
         CEntity *entity = ms_aVisibleLodPtrs[i];
         if ( entity == nullptr )
             continue;
-        CBaseModelInfo *modelInfo = CModelInfo::ms_modelInfoPtrs[entity->m_nModelIndex];
+        CBaseModelInfo *modelInfo = SafeModelInfo( entity->m_nModelIndex );
         if ( modelInfo != nullptr && modelInfo->GetModelType() == ModelInfoType::MODEL_INFO_TIME )
             ( ( void( __cdecl * )( CEntity * ) )0x553230 )( entity );
     }
@@ -759,14 +845,19 @@ void CRendererRH::RenderFadingInEntities()
 
 void CRendererRH::AddEntityToRenderList( CEntity * entity, float renderDistance )
 {
-    // The only append to ms_aVisibleEntities is commented out below, so it stays empty.
-    /*if (ms_nNoOfVisibleEntities < 1000) {
-        ms_aVisibleEntityPtrs[ms_nNoOfVisibleEntities] = entity;
-        ms_nNoOfVisibleEntities++;
+    if ( entity == nullptr )
+        return;
+    if ( SafeModelInfo( entity->m_nModelIndex ) == nullptr )
+    {
+        ReportModelInfoMissing( entity );
+        return;
     }
-    if(ms_aVisibleEntities.size()<4000)
-        ms_aVisibleEntities.push_back(entity);
-    */
+    // The game writes then asserts, and Release drops the assert, so the count is checked here.
+    if ( !HasVisibleArrayCapacity( entity ) )
+    {
+        ReportVisibleListFull();
+        return;
+    }
     CRenderer__AddEntityToRenderList( entity, renderDistance );
 }
 
@@ -787,7 +878,7 @@ static bool CanEntityCastShadow( CEntity *entity )
         return false;
     if ( entity->m_nAreaCode != CGame::currArea && entity->m_nAreaCode != 13 )
         return false;
-    CBaseModelInfo *modelInfo = CModelInfo::ms_modelInfoPtrs[entity->m_nModelIndex];
+    CBaseModelInfo *modelInfo = SafeModelInfo( entity->m_nModelIndex );
     if ( modelInfo == nullptr )
         return false;
     if ( modelInfo->GetModelType() == ModelInfoType::MODEL_INFO_TIME )
@@ -814,6 +905,9 @@ char CRendererRH::AddEntityToShadowCasterList( CEntity * entity, float renderDis
         return false;
     if ( entity->m_pRwObject == nullptr )
     {
+        // CreateRwObject goes through AddEntity, which can evict a live entity when the list is full.
+        if ( CStreamingRH::IsStreamedObjectListFull() )
+            return false;
         entity->CreateRwObject();
         if ( entity->m_pRwObject == nullptr )
             return false;
@@ -845,7 +939,7 @@ void CRendererRH::AddEntityToShadowCastersIfNeeded( CEntity * entity, bool check
     float zDist = ms_vecCameraPosition.z - pos.z;
     float renderDistance = xDist * xDist + yDist * yDist + zDist * zDist;
 
-    CBaseModelInfo* modelInfo = CModelInfo::ms_modelInfoPtrs[modelID];
+    CBaseModelInfo* modelInfo = SafeModelInfo( modelID );
     auto shadowEntity = entity;
     // We add entity to render list only if it has bbox, because we need to cull entities that don't affect objects on screen
     if ( shadowEntity != nullptr && modelInfo != nullptr && modelInfo->m_pColModel != nullptr )
@@ -855,14 +949,14 @@ void CRendererRH::AddEntityToShadowCastersIfNeeded( CEntity * entity, bool check
         //	shadowEntity = shadowEntity->m_pLod;
         for ( int hop = 0; hop < 16 && shadowEntity->m_pLod != nullptr; ++hop )
         {
-            CBaseModelInfo *curInfo = CModelInfo::ms_modelInfoPtrs[shadowEntity->m_nModelIndex];
+            CBaseModelInfo *curInfo = SafeModelInfo( shadowEntity->m_nModelIndex );
             if ( curInfo == nullptr || curInfo->m_nAlpha != 0 )
                 break;
             shadowEntity = shadowEntity->m_pLod;
         }
         // multi-hop LOD walk above handles m_nAlpha == 0
         // resolved above
-        CBaseModelInfo *shadowModelInfo = CModelInfo::ms_modelInfoPtrs[shadowEntity->m_nModelIndex];
+        CBaseModelInfo *shadowModelInfo = SafeModelInfo( shadowEntity->m_nModelIndex );
         if ( shadowModelInfo == nullptr )
             return;
         if ( !CanEntityCastShadow( shadowEntity ) )
@@ -964,6 +1058,7 @@ bool CRendererRH::IsAABBInsideBoundingVolume( RwPlane * boundingPlanes, int plan
     return true;
 }
 
+// The 3 bodies below are a record, not live code: delegates return first or the callers are dead, so edits there do nothing.
 RendererVisibility CRendererRH::SetupEntityVisibility( CEntity * entity, float * renderDistance )
 {
     return (RendererVisibility)CRenderer__SetupEntityVisibility( entity, renderDistance );
@@ -1278,11 +1373,25 @@ RendererVisibility CRendererRH::SetupMapEntityVisibility( CEntity * entity, CBas
 
 void CRendererRH::RenderOneRoad( CEntity * entity )
 {
-    // Road buildings are drawn through this path rather than the non-road one, so they open the same scope for
-    // shaders applied to a road element to match it.
+    // CEntity::Render bails on a null RwObject anyway; this also keeps SetupRender off a missing clump.
+    if ( entity == nullptr || entity->m_pRwObject == nullptr )
+        return;
+    CBaseModelInfo * modelInfo = SafeModelInfo( entity->m_nModelIndex );
+    if ( modelInfo == nullptr )
+    {
+        ReportModelInfoMissing( entity );
+        return;
+    }
+
+    // The entity hook already notifies here, so the pre runs only for the alpha override types; without it, it notifies all.
     CMtaBridge* pMtaBridge = CMtaBridge::GetActiveBridge();
+    const bool bNeedsMtaAlphaOverride = entity->m_nType == eEntityType::ENTITY_TYPE_OBJECT ||
+                                        entity->m_nType == eEntityType::ENTITY_TYPE_VEHICLE ||
+                                        entity->m_nType == eEntityType::ENTITY_TYPE_PED;
+    const bool bSkipMtaBridge = pMtaBridge != nullptr && !bNeedsMtaAlphaOverride && pMtaBridge->HasEntityRenderHook();
     bool bEntityRenderEntered = false;
-    const bool bEntityRenderOpened = pMtaBridge == nullptr || pMtaBridge->BeginMtaEntityRender( entity, bEntityRenderEntered );
+    const bool bEntityRenderOpened = pMtaBridge == nullptr || bSkipMtaBridge ||
+                                     pMtaBridge->BeginMtaEntityRender( entity, bEntityRenderEntered );
     CMtaBridge::MtaEntityRenderScope mtaEntityScope( pMtaBridge, entity, bEntityRenderEntered );
 
     if ( !bEntityRenderOpened )
@@ -1293,8 +1402,7 @@ void CRendererRH::RenderOneRoad( CEntity * entity )
 
     // This path draws a road building directly, so TOBJpass is set from the model type; saved and restored per draw.
     const bool bPrevTOBJpass = TOBJpass;
-    CBaseModelInfo * modelInfo = CModelInfo::ms_modelInfoPtrs[entity->m_nModelIndex];
-    TOBJpass = modelInfo != nullptr && modelInfo->GetModelType() == ModelInfoType::MODEL_INFO_TIME;
+    TOBJpass = modelInfo->GetModelType() == ModelInfoType::MODEL_INFO_TIME;
     ( ( void( __cdecl * )( CEntity * ) )0x553230 )( entity );
     TOBJpass = bPrevTOBJpass;
 
@@ -1306,9 +1414,23 @@ void CRendererRH::RenderOneRoad( CEntity * entity )
 //6D64F0     ; void __thiscall CVehicle::SetupRender(CVehicle *this)
 void CRendererRH::RenderOneNonRoad( CEntity * entity )
 {
+    if ( entity == nullptr || entity->m_pRwObject == nullptr )
+        return;
+    CBaseModelInfo * modelInfo = SafeModelInfo( entity->m_nModelIndex );
+    if ( modelInfo == nullptr )
+    {
+        ReportModelInfoMissing( entity );
+        return;
+    }
+
     CMtaBridge* pMtaBridge = CMtaBridge::GetActiveBridge();
+    const bool bNeedsMtaAlphaOverride = entity->m_nType == eEntityType::ENTITY_TYPE_OBJECT ||
+                                        entity->m_nType == eEntityType::ENTITY_TYPE_VEHICLE ||
+                                        entity->m_nType == eEntityType::ENTITY_TYPE_PED;
+    const bool bSkipMtaBridge = pMtaBridge != nullptr && !bNeedsMtaAlphaOverride && pMtaBridge->HasEntityRenderHook();
     bool bEntityRenderEntered = false;
-    const bool bEntityRenderOpened = pMtaBridge == nullptr || pMtaBridge->BeginMtaEntityRender( entity, bEntityRenderEntered );
+    const bool bEntityRenderOpened = pMtaBridge == nullptr || bSkipMtaBridge ||
+                                     pMtaBridge->BeginMtaEntityRender( entity, bEntityRenderEntered );
     CMtaBridge::MtaEntityRenderScope mtaEntityScope( pMtaBridge, entity, bEntityRenderEntered );
 
     if ( !bEntityRenderOpened )
@@ -1322,7 +1444,7 @@ void CRendererRH::RenderOneNonRoad( CEntity * entity )
     bool isVehicle = ( entity->m_nType ) == eEntityType::ENTITY_TYPE_VEHICLE;
     if ( isVehicle )
     {
-        // Cleared even when the clump is gone, so the draw below cannot redraw the atomics the last vehicle left here.
+        // Reset before the draw, so the last vehicle's atomics cant be redrawn.
         CVisibilityPlugins::InitAlphaAtomicList();
         // Game order: vehicle variables and the occupants, both of which need the clump and are skipped when it is gone.
         if ( entity->m_pRwObject != nullptr )
@@ -1339,8 +1461,7 @@ void CRendererRH::RenderOneNonRoad( CEntity * entity )
         g_pRwCustomEngine->RenderStateSet( rwRENDERSTATECULLMODE, rwCULLMODECULLNONE );
     // RenderTOBJs is the pass that selects time-of-day models and nothing calls it, so the same test is applied here.
     const bool bPrevTOBJpass = TOBJpass;
-    CBaseModelInfo * modelInfo = CModelInfo::ms_modelInfoPtrs[entity->m_nModelIndex];
-    TOBJpass = modelInfo != nullptr && modelInfo->GetModelType() == ModelInfoType::MODEL_INFO_TIME;
+    TOBJpass = modelInfo->GetModelType() == ModelInfoType::MODEL_INFO_TIME;
     entity->Render();
     TOBJpass = bPrevTOBJpass;
     if ( disableCulling )
@@ -1424,6 +1545,19 @@ void CRendererRH::ScanPtrList( CPtrList* ptrList, bool loadIfRequired )
         // entity is on screen by default
         entity->m_bOffscreen = false;
 
+        // No null test in the game insert path, and it can still push into the LOD scratch; the scan code above retries.
+        if ( SafeModelInfo( entity->m_nModelIndex ) == nullptr )
+        {
+            ReportModelInfoMissing( entity );
+            current = current->pNext;
+            continue;
+        }
+        if ( IsVisibleListAtCapacity() )
+        {
+            ReportVisibleListFull();
+            break;
+        }
+
         RendererVisibility visibility = SetupEntityVisibility( entity, &renderDistance );
         if ( visibility == RendererVisibility::VISIBLE || visibility == RendererVisibility::OFFSCREEN )
             AddEntityToShadowCastersIfNeeded( entity, false );
@@ -1460,8 +1594,8 @@ void CRendererRH::ScanPtrList( CPtrList* ptrList, bool loadIfRequired )
         case RendererVisibility::INVISIBLE:
             if ( entity->m_nType == eEntityType::ENTITY_TYPE_OBJECT )
             {
-                CBaseModelInfo* modelInfo = CModelInfo::ms_modelInfoPtrs[modelID];
-                CBaseModelInfo* atomicModelInfo = modelInfo->AsAtomicModelInfoPtr();
+                CBaseModelInfo* modelInfo = SafeModelInfo( modelID );
+                CBaseModelInfo* atomicModelInfo = modelInfo != nullptr ? modelInfo->AsAtomicModelInfoPtr() : nullptr;
                 if ( atomicModelInfo )
                 {
                     auto modelInfoFlags = atomicModelInfo->m_nFlags & 0x7800;
@@ -1594,6 +1728,17 @@ void CRendererRH::ScanBigBuildingList( int x, int y )
             entity->m_nScanCode = CWorld__ms_nCurrentScanCode;
             float distance;
 
+            if ( SafeModelInfo( entity->m_nModelIndex ) == nullptr )
+            {
+                ReportModelInfoMissing( entity );
+                continue;
+            }
+            if ( IsVisibleListAtCapacity() )
+            {
+                ReportVisibleListFull();
+                break;
+            }
+
             auto visibility = SetupBigBuildingVisibility( entity, &distance );
             if ( visibility != RendererVisibility::VISIBLE )
             {
@@ -1691,7 +1836,7 @@ void CRendererRH::ScanBigBuildingsForShadowCasters()
         CEntity *resolvedTarget = entity;
         for ( int hop = 0; hop < 16 && resolvedTarget->m_pLod != nullptr; ++hop )
         {
-            CBaseModelInfo *curInfo = CModelInfo::ms_modelInfoPtrs[resolvedTarget->m_nModelIndex];
+            CBaseModelInfo *curInfo = SafeModelInfo( resolvedTarget->m_nModelIndex );
             if ( curInfo == nullptr || curInfo->m_nAlpha != 0 )
                 break;
             resolvedTarget = resolvedTarget->m_pLod;
@@ -1773,7 +1918,31 @@ else {*/
 // declares it unsigned, so it is compared as signed here.
 void CRendererRH::ProcessLodRenderLists()
 {
-    if ( ms_pLodRenderList == GetLodRenderListBase() )
+    sLodListEntry *pBase = GetLodRenderListBase();
+    sLodListEntry *pEnd = pBase + kLodRenderListCapacity;
+    // The game insert doesnt bound itself, so a pointer outside the scratch isnt a list; dropping costs a frame of LODs.
+    const uintptr_t nList = reinterpret_cast<uintptr_t>( ms_pLodRenderList );
+    const uintptr_t nBase = reinterpret_cast<uintptr_t>( pBase );
+    const uintptr_t nEnd = reinterpret_cast<uintptr_t>( pEnd );
+    // End means a full list: the loops walk [base, end) inside the array, and any other value would run past it.
+    if ( nList < nBase || nList > nEnd || ( ( nList - nBase ) % sizeof( sLodListEntry ) ) != 0 )
+    {
+        static bool s_bReported = false;
+        if ( !s_bReported && g_pDebug != nullptr )
+        {
+            s_bReported = true;
+            char note[LATCHED_NOTE_TEXT_LENGTH];
+            _snprintf_s( note, sizeof( note ), _TRUNCATE,
+                         "the LOD render list pointer is %p, not an entry boundary in the scratch array [%p, %p), so "
+                         "this frame's LOD pass is skipped rather than walked past the array",
+                         static_cast<const void *>( ms_pLodRenderList ), reinterpret_cast<const void *>( nBase ),
+                         reinterpret_cast<const void *>( nEnd ) );
+            g_pDebug->printError( note );
+        }
+        ms_pLodRenderList = pBase;
+        return;
+    }
+    if ( ms_pLodRenderList == pBase )
         return;
     // first remove all invisible entities from lod list
     for ( auto current = GetLodRenderListBase(); current != ms_pLodRenderList; current++ )
@@ -1804,7 +1973,14 @@ void CRendererRH::ProcessLodRenderLists()
             }
             else if ( entity->m_pLod )
             {
-                auto modelInfo = CModelInfo::ms_modelInfoPtrs[entity->m_nModelIndex];
+                auto modelInfo = SafeModelInfo( entity->m_nModelIndex );
+                if ( modelInfo == nullptr )
+                {
+                    ReportModelInfoMissing( entity );
+                    current->entity = nullptr;
+                    entity->m_nNumLodChildrenRendered = 0;
+                    continue;
+                }
                 if ( modelInfo->m_nAlpha < 255u &&
                      entity->m_pLod->m_nNumLodChildrenRendered != 0x80u &&
                      entity->m_pLod->m_bDisplayedSuperLowLOD )
@@ -1842,7 +2018,20 @@ void CRendererRH::ProcessLodRenderLists()
             if ( entity->m_nNumLodChildrenRendered == 0 || entity->m_nNumLodChildrenRendered == 0x80u )
             {
                 entity->m_bDisplayedSuperLowLOD = true;
-                if ( CModelInfo::ms_modelInfoPtrs[entity->m_nModelIndex]->m_nAlpha != 0xFF )
+                auto modelInfo = SafeModelInfo( entity->m_nModelIndex );
+                if ( modelInfo == nullptr )
+                {
+                    ReportModelInfoMissing( entity );
+                    entity->m_nNumLodChildrenRendered = 0;
+                    continue;
+                }
+                if ( !HasVisibleArrayCapacity( entity ) )
+                {
+                    ReportVisibleListFull();
+                    entity->m_nNumLodChildrenRendered = 0;
+                    continue;
+                }
+                if ( modelInfo->m_nAlpha != 0xFF )
                     entity->m_bDistanceFade = true;
                 AddEntityToRenderList( entity, current->distance );
             }

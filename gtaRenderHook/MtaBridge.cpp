@@ -3,6 +3,7 @@
 #include "stdafx.h"
 #include <cstring>
 #include <d3dcompiler.h>
+#include <game_sa\CEntity.h>
 #include "MtaBridge.h"
 #include "MtaShaderBridge.h"
 #include "CDebug.h"
@@ -35,6 +36,7 @@ namespace
     constexpr UINT_PTR GTA_POST_CF_HOOK = 0x705099;
     constexpr UINT_PTR GTA_PREHUD_HOOK = 0x053EAD8;
     constexpr UINT_PTR GTA_RENDER_NONROAD_HOOK = 0x553260;
+    constexpr UINT_PTR GTA_ENTITY_RENDER_HOOK = 0x534310;
 
     template <typename T>
     void ReleaseInterface( T*& pInterface )
@@ -1518,6 +1520,9 @@ void CMtaBridge::ClearResolvedRuntime()
     m_ppPreHudHandler = nullptr;
     m_pfnEntityRenderPre = nullptr;
     m_pfnEntityRenderPost = nullptr;
+    m_multiBase = 0;
+    m_multiSize = 0;
+    m_bEntityRenderHookPresent = false;
     m_pCore = nullptr;
     m_pGame = nullptr;
     m_pGraphics = nullptr;
@@ -1614,6 +1619,31 @@ bool CMtaBridge::ResolveMtaRuntime()
         ClearResolvedRuntime();
         return false;
     }
+    m_multiBase = multiBase;
+    m_multiSize = multiSize;
+
+    // Presence only: hook present means the pre is alpha-override only, absent means it is the only notification.
+    {
+        // Re-derived on every resolve, so a stub replaced later cant leave the flag set on the old one.
+        uintptr_t entityStub = 0;
+        bool bEntityRenderHookPresent = false;
+        if ( DecodeRelJumpTarget( GTA_ENTITY_RENDER_HOOK, multiBase, multiSize, entityStub ) &&
+             IsReadableMemory( entityStub, 64 ) )
+        {
+            const auto *entityCode = reinterpret_cast<const unsigned char *>( entityStub );
+            // Require the non-road stub pair (pushad, push [esp+24h] call), so a foreign jump cant pose as MTA's hook.
+            for ( size_t i = 0; i + 6 <= 64; ++i )
+            {
+                if ( entityCode[i] == 0x60 && entityCode[i + 1] == 0xFF && entityCode[i + 2] == 0x74 &&
+                     entityCode[i + 3] == 0x24 && entityCode[i + 4] == 0x24 && entityCode[i + 5] == 0xE8 )
+                {
+                    bEntityRenderHookPresent = true;
+                    break;
+                }
+            }
+        }
+        m_bEntityRenderHookPresent = bEntityRenderHookPresent;
+    }
 
     // Helper: decode pushad + handler-slot check inside multiplayer_sa naked hook stubs.
     auto resolveHookHandlerSlot = [multiBase, multiSize]( UINT_PTR gtaAddr ) -> TMtaVoidHandler*
@@ -1690,7 +1720,8 @@ bool CMtaBridge::ResolveMtaRuntime()
                         found[foundCount++] = target;
                 }
             }
-            if ( foundCount == 2 && found[0] != found[1] )
+            if ( foundCount == 2 && found[0] != found[1] &&
+                 IsExecutableAddress( found[0] ) && IsExecutableAddress( found[1] ) )
             {
                 m_pfnEntityRenderPre = reinterpret_cast<TMtaEntityPreFn>( found[0] );
                 m_pfnEntityRenderPost = reinterpret_cast<TMtaEntityPostFn>( found[1] );
@@ -2133,11 +2164,14 @@ bool CMtaBridge::BeginMtaEntityRender( void* pEntity, bool& outEntered )
     if ( pEntity == nullptr || !m_bActive || m_pfnEntityRenderPre == nullptr || m_pfnEntityRenderPost == nullptr )
         return true;
 
-    HMODULE hMulti = GetMtaModule( "multiplayer_sa.dll", "multiplayer_sa_d.dll" );
-    uintptr_t multiBase = 0;
-    size_t multiSize = 0;
-    if ( !GetModuleSpan( hMulti, multiBase, multiSize ) ||
-         !IsAddressInSpan( reinterpret_cast<uintptr_t>( m_pfnEntityRenderPre ), multiBase, multiSize ) )
+    // A null RwObject cant draw and the pre logs 8645 for one, so skip it.
+    static_assert( offsetof( CEntity, m_pRwObject ) == 0x18,
+                   "CPlaceable is 0x18 bytes in this build, so the entity's RwObject sits immediately after it" );
+    if ( reinterpret_cast<CEntity*>( pEntity )->m_pRwObject == nullptr )
+        return false;
+
+    if ( m_multiSize == 0 ||
+         !IsAddressInSpan( reinterpret_cast<uintptr_t>( m_pfnEntityRenderPre ), m_multiBase, m_multiSize ) )
     {
         return true;
     }
@@ -2168,11 +2202,8 @@ void CMtaBridge::EndMtaEntityRender( void* pEntity )
     if ( pEntity == nullptr || !m_bActive || m_pfnEntityRenderPost == nullptr )
         return;
 
-    HMODULE hMulti = GetMtaModule( "multiplayer_sa.dll", "multiplayer_sa_d.dll" );
-    uintptr_t multiBase = 0;
-    size_t multiSize = 0;
-    if ( !GetModuleSpan( hMulti, multiBase, multiSize ) ||
-         !IsAddressInSpan( reinterpret_cast<uintptr_t>( m_pfnEntityRenderPost ), multiBase, multiSize ) )
+    if ( m_multiSize == 0 ||
+         !IsAddressInSpan( reinterpret_cast<uintptr_t>( m_pfnEntityRenderPost ), m_multiBase, m_multiSize ) )
     {
         return;
     }

@@ -98,7 +98,8 @@ enum class ELatchedNoteSlot : size_t
     Pipeline = 4,
     WaterGrid = 5,
     FrameModulation = 6,
-    Count = 7
+    VisibleCapacity = 7,
+    Count = 8
 };
 
 constexpr size_t LATCHED_NOTE_SLOT_COUNT = static_cast<size_t>( ELatchedNoteSlot::Count );

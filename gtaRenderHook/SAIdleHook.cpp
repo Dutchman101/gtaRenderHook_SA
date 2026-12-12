@@ -6,6 +6,7 @@
 #include "DeferredRenderer.h"
 #include "ShadowRenderer.h"
 #include "Renderer.h"
+#include "StreamingRH.h"
 #include "D3D1XStateManager.h"
 #include "D3D1XRenderBuffersManager.h"
 #include "VoxelOctreeRenderer.h"
@@ -623,6 +624,12 @@ private:
 
 static std::atomic<DWORD> g_dwFrameThread( 0 );
 
+bool CSAIdleHook::IsFrameThread()
+{
+    // The no-frame state is 0, and GetCurrentThreadId never returns 0.
+    return g_dwFrameThread.load( std::memory_order_acquire ) == GetCurrentThreadId();
+}
+
 // Recorded rather than reported, since CDebug is not thread safe; one atomic for both ids keeps the pairing.
 static std::atomic<unsigned long long> g_ullClaimRefusal( 0 );
 static std::atomic<unsigned long> g_ulClaimRefusals( 0 );
@@ -906,6 +913,8 @@ void CSAIdleHook::Idle( void *Data )
 
     // Held for the whole claimed frame, so a call arriving from inside it reads as the frame it is inside.
     SIdleDepthScope frame;
+    // The streaming thread only asks; the code write happens here, on the claimed frame.
+    CStreamingRH::ReassertStreamedObjectLimitsOnFrame();
     const bool bHookActive = gDebugSettings.GetToggleField( "UseIdleHook" );
     SFrameModeScope frameMode( bHookActive );
     SettingsHolder::Instance()->InitGUI();
@@ -1482,19 +1491,8 @@ void CSAIdleHook::RenderEffects()
     CSpecialFX::Render();
     //CVehicleRecording::Render();
     //CPointLights::RenderFogEffect(); // drawn by CLightManager in RenderOutput
-    {
-        // The first person vehicle draw sits outside the non-road entity path, so it opens its own scope for the
-        // player vehicle; without it per-vehicle paint, vinyls and wheels do not match the element in that view.
-        CMtaBridge* pFirstPersonBridge = CMtaBridge::GetActiveBridge();
-        void* pFirstPersonVehicle = FindPlayerVehicle( -1, false );
-        // The draw runs whatever Begin returns on this path, so the result is not tested; the scope is opened after the
-        // call so it carries whether the pair actually reached MTA.
-        bool bFirstPersonEntered = false;
-        if ( pFirstPersonBridge != nullptr )
-            pFirstPersonBridge->BeginMtaEntityRender( pFirstPersonVehicle, bFirstPersonEntered );
-        CMtaBridge::MtaEntityRenderScope firstPersonScope( pFirstPersonBridge, pFirstPersonVehicle, bFirstPersonEntered );
-        CRenderer::RenderFirstPersonVehicle();
-    }
+    // RenderFirstPersonVehicle reaches the path MTA hooks at 0x553260, so a scope here would run the pre twice.
+    CRenderer::RenderFirstPersonVehicle();
     //g_pRwCustomEngine->RenderStateSet(rwRENDERSTATEZTESTENABLE, 1); // already on: RenderInGame sets it before this pass
     //g_pRwCustomEngine->RenderStateSet(rwRENDERSTATEZWRITEENABLE, 1);
     //CVisibilityPlugins__RenderWeaponPedsForPC(); // drawn by CVisibilityPluginsRH in RenderDeferred

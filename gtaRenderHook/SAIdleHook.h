@@ -78,6 +78,8 @@ public:
         Patches game memory, used to inject RenderHook methods in game.
     */
     static void Patch();
+    // True for the thread inside a claimed idle frame; the streaming hook picks its walking thread with it.
+    static bool IsFrameThread();
     /*!
         Idle method, responsible for everything in game from rendering to gameplay update
     */

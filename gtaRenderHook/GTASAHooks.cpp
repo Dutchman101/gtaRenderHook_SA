@@ -232,7 +232,14 @@ bool CGTASAHooks::AddLightNoSpot( char type, CVector pos, CVector dir, float rad
 void __fastcall  CGTASAHooks::AddSpotLight( CVehicle* vehicle, void *Unknown, int a, CMatrix* matrix, bool isRight )
 {
     CLight light{};
+    if ( vehicle == nullptr || matrix == nullptr )
+        return;
     CVehicleModelInfo* vehicleMI = reinterpret_cast<CVehicleModelInfo*>( CModelInfo::ms_modelInfoPtrs[vehicle->m_nModelIndex] );
+    // No dummy table without model info and struct, and the table is the only bound on a.
+    if ( vehicleMI == nullptr || vehicleMI->m_pVehicleStruct == nullptr )
+        return;
+    if ( a < 0 || a >= static_cast<int>( sizeof( vehicleMI->m_pVehicleStruct->m_avDummyPos ) / sizeof( CVector ) ) )
+        return;
     CVector* headlightPos = &vehicleMI->m_pVehicleStruct->m_avDummyPos[a];//reinterpret_cast<CVector*>( reinterpret_cast<UINT>(vehicleMI) + 0x5C);
                                                                           //RwMatrix m = matrix->;
     light.m_vPos = {

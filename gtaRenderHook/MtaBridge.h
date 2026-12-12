@@ -1,4 +1,6 @@
 #pragma once
+#include <cstddef>
+#include <cstdint>
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -37,6 +39,9 @@ public:
     void Shutdown();
 
     bool IsActive() const { return m_bActive; }
+
+    // True when MTA's CEntity::Render stub is present; the render paths then rely on it for the handler notification.
+    bool HasEntityRenderHook() const { return m_bEntityRenderHookPresent; }
 
     // False while the device window cannot consume a frame: minimised, destroyed, or collapsed to no client area. A
     // windowed Direct3D 9 present has nowhere to go in that state, so the call stalls and the frame never returns.
@@ -84,8 +89,7 @@ public:
     // Runs Post-Tonemap MTA in-game stages (PreFX, PostColorFilter, PreHUD) with color and [0,1] depth.
     bool RunInGameMtaPasses( RwRaster* pColorFramebuffer, RwRaster* pDepthBuffer );
 
-    // Opens and closes MTA's entity render scope, which binds the world textures applied to that element. The open
-    // reports whether MTA allowed the draw and, separately, whether the pair was entered at all.
+    // Binds world textures for an entity draw; outEntered says a matching post is owed. A null RwObject is refused (8645).
     bool BeginMtaEntityRender( void* pEntity, bool& outEntered );
     void EndMtaEntityRender( void* pEntity );
 
@@ -238,6 +242,13 @@ private:
     TMtaVoidHandler*          m_ppPreHudHandler = nullptr;
     TMtaEntityPreFn           m_pfnEntityRenderPre = nullptr;
     TMtaEntityPostFn          m_pfnEntityRenderPost = nullptr;
+
+    // multiplayer_sa span from ResolveMtaRuntime, kept so per-entity entry and exit dont walk module headers.
+    uintptr_t                 m_multiBase = 0;
+    size_t                    m_multiSize = 0;
+    // Set when the 0x534310 stub resolves; presence only, it chooses whether the non-road pre still has to notify.
+    bool                      m_bEntityRenderHookPresent = false;
+
     void*                     m_pCore = nullptr;
     void*                     m_pGame = nullptr;
     void*                     m_pGraphics = nullptr;

@@ -22,6 +22,9 @@ void CVisibilityPluginsRH::RenderWeaponPedsNoMuzzleFlash()
 
 void CVisibilityPluginsRH::RenderWeaponsForPed( CPed * pedWithWeapon )
 {
+    if ( pedWithWeapon == nullptr || pedWithWeapon->m_pRwObject == nullptr )
+        return;
+
     // The weapon clump is drawn here instead of through CPed::RenderWeapon, so this path opens its own entity
     // scope; without it a shader applied to the ped never matches the weapon it holds.
     CMtaBridge* pMtaBridge = CMtaBridge::GetActiveBridge();

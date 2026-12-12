@@ -2,7 +2,23 @@
 // PVS-Studio Static Code Analyzer for C, C++ and C#: http://www.viva64.com
 #include "stdafx.h"
 #include "StreamingRH.h"
+#include "SAIdleHook.h"
 #include <game_sa\CStreaming.h>
+#include <game_sa\CModelInfo.h>
+
+namespace
+{
+    // Streaming thread sets it, frame thread reads it.
+    std::atomic<bool> g_bStreamedObjectListFull{ false };
+    // AddEntity sets it every 64th call; the frame path exchanges it, so only the frame writes the operands.
+    std::atomic<bool> g_bStreamedLimitReassertPending{ false };
+
+    // DeleteRwObject reads the model info with no null test; the accessor is a bare subscript, so no cap fits adjusters.
+    bool IsModelInfoUsable( CEntity *pEntity )
+    {
+        return pEntity != nullptr && CModelInfo::GetModelInfo( pEntity->m_nModelIndex ) != nullptr;
+    }
+}
 
 // CStreaming::Init2 reads both streamed rw object limits from its own instruction stream. The push at 0x5B8E54 sizes the
 // allocation and the mov ecx at 0x5B8EAF feeds the init loop, whose operand is a byte extent, not a link count: each pass
@@ -54,18 +70,35 @@ void CStreamingRH::Patch()
 // Hope pluginsdk will include this method soon, starting to hate these definitions after having such convinient sdk
 #define rw_objlink_Add(a,b) ((CLink<CEntity*> * (__thiscall*)(CLinkList<CEntity*> *, CEntity **))0x408230)(a,b)
 
+bool CStreamingRH::IsStreamedObjectListFull()
+{
+    return g_bStreamedObjectListFull.load( std::memory_order_acquire );
+}
+
+void CStreamingRH::RequestStreamedObjectLimitReassert()
+{
+    g_bStreamedLimitReassertPending.store( true, std::memory_order_release );
+}
+
+void CStreamingRH::ReassertStreamedObjectLimitsOnFrame()
+{
+    if ( g_bStreamedLimitReassertPending.exchange( false, std::memory_order_acq_rel ) )
+        RaiseStreamedObjectLimits( false );
+}
+
 CLink<CEntity*>* CStreamingRH::AddEntity( CEntity * pEntity )
 {
+    if ( pEntity == nullptr )
+        return nullptr;
+
     CLink<CEntity*> *result = nullptr;
     CLink<CEntity*> *currLink;
 
-    // Raised here as well as from the hook over CStreaming::Init2, because a host that replaces or bypasses streaming init
-    // never reaches that call, so whichever module wrote the two operands last would win. Sampled, because each raise asks
-    // the system about two addresses and a busy streaming frame reaches this many times. Nothing is written unless lowered.
+    // RaiseIntLimit writes code bytes, so this thread stores a request and the frame drain writes; sampled to keep it rare.
     constexpr unsigned long REASSERT_EVERY_CALLS = 64;
     static std::atomic<unsigned long> s_ulAddEntityCalls{ 0 };
     if ( ( s_ulAddEntityCalls.fetch_add( 1, std::memory_order_relaxed ) % REASSERT_EVERY_CALLS ) == 0 )
-        RaiseStreamedObjectLimits( false );
+        RequestStreamedObjectLimitReassert();
 
     eEntityType entityType = (eEntityType)pEntity->m_nType;
     // Peds and vehicles are streamed differently, ignore them
@@ -74,7 +107,10 @@ CLink<CEntity*>* CStreamingRH::AddEntity( CEntity * pEntity )
     {
         result = rw_objlink_Add( &CStreaming::ms_rwObjectInstances, &pEntity );
 
-        if ( result == nullptr ) // if we fail to add link than something has happend
+        if ( result != nullptr )
+            g_bStreamedObjectListFull.store( false, std::memory_order_release );
+
+        if ( result == nullptr )
         {
             // Held rather than reported, because a report from the streaming thread waits on the logger's mutex across a
             // file write; the frame path delivers it. Counted rather than raised once ever, because a note fired once per
@@ -87,35 +123,46 @@ CLink<CEntity*>* CStreamingRH::AddEntity( CEntity * pEntity )
             {
                 char note[LATCHED_NOTE_TEXT_LENGTH];
                 _snprintf_s( note, sizeof( note ), _TRUNCATE,
-                             "is full for event %lu of this run, so this plugin's hook is deleting rw objects for "
-                             "entities that are still in the world: those entities keep their collision and their "
-                             "position and stop drawing. Reported on the first event and then once every %lu, and "
-                             "whether this plugin could raise the list to the size it asks for is reported at load",
+                             "is full for event %lu of this run, so this plugin's hook leaves the new entity intact rather "
+                             "than deleting a live entity's rw object on a thread that cannot safely walk the list; only "
+                             "a claimed frame thread evicts one, and only when an eligible one exists. Reported on the "
+                             "first event and then once every %lu, and whether this plugin could raise the list to the "
+                             "size it asks for is reported at load",
                              ulListFullEvents, LIST_FULL_REPORT_INTERVAL );
                 // Own slot, so the verdict is not acted on: a refusal means an earlier note of its own is still
                 // waiting, and that one describes the same condition at a lower event count.
                 (void)LatchPatchNote( ELatchedNoteSlot::Streaming, "Streaming: rw object instance list", note );
             }
+            g_bStreamedObjectListFull.store( true, std::memory_order_release );
+
+            // No cross-thread lock, and the frame thread unlinks here, so only the frame thread walks it.
+            if ( !CSAIdleHook::IsFrameThread() )
+                return nullptr;
+
             currLink = CStreaming::ms_rwObjectInstances.usedListTail.prev;
 
-            // traverse the list from last link to head 
             while ( currLink != &CStreaming::ms_rwObjectInstances.usedListHead )
             {
-                // if we found some entity that can be deleted - remove it's rwobject
                 // The null test comes first because the link's entity is written by the game: reading it at a near null
                 // address would happen only when the list is already full, which is the worst moment to lose.
                 if ( currLink->data != nullptr && !currLink->data->m_bStreamingDontDelete &&
-                     !currLink->data->m_bImBeingRendered )
+                     !currLink->data->m_bImBeingRendered && currLink->data->m_pRwObject )
                 {
-                    if ( currLink->data->m_pRwObject )
-                        currLink->data->DeleteRwObject();
-                    return nullptr;// rw_objlink_Add(&CStreaming::ms_rwObjectInstances, &pEntity);
+                    if ( !IsModelInfoUsable( currLink->data ) )
+                    {
+                        currLink = currLink->prev;
+                        continue;
+                    }
+                    currLink->data->DeleteRwObject();
+                    // The removed entity freed a link, so retry.
+                    result = rw_objlink_Add( &CStreaming::ms_rwObjectInstances, &pEntity );
+                    if ( result != nullptr )
+                        g_bStreamedObjectListFull.store( false, std::memory_order_release );
+                    return result;
                 }
                 currLink = currLink->prev;
             }
-            // if list is full, than we remove rwobject of entity we try to add to it
-            if ( pEntity->m_pRwObject )
-                pEntity->DeleteRwObject();
+            // Nothing to evict, so the incoming entity stays intact; deleting it only adds another null RwObject.
             return nullptr;
         }
     }
