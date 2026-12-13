@@ -148,9 +148,10 @@ private:
     bool CreateD3D9Device();
     bool CreateTargets();
     bool CreateDepthUploadTargets();
+    bool CreateCompositeTargets( const D3D11_TEXTURE2D_DESC& backDesc );
     bool AcquireBackBuffer();
-    bool CreateReadbackTarget();
     bool CreateSharedTarget();
+    bool CreateReadbackTarget();
     bool ResetD3D9();
     bool RecoverDevice();
     bool ResolveMtaRuntime();
@@ -168,8 +169,7 @@ private:
         FRAME_COPY_MAP_FAILED = 1u << 0,
         FRAME_COPY_LOCK_FAILED = 1u << 1,
         FRAME_COPY_PITCH_TOO_NARROW = 1u << 2,
-        FRAME_COPY_TARGET_MISSING = 1u << 3,
-        FRAME_COPY_SOURCE_PITCH_TOO_NARROW = 1u << 4
+        FRAME_COPY_TARGET_MISSING = 1u << 3
     };
 
     void NoteRequestedVSync( bool bVSync );
@@ -180,7 +180,7 @@ private:
     // presented without drawing is decided.
     EMtaCompositeOutcome DrawAndPresent();
     void ReleaseTargets();
-    void ReleaseDepthTargets();
+    void ReleaseDepthAndCompositeTargets();
     // Every report-once flag in 1 list, so a device loss or target rebuild re-arms the whole diagnostic set as a group.
     void ResetReportFlags();
 
@@ -192,7 +192,7 @@ private:
     ID3D11Texture2D*          m_pBackBuffer = nullptr;
     // System memory copy of the frame, used by the copy route.
     ID3D11Texture2D*          m_pStaging = nullptr;
-    // The frame as the 9 side opens it, with no system memory in between. Held only while the shared route is live.
+    // Texture whose memory is also opened on the 9 device, used by the shared surface route.
     ID3D11Texture2D*          m_pShared = nullptr;
 
     // DX11 -> D3D9 depth conversion pipeline (1.0 - reversedZ -> [0,1] standard-Z).
@@ -207,13 +207,18 @@ private:
     ID3D11DepthStencilState*  m_pNoDepthState11 = nullptr;
     ID3D11RasterizerState*    m_pNoCullState11 = nullptr;
 
+    // D3D9 -> DX11 composite staging texture matching the swap-chain backbuffer. The format agreement the reuse test
+    // depends on is read from the texture descriptor at that test, so there is no second record of it here: a member
+    // named for the same fact would be maintained as though it decided the reuse, while the descriptor is what does.
+    ID3D11Texture2D*          m_pCompositeTex11 = nullptr;
+
     IDirect3D9*               m_pD3D9 = nullptr;
     IDirect3DDevice9*         m_pDevice9 = nullptr;
     IDirect3DTexture9*        m_pTexture9 = nullptr;
     IDirect3DTexture9*        m_pDepthUploadTex9 = nullptr;
     // Pool the depth upload texture was built in. It picks the lock flags, since a managed one rejects a discard lock.
     bool                      m_bDepthUploadDynamic = false;
-    // Same rule as the depth upload texture: true when made dynamic, the only pool whose lock may discard.
+    // Same lock-flag rule as the depth upload target. Not always managed: an extended device refuses to create one.
     bool                      m_bFrameTextureDynamic = false;
     IDirect3DSurface9*        m_pReadbackSurf9 = nullptr;
     IDirect3DSurface9*        m_pDefaultDSV9 = nullptr;
@@ -269,6 +274,7 @@ private:
     D3DFORMAT             m_TextureFormat = D3DFMT_UNKNOWN;
 
     bool                  m_bActive = false;
+    bool                  m_bShared = false;
     bool                  m_bDeviceLost = false;
     // Recorded once per lost episode: the first healthy cooperative-level check ends the streak.
     bool                  m_bPassSequenceDeviceLostReported = false;
@@ -276,8 +282,6 @@ private:
     bool                  m_bTextureHasFrame = false;
     // Set when the copy has to swap red and blue, R8G8B8A8 frame into an A8R8G8B8 texture.
     bool                  m_bSwizzle = false;
-    // Set when the frame reaches the 9 side through a shared handle rather than through the readback copy.
-    bool                  m_bShared = false;
     // The interval is taken only when the device is created and when it is reset, and a reset is performed only for a
     // device that has been lost. It starts false because a composite that succeeds returns to the caller before the
     // engine presents its own chain, so this device's present is the only one on that frame and its interval is the
@@ -326,10 +330,6 @@ private:
     // Set once a device reset succeeded and the target rebuild that follows it failed. Cleared by the next rebuild that
     // succeeds, so a rebuild that keeps failing is one line and a later one is still told.
     bool                  m_bTargetRebuildReported = false;
-    // The frame route last named: -1 before the first successful target build, 0 for system memory, 1 for a share. Held
-    // across ReleaseTargets and a device recovery, so the line is emitted when the route is first known and again only
-    // when a rebuild lands on a different one, which a reset for a larger size can do out of video memory.
-    int                   m_iFrameRouteReported = -1;
     // Set once the in-game pass sequence was skipped because the window cannot consume a frame. Cleared by the next
     // sequence that runs, so a window left minimised is one line and a later refusal is still told.
     bool                  m_bWindowGateSkippedReported = false;
