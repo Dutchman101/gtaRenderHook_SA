@@ -297,7 +297,9 @@ bool CMtaBridge::Init( ID3D11Device* pDevice, ID3D11DeviceContext* pContext, IDX
     ResolveMtaRuntime();
     // Closed again, since holding a chain buffer stops the engine resizing the chain.
     ReleaseInterface( m_pBackBuffer );
-    g_pDebug->printMsg( m_bShared ? "MTA bridge: presenting through Direct3D 9, shared surface" : "MTA bridge: presenting through Direct3D 9, frame copy", 1 );
+    g_pDebug->printMsg( m_bShared ? "MTA bridge: presenting through Direct3D 9, shared surface"
+                                  : "MTA bridge: presenting through Direct3D 9, frame copy",
+                        1 );
 
     // What the window and the device look like at the moment the frame is handed over. Everything that decides whether a
     // presented frame reaches the screen is only true here: the handle the bridge holds, whether that window is still the
@@ -336,7 +338,7 @@ void CMtaBridge::Shutdown()
     ClearResolvedRuntime();
     CMtaShaderBridge::Instance().Shutdown();
     ReleaseTargets();
-    ReleaseDepthAndCompositeTargets();
+    ReleaseDepthTargets();
 
     ReleaseInterface( m_pDepthUploadPS9 );
     ReleaseInterface( m_pPointSampler11 );
@@ -360,7 +362,6 @@ void CMtaBridge::Shutdown()
     m_TextureFormat = D3DFMT_UNKNOWN;
     m_DepthUploadFormat9 = D3DFMT_UNKNOWN;
     m_bActive = false;
-    m_bShared = false;
     m_bDeviceLost = false;
     m_bSwizzle = false;
     // Reset to the value the next create needs rather than to the one the last session ended on, so neither an interval
@@ -394,6 +395,7 @@ void CMtaBridge::Shutdown()
     m_bDepthAttachRefusedReported = false;
     m_bFrameClearReported = false;
     m_bPresentRefusedReported = false;
+    m_iFrameRouteReported = -1;
 }
 
 // Resolved once and kept for the life of the process, so the verdict and its record come from the same probe. The answer
@@ -438,8 +440,8 @@ bool CMtaBridge::IsManagedHost()
 
 bool CMtaBridge::CreateD3D9Device()
 {
-    // The single-create constraint further down is enforced here as well as stated there, because the only thing that
-    // kept it single was this function having one caller. Init clears both members, so a second Init opens a fresh pair.
+    // One factory and one device per bridge: Init clears both members, so a second Init opens a fresh pair and this
+    // refuses only a second open inside one session. The fallback create below re-enters this same factory.
     if ( m_pD3D9 != nullptr || m_pDevice9 != nullptr )
     {
         g_pDebug->printError( "MTA bridge: the Direct3D 9 device was asked to open twice on one bridge, so the second "
@@ -496,7 +498,7 @@ bool CMtaBridge::CreateD3D9Device()
     }
 
     // Hardware vertex processing lets MTA effects run VS 2.0/3.0 shaders, and the FPU flag keeps the x87 state they
-    // expect. A single create, no retry and no fallback: MTA's wrapper handles just the first call on this factory.
+    // expect. A second create is possible below, but it runs only after the first device was given up.
     DWORD dwBehaviorFlags = D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_FPU_PRESERVE;
     D3DCAPS9 caps{};
     if ( SUCCEEDED( m_pD3D9->GetDeviceCaps( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, &caps ) ) &&
@@ -505,56 +507,81 @@ bool CMtaBridge::CreateD3D9Device()
         dwBehaviorFlags = D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_FPU_PRESERVE;
     }
 
-    // The shared target needs memory openable on the 11 side, which a plain-create device cant provide, so the
-    // extended interface goes first. Only the factory MTA handed over is accepted, else the device escapes its hooks.
-    IDirect3D9Ex* pFactoryEx = nullptr;
-    bool bExRoute = false;
-    if ( SUCCEEDED( m_pD3D9->QueryInterface( __uuidof( IDirect3D9Ex ), reinterpret_cast<void**>( &pFactoryEx ) ) ) &&
-         pFactoryEx != nullptr )
-    {
-        bExRoute = static_cast<IDirect3D9*>( pFactoryEx ) == m_pD3D9;
-        if ( !bExRoute )
-            ReleaseInterface( pFactoryEx );
-    }
+    // The shared route needs an extended device, and only the extended factory hands one out, so that is asked for
+    // first. The plain create stays behind it as the route every other case falls back to.
+    IDirect3D9Ex* pFactory9Ex = nullptr;
+    // Same object or not at all: a forwarded interface would hand out a device MTA never saw, and the interface pass
+    // would then run against a device of its own.
+    const bool bQueried =
+        SUCCEEDED( m_pD3D9->QueryInterface( __uuidof( IDirect3D9Ex ), reinterpret_cast<void**>( &pFactory9Ex ) ) ) &&
+        pFactory9Ex != nullptr;
+    const bool bFactoryExtended = bQueried && static_cast<IDirect3D9*>( pFactory9Ex ) == m_pD3D9;
+    if ( !bFactoryExtended )
+        ReleaseInterface( pFactory9Ex );
 
     HRESULT hr = E_FAIL;
-    if ( bExRoute )
+    bool bDeviceExtended = false;
+    bool bManagedCarried = false;
+    if ( bFactoryExtended )
     {
-        IDirect3DDevice9Ex* pDeviceEx = nullptr;
-        hr = pFactoryEx->CreateDeviceEx( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, m_hWnd, dwBehaviorFlags, &parameters, nullptr, &pDeviceEx );
-        if ( SUCCEEDED( hr ) && pDeviceEx != nullptr )
+        IDirect3DDevice9Ex* pDevice9Ex = nullptr;
+        hr = pFactory9Ex->CreateDeviceEx( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, m_hWnd, dwBehaviorFlags, &parameters,
+                                          nullptr, &pDevice9Ex );
+        ReleaseInterface( pFactory9Ex );
+        if ( SUCCEEDED( hr ) && pDevice9Ex != nullptr )
         {
-            m_pDevice9 = pDeviceEx;
+            m_pDevice9 = pDevice9Ex;
+            bDeviceExtended = true;
+
+            // The game asks for the managed pool, so the capability this device is kept for is measured, not assumed.
+            // 4x4 and released at once: the pool is on trial, not the format or the size.
+            IDirect3DTexture9* pProbe = nullptr;
+            bManagedCarried =
+                SUCCEEDED( m_pDevice9->CreateTexture( 4, 4, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &pProbe, nullptr ) ) &&
+                pProbe != nullptr;
+            ReleaseInterface( pProbe );
+            if ( !bManagedCarried )
+            {
+                // Dropped rather than kept: this device would leave the game's textures uncreated, so the plain create runs.
+                ReleaseInterface( m_pDevice9 );
+            }
         }
         else
         {
-            ReleaseInterface( pDeviceEx );
+            ReleaseInterface( pDevice9Ex );
         }
-        ReleaseInterface( pFactoryEx );
     }
-    else
-    {
-        hr = m_pD3D9->CreateDevice( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, m_hWnd,
-                                   dwBehaviorFlags, &parameters, &m_pDevice9 );
-    }
+
+    if ( m_pDevice9 == nullptr )
+        hr = m_pD3D9->CreateDevice( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, m_hWnd, dwBehaviorFlags, &parameters,
+                                    &m_pDevice9 );
 
     if ( FAILED( hr ) || m_pDevice9 == nullptr )
     {
         // A failed create can still store a device, so it is released rather than dropped.
         ReleaseInterface( m_pDevice9 );
         char message[160];
-        snprintf( message, sizeof( message ), "MTA bridge: the Direct3D 9 device could not be created%s (%08x)",
-                  bExRoute ? " through the extended interface" : "", static_cast<unsigned int>( hr ) );
+        snprintf( message, sizeof( message ), "MTA bridge: the Direct3D 9 device could not be created (%08x)",
+                  static_cast<unsigned int>( hr ) );
         g_pDebug->printError( message );
         return false;
     }
 
-    g_pDebug->printRecord( bExRoute ? "MTA bridge: the Direct3D 9 device came from the extended interface, so the shared "
-                                      "frame target can be attempted"
-                                    : "MTA bridge: no extended interface answered on the factory MTA handed over, so the "
-                                      "device came from the plain create and the frame is copied through system memory" );
-
-    // Sharing is decided by trying it in CreateTargets, since the Ex factory id can refuse and a refusal would read as unavailable.
+    // Named per route rather than as one line, because which device answered decides whether the frame can be shared.
+    // This line states only what the device create established. Whether the share opens is settled in CreateTargets
+    // below it, which names the route that actually runs, because the share refuses itself silently after here.
+    char message[224];
+    if ( bManagedCarried )
+        snprintf( message, sizeof( message ), "MTA bridge: the Direct3D 9 device came from the extended interface and "
+                                              "carries managed textures, so the frame can be shared with the 11 side" );
+    else
+        snprintf( message, sizeof( message ),
+                  "MTA bridge: the Direct3D 9 device came from the plain create, so no managed-texture capability was "
+                  "measured on it (%s)",
+                  bDeviceExtended ? "the extended device refused a managed texture"
+                                  : ( bFactoryExtended ? "the extended interface created no device"
+                                                       : "the factory offered no extended interface of its own" ) );
+    g_pDebug->printRecord( message );
     return true;
 }
 
@@ -596,7 +623,8 @@ bool CMtaBridge::CreateTargets()
     if ( m_pDefaultDSV9 != nullptr )
         m_pDevice9->Clear( 0, nullptr, D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, 0, 1.0f, 0 );
 
-    // Shared first, it moves nothing through system memory, and the create inside is the only reliable answer about sharing.
+    // Shared first, because it is the route with no system memory in it. It refuses itself when the device or the format
+    // cant carry it, so the readback only runs when sharing is impossible.
     m_bShared = CreateSharedTarget();
     const bool bCreated = m_bShared ? true : CreateReadbackTarget();
 
@@ -608,6 +636,19 @@ bool CMtaBridge::CreateTargets()
     {
         m_uiSurfaceWidth = m_uiSourceWidth;
         m_uiSurfaceHeight = m_uiSourceHeight;
+    }
+
+    // Which frame route is really running is decided here rather than at the device create: the share refuses itself at
+    // eight points after that create without a word, so the create-time line can only say the frame can be shared. Named
+    // when the route is first known and again only when a rebuild lands on a different one, because a reset for a larger
+    // size can lose the share to video memory while the device object itself is unchanged.
+    const int iFrameRoute = m_bShared ? 1 : 0;
+    if ( bCreated && iFrameRoute != m_iFrameRouteReported )
+    {
+        m_iFrameRouteReported = iFrameRoute;
+        g_pDebug->printRecord( m_bShared ? "MTA bridge: the frame is shared with the 11 side, so the copy stays on the card"
+                                         : "MTA bridge: the frame is copied through system memory, because the share was "
+                                           "refused" );
     }
     return bCreated;
 }
@@ -656,45 +697,65 @@ bool CMtaBridge::AcquireBackBuffer()
 
 bool CMtaBridge::CreateSharedTarget()
 {
-    D3D11_TEXTURE2D_DESC sourceDescription{};
-    m_pBackBuffer->GetDesc( &sourceDescription );
+    if ( m_pBackBuffer == nullptr || m_pDevice9 == nullptr )
+        return false;
 
-    // A shared handle opens the same memory on both sides, so the two formats have to describe the same byte order.
-    // BGRA8 pairs with A8R8G8B8 and RGBA8 with A8B8G8R8, and the sRGB spellings carry the same layout as their linear
-    // counterparts. Anything else takes the readback route.
-    DXGI_FORMAT sharedFormat = DXGI_FORMAT_UNKNOWN;
+    // A share is a 9Ex feature. A plain device answers no here and the readback takes over. The interface has to belong
+    // to the device the factory handed out, the same test the factory above makes: a forwarded one is not this device.
+    IDirect3DDevice9Ex* pDevice9Ex = nullptr;
+    const bool bDeviceExtended =
+        SUCCEEDED( m_pDevice9->QueryInterface( __uuidof( IDirect3DDevice9Ex ), reinterpret_cast<void**>( &pDevice9Ex ) ) ) &&
+        pDevice9Ex != nullptr && static_cast<IDirect3DDevice9*>( pDevice9Ex ) == m_pDevice9;
+    ReleaseInterface( pDevice9Ex );
+    if ( !bDeviceExtended )
+        return false;
+
+    // The interface code allocates managed textures on this device, and an extended one may refuse them. Measured here
+    // as well as at the create, because this is where the share is decided and either create can reach it.
+    IDirect3DTexture9* pProbe = nullptr;
+    const bool bManagedCarried =
+        SUCCEEDED( m_pDevice9->CreateTexture( 4, 4, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &pProbe, nullptr ) ) &&
+        pProbe != nullptr;
+    ReleaseInterface( pProbe );
+    if ( !bManagedCarried )
+        return false;
+
+    // The 9 side must be able to open the format the 11 side rendered into, so only the pairings the two agree on are
+    // carried and everything else declines to the readback.
+    D3D11_TEXTURE2D_DESC frameDescription{};
+    m_pBackBuffer->GetDesc( &frameDescription );
+
     D3DFORMAT textureFormat9 = D3DFMT_UNKNOWN;
-    switch ( sourceDescription.Format )
+    switch ( frameDescription.Format )
     {
         case DXGI_FORMAT_B8G8R8A8_UNORM:
         case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-            sharedFormat = sourceDescription.Format;
             textureFormat9 = D3DFMT_A8R8G8B8;
             break;
         case DXGI_FORMAT_R8G8B8A8_UNORM:
         case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-            sharedFormat = sourceDescription.Format;
             textureFormat9 = D3DFMT_A8B8G8R8;
             break;
         default:
             return false;
     }
 
-    if ( FAILED( m_pD3D9->CheckDeviceFormat( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, 0, D3DRTYPE_TEXTURE, textureFormat9 ) ) )
+    if ( FAILED( m_pD3D9->CheckDeviceFormat( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, 0, D3DRTYPE_TEXTURE,
+                                             textureFormat9 ) ) )
         return false;
 
+    // No CPU access and no staging: this texture is only ever the 11 side's render target and the 9 side's source.
     D3D11_TEXTURE2D_DESC sharedDescription{};
-    sharedDescription.Width = m_uiSourceWidth;
-    sharedDescription.Height = m_uiSourceHeight;
+    sharedDescription.Width = frameDescription.Width;
+    sharedDescription.Height = frameDescription.Height;
     sharedDescription.MipLevels = 1;
     sharedDescription.ArraySize = 1;
-    sharedDescription.Format = sharedFormat;
+    sharedDescription.Format = frameDescription.Format;
     sharedDescription.SampleDesc.Count = 1;
     sharedDescription.SampleDesc.Quality = 0;
     sharedDescription.Usage = D3D11_USAGE_DEFAULT;
     sharedDescription.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     sharedDescription.CPUAccessFlags = 0;
-    // Only 2D textures with a single mip level can be shared, and the plain flag publishes the handle.
     sharedDescription.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
 
     if ( FAILED( m_pDevice->CreateTexture2D( &sharedDescription, nullptr, &m_pShared ) ) || m_pShared == nullptr )
@@ -704,25 +765,20 @@ bool CMtaBridge::CreateSharedTarget()
     }
 
     IDXGIResource* pResource = nullptr;
-    if ( FAILED( m_pShared->QueryInterface( __uuidof( IDXGIResource ), reinterpret_cast<void**>( &pResource ) ) ) || pResource == nullptr )
-    {
-        // Cleared here too, so no exit leaves it set. Nothing else owns the pointer.
-        ReleaseInterface( pResource );
-        ReleaseInterface( m_pShared );
-        return false;
-    }
-
     HANDLE hShared = nullptr;
-    const HRESULT hrHandle = pResource->GetSharedHandle( &hShared );
-    pResource->Release();
-    if ( FAILED( hrHandle ) || hShared == nullptr )
+    const bool bHandleRead =
+        SUCCEEDED( m_pShared->QueryInterface( __uuidof( IDXGIResource ), reinterpret_cast<void**>( &pResource ) ) ) &&
+        pResource != nullptr && SUCCEEDED( pResource->GetSharedHandle( &hShared ) ) && hShared != nullptr;
+    ReleaseInterface( pResource );
+    if ( !bHandleRead )
     {
         ReleaseInterface( m_pShared );
         return false;
     }
 
-    // The 9 side opens the same memory, so the draw reads what the copy wrote. Only ever sampled, so no target usage.
-    if ( FAILED( m_pDevice9->CreateTexture( m_uiSourceWidth, m_uiSourceHeight, 1, 0, textureFormat9, D3DPOOL_DEFAULT, &m_pTexture9, &hShared ) ) ||
+    // Usage 0, not dynamic: the 9 side only samples this, so no lock is ever asked of it and the pool stays default.
+    if ( FAILED( m_pDevice9->CreateTexture( frameDescription.Width, frameDescription.Height, 1, 0, textureFormat9,
+                                            D3DPOOL_DEFAULT, &m_pTexture9, &hShared ) ) ||
          m_pTexture9 == nullptr )
     {
         ReleaseInterface( m_pTexture9 );
@@ -730,8 +786,10 @@ bool CMtaBridge::CreateSharedTarget()
         return false;
     }
 
+    // Neither flag is set by the copy, so both are set here: a share keeps the channels and never locks.
     m_TextureFormat = textureFormat9;
     m_bFrameTextureDynamic = false;
+    m_bSwizzle = false;
     return true;
 }
 
@@ -777,8 +835,7 @@ bool CMtaBridge::CreateReadbackTarget()
     const bool bTextureIsRedFirst = m_TextureFormat == D3DFMT_A8B8G8R8;
     m_bSwizzle = bFrameIsRedFirst != bTextureIsRedFirst;
 
-    // A managed lock hands back the system-memory copy Direct3D then sends to the card again, and an extended device
-    // refuses managed outright, so dynamic default-pool is asked for first with managed kept as the fallback.
+    // Dynamic first, managed only as fallback: a managed lock goes through system memory before the card sees it.
     const bool bDynamicCarried = SUCCEEDED( m_pD3D9->CheckDeviceFormat( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
                                                                         D3DUSAGE_DYNAMIC, D3DRTYPE_TEXTURE, m_TextureFormat ) );
     bool bDynamic = false;
@@ -1084,9 +1141,8 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::Composite( bool bVSync )
 
     // Force opaque alpha so ScreenSource and scene copies never carry zero alpha from unused backbuffer bits.
     NoteFlightStage( EFlightStage::BridgeFrameUpload );
-    // A copy that fails leaves the previous frame in the texture, which is deliberate: a frame that cannot be read back
-    // is better presented stale than dropped. What is not deliberate is that this looked the same one frame later as one
-    // minute later, so the failure counter below turns a handle that stopped changing into a line that says how long.
+    // The flag tracks what the texture holds: cleared on a discard grant, set only once a whole frame is written, so the
+    // gate below falls through only while an old frame is genuinely still there.
     if ( !UploadBackBufferToTexture9( true ) && !m_bTextureHasFrame )
     {
         ReleaseInterface( m_pBackBuffer );
@@ -1101,16 +1157,14 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::Composite( bool bVSync )
 
 void CMtaBridge::ReportFrameCopyFailure( unsigned int uiReason, const char* pReason )
 {
-    // The run of failures is counted whether or not this one is reported, because the count is what tells a reader how
-    // long the picture has been the same. A handle that stopped updating presents the previous frame by design, so
-    // without this the difference between a one frame hiccup and a minute of frozen output is nothing in the file.
+    // Counted on every failure, not only the reported ones, so the % 300 line below can say how long copies have been failing.
     ++m_ulConsecutiveFrameCopyFailures;
     if ( ( m_ulConsecutiveFrameCopyFailures % 300 ) == 0 )
     {
         char line[256];
         snprintf( line, sizeof( line ),
-                  "MTA bridge: %lu consecutive frames could not be copied, so the interface has presented the same "
-                  "picture for all of them",
+                  "MTA bridge: %lu consecutive frames could not be copied, so the interface texture has not been "
+                  "updated since the last one that could",
                   m_ulConsecutiveFrameCopyFailures );
         g_pDebug->printError( line );
         return;
@@ -1121,7 +1175,11 @@ void CMtaBridge::ReportFrameCopyFailure( unsigned int uiReason, const char* pRea
         return;
 
     m_uiFrameCopyFailuresReported |= uiReason;
-    g_pDebug->printError( string( "MTA bridge: " ) + pReason + ", presenting the previous frame instead" );
+    // The flag picks the sentence, not the reason: a whole old frame is still there to show.
+    g_pDebug->printError( string( "MTA bridge: " ) + pReason +
+                          ( m_bTextureHasFrame ? ", so the whole frame the texture already holds is not replaced"
+                                               : ", and no whole frame is left in the texture, so this frame goes to "
+                                                 "the chain instead" ) );
 }
 
 bool CMtaBridge::UploadReadback( bool forceOpaqueAlpha )
@@ -1142,22 +1200,34 @@ bool CMtaBridge::UploadReadback( bool forceOpaqueAlpha )
         return false;
     }
 
+    // Both sides were made at the frame size, so the walk is bounded by that, not the window.
+    const size_t rowBytes = static_cast<size_t>( m_uiSourceWidth ) * 4u;
+
+    // Checked before the lock, so an unfit row never pays for a lock it cannot use. Nothing here has touched the texture
+    // yet, so a refusal leaves it holding whatever the flag already describes.
+    if ( rowBytes > static_cast<size_t>( mapped.RowPitch ) )
+    {
+        m_pContext->Unmap( m_pStaging, 0 );
+        ReportFrameCopyFailure( FRAME_COPY_SOURCE_PITCH_TOO_NARROW,
+                                "the frame row is wider than the row pitch the copy target was mapped with" );
+        return false;
+    }
+
     bool bCopied = false;
     D3DLOCKED_RECT locked{};
     // Locked and unlocked exactly once, else a lock that succeeds with no bits would stay held and block every later lock.
-    // Every branch below writes each row in full, so the discard lock is safe: the driver need not wait for readers.
+    // Every branch writes the whole row and the tail a wider pitch leaves is never sampled, so a discard lock is safe.
     const HRESULT hrLock = m_pTexture9->LockRect( 0, &locked, nullptr, m_bFrameTextureDynamic ? D3DLOCK_DISCARD : 0 );
     const bool bLocked = SUCCEEDED( hrLock );
+    if ( bLocked && m_bFrameTextureDynamic )
+        m_bTextureHasFrame = false;
     if ( bLocked && locked.pBits != nullptr )
     {
         const unsigned char* pSource = static_cast<const unsigned char*>( mapped.pData );
         unsigned char* pDestination = static_cast<unsigned char*>( locked.pBits );
-        // Both sides were made at the frame size, so the walk is bounded by that, not the window.
-        const size_t rowBytes = static_cast<size_t>( m_uiSourceWidth ) * 4u;
 
-        // Every branch below writes a whole row, so it has to fit each pitch. The locked pitch is signed and is checked
-        // before widening, else it would become a huge row limit and a backwards offset. The source uses the mapped pitch.
-        if ( locked.Pitch > 0 && rowBytes <= static_cast<size_t>( locked.Pitch ) && rowBytes <= static_cast<size_t>( mapped.RowPitch ) )
+        // The locked pitch is signed and checked before widening, else it would read as a huge limit with a backwards offset.
+        if ( locked.Pitch > 0 && rowBytes <= static_cast<size_t>( locked.Pitch ) )
         {
             for ( unsigned int y = 0; y < m_uiSourceHeight; ++y )
             {
@@ -1203,8 +1273,9 @@ bool CMtaBridge::UploadReadback( bool forceOpaqueAlpha )
         }
         else
         {
-            // Names the condition, because either pitch can produce it.
-            ReportFrameCopyFailure( FRAME_COPY_PITCH_TOO_NARROW, "the frame row is wider than a row pitch" );
+            // Two shapes reach here: a pitch too narrow for the row, or a non-positive one the widen above refuses.
+            ReportFrameCopyFailure( FRAME_COPY_PITCH_TOO_NARROW,
+                                    "the interface texture locked with a pitch too narrow to hold a frame row" );
         }
     }
     else
@@ -1217,7 +1288,7 @@ bool CMtaBridge::UploadReadback( bool forceOpaqueAlpha )
 
     m_pContext->Unmap( m_pStaging, 0 );
 
-    // Reported above, and the caller presents the frame already in the texture.
+    // Reported above. False says this frame did not replace the texture: a failed lock leaves it as it was, a discard grant empties it.
     return bCopied;
 }
 
@@ -1258,8 +1329,7 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
     // The base depth surface goes on before the clear below runs. A clear that names the depth or stencil buffer fails
     // when the device has no depth buffer attached, and the buffer the interface passes test against has to hold the
     // clear depth rather than the depths of the frame before, so the clear cannot be asked for with the surface taken
-    // off the device. A device that holds no such surface, or refuses one, is not fatal: the colour is still cleared and
-    // the frame is still presented, so the reason is named once and the frame carries on.
+    // off the device. A missing or refused surface isnt fatal: the frame still draws and the reason logs once.
     bool bDepthAttached = false;
     if ( SUCCEEDED( hrBind ) )
     {
@@ -1268,10 +1338,10 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
         {
             m_bDepthAttachRefusedReported = true;
             g_pDebug->printError( m_pDefaultDSV9 == nullptr
-                                  ? "MTA bridge: the device held no base depth surface to attach, so the frame is cleared "
-                                    "without one and a draw that tests depth runs against what that buffer already held"
-                                  : "MTA bridge: the device refused the base depth surface, so the frame is cleared "
-                                    "without it and a draw that tests depth runs against what that buffer already held" );
+                                  ? "MTA bridge: the device held no base depth surface to attach, so no depth clear is "
+                                    "issued and a draw that tests depth runs against whatever the device still holds"
+                                  : "MTA bridge: the device refused the base depth surface, so no depth clear is "
+                                    "issued and a draw that tests depth runs against whatever the device still holds" );
         }
     }
 
@@ -1383,13 +1453,24 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
     m_pDevice9->SetSamplerState( 0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR );
     m_pDevice9->SetSamplerState( 0, D3DSAMP_MIPFILTER, D3DTEXF_NONE );
 
-    // Cleared after the scene opens and the scissor is off, else it would erase the frame and get clipped. The depth goes
-    // with it so a hardware-Z draw in the MTA passes tests against an empty buffer rather than last frame's, and that
-    // half of the clear is asked for only while the base depth surface is attached: a clear that names the depth or
-    // stencil buffer of a target with no depth buffer attached is refused outright, which would cost the whole frame.
+    // Only once depth is attached, since a clear naming depth fails without it. Depth only: the quad writes every colour
+    // pixel and the failed-draw path clears colour instead, so later draws test an empty buffer, not last frame.
     NoteFlightStage( EFlightStage::BridgeClear );
-    const DWORD clearFlags = bDepthAttached ? ( D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL ) : D3DCLEAR_TARGET;
-    const HRESULT hrClear = m_pDevice9->Clear( 0, nullptr, clearFlags, D3DCOLOR_XRGB( 0, 0, 0 ), 1.0f, 0 );
+    const DWORD clearFlags = bDepthAttached ? ( D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL ) : 0;
+    // Carried rather than restated, because the failure line reports this beside the result it belongs to: the retry
+    // below changes the flags, and a line naming the original pair would pair one call's result with another's flags.
+    DWORD dwClearFlagsUsed = clearFlags;
+    HRESULT hrClear = S_OK;
+    if ( clearFlags != 0 )
+    {
+        hrClear = m_pDevice9->Clear( 0, nullptr, clearFlags, D3DCOLOR_XRGB( 0, 0, 0 ), 1.0f, 0 );
+        // A depth surface with no stencil bits refuses the pair, and depth alone still draws this frame.
+        if ( FAILED( hrClear ) )
+        {
+            dwClearFlagsUsed = D3DCLEAR_ZBUFFER;
+            hrClear = m_pDevice9->Clear( 0, nullptr, dwClearFlagsUsed, D3DCOLOR_XRGB( 0, 0, 0 ), 1.0f, 0 );
+        }
+    }
     if ( FAILED( hrClear ) )
     {
         // The scene opened above is closed here too, so no arm leaves one open, and the depth buffer the interface code
@@ -1408,9 +1489,9 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
             m_bFrameClearReported = true;
             char line[224];
             snprintf( line, sizeof( line ),
-                      "MTA bridge: clearing the frame returned 0x%08lX with flags 0x%08lX and the cooperative level "
+                      "MTA bridge: clearing the frame depth returned 0x%08lX with flags 0x%08lX and the cooperative level "
                       "returned 0x%08lX, so the frame is left to the chain",
-                      static_cast<unsigned long>( hrClear ), static_cast<unsigned long>( clearFlags ),
+                      static_cast<unsigned long>( hrClear ), static_cast<unsigned long>( dwClearFlagsUsed ),
                       static_cast<unsigned long>( hrCooperativeClear ) );
             g_pDebug->printError( line );
         }
@@ -1458,25 +1539,28 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
     const HRESULT hrEndScene = pSceneDev9->EndScene();
     ReleaseInterface( pRawDevice9 );
 
-    // Both results are read, which the same bracket elsewhere in this file already does. A draw that failed leaves the
-    // clear colour in the back buffer, so the frame that leaves here carries no scene even though present succeeds over
-    // it, and the exit therefore has to say so rather than report a composited frame. A run of failures is one line:
-    // whatever makes this quad fail does not clear between frames, so the sentence is cleared again by the next frame
-    // that draws, which is what lets a later genuine failure report.
+    // Both results are read: a draw or EndScene that failed leaves the target undefined, since the swap effect discards it.
     const bool bSceneDrawn = SUCCEEDED( hrDrawQuad ) && SUCCEEDED( hrEndScene );
     if ( bSceneDrawn )
     {
         m_bSceneDrawFailedReported = false;
     }
-    else if ( !m_bSceneDrawFailedReported )
+    else
     {
-        m_bSceneDrawFailedReported = true;
-        char line[224];
-        snprintf( line, sizeof( line ),
-                  "MTA bridge: the scene quad returned 0x%08lX and EndScene returned 0x%08lX, so the frame carries the "
-                  "clear colour rather than the scene",
-                  static_cast<unsigned long>( hrDrawQuad ), static_cast<unsigned long>( hrEndScene ) );
-        g_pDebug->printError( line );
+        // The quad is the only colour writer here, so a failed draw leaves the target undefined; filled on this path only.
+        const HRESULT hrBlackClear = m_pDevice9->Clear( 0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_XRGB( 0, 0, 0 ), 1.0f, 0 );
+        if ( !m_bSceneDrawFailedReported )
+        {
+            m_bSceneDrawFailedReported = true;
+            char line[256];
+            snprintf( line, sizeof( line ),
+                      "MTA bridge: the scene quad returned 0x%08lX and EndScene returned 0x%08lX, and filling the frame "
+                      "returned 0x%08lX, so the frame carries %s",
+                      static_cast<unsigned long>( hrDrawQuad ), static_cast<unsigned long>( hrEndScene ),
+                      static_cast<unsigned long>( hrBlackClear ),
+                      SUCCEEDED( hrBlackClear ) ? "no scene" : "whatever the run left" );
+            g_pDebug->printError( line );
+        }
     }
 
     // Present runs the interface code over the image, and that code works against the device's own depth buffer rather
@@ -1530,6 +1614,9 @@ void CMtaBridge::ResetReportFlags()
     m_bDepthConversionFailedReported        = false;
     m_bResolveOutcomeReported               = false;
     m_uiFrameCopyFailuresReported           = 0;
+    // The run is a session-scoped statement, so it restarts wherever the reasons above do: the printed line counts
+    // consecutive frames, and a count carried across a target rebuild or a shutdown describes a run that ended.
+    m_ulConsecutiveFrameCopyFailures        = 0;
     m_bSceneDrawFailedReported              = false;
     m_bDeviceBackBufferReported             = false;
     m_bTargetBindReported                   = false;
@@ -1551,6 +1638,7 @@ void CMtaBridge::ReleaseTargets()
     ReleaseInterface( m_pReadbackSurf9 );
     ReleaseInterface( m_pTexture9 );
     m_bFrameTextureDynamic = false;
+    // After the 9 side: the share is what that texture was opened on, so the opener goes first.
     ReleaseInterface( m_pShared );
     ReleaseInterface( m_pStaging );
     ReleaseInterface( m_pBackBuffer );
@@ -1559,12 +1647,13 @@ void CMtaBridge::ReleaseTargets()
     m_bDepthUploadDynamic = false;
     m_TextureFormat = D3DFMT_UNKNOWN;
     m_bSwizzle = false;
+    // Cleared with the share, so the frame branch never answers for a texture that no longer exists.
     m_bShared = false;
     m_bTextureHasFrame = false;
     ResetReportFlags();
 }
 
-void CMtaBridge::ReleaseDepthAndCompositeTargets()
+void CMtaBridge::ReleaseDepthTargets()
 {
     ReleaseInterface( m_pDepthConvertSRV11 );
     ReleaseInterface( m_pDepthConvertRTV11 );
@@ -1572,7 +1661,6 @@ void CMtaBridge::ReleaseDepthAndCompositeTargets()
     ReleaseInterface( m_pDepthStaging11 );
     ReleaseInterface( m_pDepthUploadTex9 );
     m_bDepthUploadDynamic = false;
-    ReleaseInterface( m_pCompositeTex11 );
     m_DepthUploadFormat9 = D3DFMT_UNKNOWN;
 }
 
@@ -2448,35 +2536,6 @@ bool CMtaBridge::CreateDepthUploadTargets()
     return true;
 }
 
-bool CMtaBridge::CreateCompositeTargets( const D3D11_TEXTURE2D_DESC& backDesc )
-{
-    if ( m_pCompositeTex11 != nullptr )
-    {
-        D3D11_TEXTURE2D_DESC existing{};
-        m_pCompositeTex11->GetDesc( &existing );
-        if ( existing.Width == backDesc.Width && existing.Height == backDesc.Height && existing.Format == backDesc.Format )
-            return true;
-        ReleaseInterface( m_pCompositeTex11 );
-    }
-
-    D3D11_TEXTURE2D_DESC td = backDesc;
-    td.MipLevels = 1;
-    td.ArraySize = 1;
-    td.SampleDesc.Count = 1;
-    td.SampleDesc.Quality = 0;
-    td.Usage = D3D11_USAGE_DEFAULT;
-    td.BindFlags = 0;
-    td.CPUAccessFlags = 0;
-    td.MiscFlags = 0;
-    if ( FAILED( m_pDevice->CreateTexture2D( &td, nullptr, &m_pCompositeTex11 ) ) || m_pCompositeTex11 == nullptr )
-    {
-        ReleaseInterface( m_pCompositeTex11 );
-        return false;
-    }
-
-    return true;
-}
-
 bool CMtaBridge::ConvertStdZDepthToRT11( RwRaster* pDepthBuffer )
 {
     if ( pDepthBuffer == nullptr || m_pContext == nullptr || m_pDevice9 == nullptr )
@@ -2775,9 +2834,6 @@ bool CMtaBridge::ReadbackD3D9BackBufferToDX11( IDirect3DSurface9* pBackBuffer9 )
     if ( bbDesc.Width != dxDesc.Width || bbDesc.Height != dxDesc.Height )
         return false;
 
-    if ( !CreateCompositeTargets( dxDesc ) )
-        return false;
-
     if ( m_pReadbackSurf9 != nullptr )
     {
         D3DSURFACE_DESC sysDesc{};
@@ -2863,11 +2919,17 @@ bool CMtaBridge::ReadbackD3D9BackBufferToDX11( IDirect3DSurface9* pBackBuffer9 )
             }
         }
     }
-    // Uploaded under the lock: the bytes come from the surface itself, and unlocking first would rest the pointer's
-    // remaining validity on an assumption rather than on the lock that established it.
-    m_pContext->UpdateSubresource( m_pCompositeTex11, 0, nullptr, locked.pBits, static_cast<UINT>( locked.Pitch ), 0 );
+    // Uploaded under the lock. Direct3D 11 refuses a write to a bound resource, so the binding is lifted and restored:
+    // the state manager caches bindings, so an unbound device stays unbound past the callers re-bind and draws nothing.
+    ID3D11RenderTargetView* pPrevRTVs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+    ID3D11DepthStencilView* pPrevDSV = nullptr;
+    m_pContext->OMGetRenderTargets( D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, pPrevRTVs, &pPrevDSV );
+    m_pContext->OMSetRenderTargets( 0, nullptr, nullptr );
+    m_pContext->UpdateSubresource( m_pBackBuffer, 0, nullptr, locked.pBits, static_cast<UINT>( locked.Pitch ), 0 );
+    m_pContext->OMSetRenderTargets( D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, pPrevRTVs, pPrevDSV );
+    for ( auto*& pRTV : pPrevRTVs ) ReleaseInterface( pRTV );
+    ReleaseInterface( pPrevDSV );
     m_pReadbackSurf9->UnlockRect();
-    m_pContext->CopyResource( m_pBackBuffer, m_pCompositeTex11 );
     return true;
 }
 
@@ -2875,9 +2937,8 @@ bool CMtaBridge::UploadBackBufferToTexture9( bool forceOpaqueAlpha )
 {
     if ( m_pBackBuffer == nullptr || m_pTexture9 == nullptr || m_pContext == nullptr )
     {
-        // Named rather than silent. Both callers read a bare false as "keep the previous frame", so a missing target was
-        // a frozen image with nothing in the log to say why, and once a frame has landed the consecutive counter has no
-        // way to describe it either.
+        // Named rather than silent: the return carries no reason, so neither caller can tell a missing target from a
+        // refused lock.
         ReportFrameCopyFailure( FRAME_COPY_TARGET_MISSING,
                                 m_pBackBuffer == nullptr
                                     ? "the swap chain buffer is not held, so the frame had nothing to copy from"
@@ -2889,15 +2950,14 @@ bool CMtaBridge::UploadBackBufferToTexture9( bool forceOpaqueAlpha )
 
     if ( m_bShared )
     {
+        // The whole point of the share: the frame moves on the card, so no staging copy, no map and no lock to stall on.
+        // Forced alpha belongs to the readback, which rewrites the pixels anyway; this route carries the bytes untouched.
         m_pContext->CopyResource( m_pShared, m_pBackBuffer );
         m_pContext->Flush();
-        // A flag meaning "a frame has been submitted", not "the copy has landed". Both calls return void, so a landed
-        // copy cannot be observed on this route; the flush is the strongest ordering this side can issue, and it puts
-        // the copy in the queue the Direct3D 9 reader drains before it samples the shared surface. The readback route
-        // does observe its copy, since its map waits; a copy that never arrives is bounded by the consecutive report.
         m_bTextureHasFrame = true;
         return true;
     }
+
     return UploadReadback( forceOpaqueAlpha );
 }
 
