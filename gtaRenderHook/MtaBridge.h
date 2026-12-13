@@ -192,10 +192,6 @@ private:
     ID3D11Texture2D*          m_pBackBuffer = nullptr;
     // System memory copy of the frame, used by the copy route.
     ID3D11Texture2D*          m_pStaging = nullptr;
-    // Retire marker for the frame copy above. A readback maps that copy on the immediate context, which waits for every
-    // command queued before it, so the marker is what lets the copy be issued only once the previous one has landed.
-    ID3D11Query*              m_pReadbackQuery = nullptr;
-    bool                      m_bReadbackCopyInFlight = false;
     // Texture whose memory is also opened on the 9 device, used by the shared surface route.
     ID3D11Texture2D*          m_pShared = nullptr;
 
@@ -215,12 +211,15 @@ private:
     // depends on is read from the texture descriptor at that test, so there is no second record of it here: a member
     // named for the same fact would be maintained as though it decided the reuse, while the descriptor is what does.
     ID3D11Texture2D*          m_pCompositeTex11 = nullptr;
-    std::vector<unsigned char> m_vCompositeScratch;
 
     IDirect3D9*               m_pD3D9 = nullptr;
     IDirect3DDevice9*         m_pDevice9 = nullptr;
     IDirect3DTexture9*        m_pTexture9 = nullptr;
     IDirect3DTexture9*        m_pDepthUploadTex9 = nullptr;
+    // Pool the depth upload texture was built in. It picks the lock flags, since a managed one rejects a discard lock.
+    bool                      m_bDepthUploadDynamic = false;
+    // Same lock-flag rule as the depth upload target. Not always managed: an extended device refuses to create one.
+    bool                      m_bFrameTextureDynamic = false;
     IDirect3DSurface9*        m_pReadbackSurf9 = nullptr;
     IDirect3DSurface9*        m_pDefaultDSV9 = nullptr;
     IDirect3DPixelShader9*    m_pDepthUploadPS9 = nullptr;
@@ -277,6 +276,8 @@ private:
     bool                  m_bActive = false;
     bool                  m_bShared = false;
     bool                  m_bDeviceLost = false;
+    // Recorded once per lost episode: the first healthy cooperative-level check ends the streak.
+    bool                  m_bPassSequenceDeviceLostReported = false;
     // Set once the texture holds a frame, since a fresh texture holds no defined content.
     bool                  m_bTextureHasFrame = false;
     // Set when the copy has to swap red and blue, R8G8B8A8 frame into an A8R8G8B8 texture.
