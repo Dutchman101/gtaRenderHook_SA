@@ -82,13 +82,16 @@ public:
     // Writes the cached World/View/Projection matrices back to a D3D9 device. A caller that overrode the transforms
     // on a device it obtained earlier passes that device here, so the write lands on the same one the override went
     // to; the bridge's current device is used when the argument is null, which is what the frame's own callers want.
-    void RestoreMainD3D9Transforms( IDirect3DDevice9* pDevice = nullptr );
+    HRESULT RestoreMainD3D9Transforms( IDirect3DDevice9* pDevice = nullptr );
+    // Writes clean render/stage/sampler state to pDevice (or bridge device); returns the 1st refused setter or S_OK.
+    HRESULT ApplyCleanD3D9RenderState9( IDirect3DDevice9* pDevice = nullptr );
 
     // Resolves MTA hooks safely and dispatches CClouds_RenderSkyPolys -> PreDrawWorld before G-buffer.
     void InvokePreDrawWorld();
 
     // Runs Post-Tonemap MTA in-game stages (PreFX, PostColorFilter, PreHUD) with color and [0,1] depth.
-    bool RunInGameMtaPasses( RwRaster* pColorFramebuffer, RwRaster* pDepthBuffer );
+    // Skipped or refused stages report 1 line per streak through the bridge diagnostics.
+    void RunInGameMtaPasses( RwRaster* pColorFramebuffer, RwRaster* pDepthBuffer );
 
     // Binds world textures for an entity draw; outEntered says a matching post is owed. A null RwObject is refused (8645).
     bool BeginMtaEntityRender( void* pEntity, bool& outEntered );
@@ -158,6 +161,7 @@ private:
     bool UploadBackBufferToTexture9( bool forceOpaqueAlpha );
     bool ConvertStdZDepthToRT11( RwRaster* pDepthBuffer );
     bool UploadStdZDepthToD3D9Texture();
+    // Sets target, viewport, shaders and stages with no capture; exits restore named slots and transforms, clean state covers the rest.
     bool UploadDepthToD3D9Surface( IDirect3DSurface9* pTargetDSV );
     bool ReadbackD3D9BackBufferToDX11( IDirect3DSurface9* pBackBuffer );
     void PushTransformsToD3D9( const RwMatrix* pWorld, const RwMatrix* pView, const RwMatrix* pProj );
@@ -173,6 +177,7 @@ private:
     };
 
     void NoteRequestedVSync( bool bVSync );
+    void ReportTransformRestoreFailure( HRESULT hr );
     void FillPresentParameters( D3DPRESENT_PARAMETERS& parameters ) const;
     void ReportFrameCopyFailure( unsigned int uiReason, const char* pReason );
     bool UploadReadback( bool forceOpaqueAlpha );
@@ -321,6 +326,7 @@ private:
     bool                  m_bDepthConversionFailedReported = false;
     // Set once the runtime resolution reported its outcome, so a session that reconnects doesnt repeat it.
     bool                  m_bResolveOutcomeReported = false;
+    bool                  m_bClientModulePendingReported = false;
     // Reasons the frame copy already reported, so a persistent failure doesnt fill the log.
     unsigned int          m_uiFrameCopyFailuresReported = 0;
     // Frames in a row whose copy did not land. A run is what distinguishes a hiccup from a handle that stopped changing,
@@ -348,12 +354,20 @@ private:
     // Set once the in-game pass sequence was skipped because the window cannot consume a frame. Cleared by the next
     // sequence that runs, so a window left minimised is one line and a later refusal is still told.
     bool                  m_bWindowGateSkippedReported = false;
-    // Set once a Direct3D 9 state block could not be created or applied. Cleared by the next apply that succeeds, so the
-    // states the sequence leaves bound are named once per streak instead of once per frame or not at all.
+    // Per-step report flags clear only when their own write/read succeeds, so failures dont hide each other.
     bool                  m_bStateRestoreFailedReported = false;
+    bool                  m_bSequenceBracketFailedReported = false;
     // The same record for the depth upload bracket, kept separate so a persistent failure there is not cleared by a
     // successful sequence elsewhere and left untold.
     bool                  m_bDepthUploadStateReported = false;
+    bool                  m_bDepthUploadStateReadReported = false;
+    bool                  m_bTransformRestoreFailedReported = false;
+    bool                  m_bPresentStateRestoreFailedReported = false;
+    bool                  m_bPresentStateReadFailedReported = false;
+    bool                  m_bSequenceStateReadFailedReported = false;
+    bool                  m_bSequenceReadbackFailedReported = false;
+    bool                  m_bCleanPassStateReported = false;
+    bool                  m_bPassDepthSurfaceReported = false;
     // Set once the entity pre and post callbacks were assigned from their order in the stub, because that order is the
     // only evidence for which is which and a reordered stub would otherwise look correct.
     bool                  m_bEntityCallbackOrderRecorded = false;

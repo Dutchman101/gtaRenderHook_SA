@@ -160,42 +160,33 @@ public:
         }
     }
 
-    // Records an error and returns: callers decide what happens next, so a failure path can report and then return, while
-    // CALL_D3D_API performs the hard failure. Recorded whether or not DebugMessaging is on, since a failure that reports
-    // nothing cant be told from one that worked. Each message is written once per run and only when its line landed, so an
-    // error raised every frame cant flood the log; the message is the key, so every caller names its own component.
-    void printError( const string &msg )
+    // Records an error; true if new or duplicate now has a line, false if past the cap or write failed. Ignores DebugMessaging.
+    bool printError( const string &msg )
     {
         try
         {
-            if ( ClaimReportOnce( m_reportedErrors, m_errorCap, msg, "Debug Error: " ) != EReportClaim::Fresh )
-                return;
-            if ( writeLine( "Debug Error: ", msg ) )
-                return;
-            // The claim is only worth holding while the line it stands for exists. Otherwise the message stays in the set,
-            // every later occurrence reads as a duplicate, and one failed write loses that report for the run. An erase on
-            // a set of strings does not allocate.
-            lock_guard<mutex> guard( m_reportMutex );
-            m_reportedErrors.erase( msg );
+            return ReportClaimedLine( m_reportedErrors, m_errorCap, msg, "Debug Error: " );
         }
         catch ( ... )
         {
+            return false;
         }
     }
 
     // A literal report comes here so the temporary is built inside the guard instead of in the caller's argument list, so
     // a report from a handler already running after a failed allocation cant allocate once more and leave as an exception.
-    void printError( const char* msg )
+    bool printError( const char* msg )
     {
         if ( !msg )
-            return;
+            return false;
         try
         {
-            printError( string( msg ) );
+            return printError( string( msg ) );
         }
         catch ( ... )
         {
         }
+        return false;
     }
 
     // Ignores DebugMessaging and DebugLevel. Returns whether the line reached the file, retryable unless the set is
@@ -204,26 +195,12 @@ public:
     {
         try
         {
-            const EReportClaim claim = ClaimReportOnce( m_reportedRecords, m_recordCap, msg, "Debug Record: " );
-            // Already in the file, so the record this caller asked about exists even though nothing was written now.
-            if ( claim == EReportClaim::Duplicate )
-                return true;
-            // Past the cap, so no line was written and none will be until the count reaches the next doubling point that
-            // ClaimReportOnce writes a line at. That line names the count, which is the only record of what this
-            // returned false for.
-            if ( claim == EReportClaim::Suppressed )
-                return false;
-            if ( writeLine( "Debug Record: ", msg ) )
-                return true;
-            // Same rule as the error channel: the set claims a line that has to exist, so a line that didnt land gives the
-            // message back and a later occurrence writes it again.
-            lock_guard<mutex> guard( m_reportMutex );
-            m_reportedRecords.erase( msg );
+            return ReportClaimedLine( m_reportedRecords, m_recordCap, msg, "Debug Record: " );
         }
         catch ( ... )
         {
+            return false;
         }
-        return false;
     }
 
     bool printRecord( const char* msg )
@@ -286,106 +263,103 @@ private:
         unsigned long m_ulFailedAttempts = 0;
     };
 
-    // What a claim on a message came to. A duplicate is not a loss, since the line it stands for is already in the file,
-    // while a message past the cap was never written. Duplicate is answered from the set and a caller that couldnt write
-    // its line takes the entry back out, so the two mean the same only while one producer at a time holds a claim. That
-    // holds for the record channel; the error channel never reads Duplicate, so its producers are not bound by it.
-    enum class EReportClaim
+    // Claim, write and failed-write erase happen under m_reportMutex; OutputDebugString runs after unlock since it can block.
+    bool ReportClaimedLine( set<string> &seen, SSuppressedCount &suppressed, const string &msg, const char *prefix )
     {
-        Duplicate,
-        Fresh,
-        Suppressed
-    };
-    // The claim on a message and the recording of it are made in one step under the same lock, so two threads cant both
-    // believe they were first. The line is written on a later visit to that lock, which is why the requirement above has to
-    // hold for the set to stand for what the file contains. The insertion allocates, which is why callers wrap this.
-    EReportClaim ClaimReportOnce( set<string> &seen, SSuppressedCount &suppressed, const string &msg, const char *prefix )
-    {
-        // The cap line is built and written after the lock is released, never inside it: writeLine takes the same mutex, and
-        // a non-recursive one taken twice on one thread stops here rather than reporting anything.
-        bool bReportCap = false;
-        unsigned long ulSuppressed = 0;
+        char capLine[288];
+        bool bEcho = false;
+        bool bEchoCap = false;
+        bool bWritten = false;
         {
             lock_guard<mutex> guard( m_reportMutex );
-            // Membership is tested before the cap, because a message already in the set has a line in the file whether or
-            // not the set is full, and that answer is what the record channel's caller spends its claim on. A found message
-            // costs no insert, so this order is also cheaper for the repeats a per frame caller sends.
             if ( seen.find( msg ) != seen.end() )
-            {
-                return EReportClaim::Duplicate;
-            }
+                return true;
             if ( seen.size() >= MAX_REPORTED_MESSAGES )
             {
-                ulSuppressed = ++suppressed.m_ulSuppressed;
-                bReportCap = ulSuppressed >= suppressed.m_ulReportAt;
+                const unsigned long ulSuppressed = ++suppressed.m_ulSuppressed;
+                if ( ulSuppressed >= suppressed.m_ulReportAt )
+                {
+                    snprintf( capLine, sizeof( capLine ),
+                              "has kept %zu distinct messages, which is the cap this plugin sets; %lu further "
+                              "message(s) arrived and were counted and not written, and this line repeats at 1, 2, 4, 8 and so on",
+                              MAX_REPORTED_MESSAGES, ulSuppressed );
+                    const bool bCapLineLanded = writeLineLocked( prefix, capLine );
+                    bEcho = true;
+                    bEchoCap = true;
+                    const bool bGiveUp = !bCapLineLanded && ++suppressed.m_ulFailedAttempts >= 8;
+                    if ( bCapLineLanded || bGiveUp )
+                    {
+                        suppressed.m_ulFailedAttempts = 0;
+                        suppressed.m_ulReportAt = ulSuppressed > ( ULONG_MAX / 2 ) ? ULONG_MAX : ulSuppressed * 2;
+                    }
+                }
             }
             else
             {
-                seen.insert( msg );
-                return EReportClaim::Fresh;
-            }
-        }
-        if ( bReportCap )
-        {
-            // Names what stopped happening and how much, rather than claiming the run was healthy. The number is the point: a
-            // log that stopped reporting and one with nothing to report produce the same file, so only a count tells a reader
-            // which they hold. A doubling count keeps a session to a few lines and survives one write that doesnt land.
-            char capLine[288];
-            snprintf( capLine, sizeof( capLine ),
-                      "has kept %zu distinct messages, which is the cap this plugin sets; %lu further "
-                      "message(s) arrived and were counted and not written, and this line repeats at 1, 2, 4, 8 and so on",
-                      MAX_REPORTED_MESSAGES, ulSuppressed );
-            // Advanced once the line has landed, so a failed write leaves the count where it is and the next suppressed
-            // message brings this line back. The doubling stops at the width of the count rather than wrapping. A channel
-            // that keeps refusing the line advances anyway after a bounded number of attempts: the point of holding the
-            // count back is to resend a line that might land, and once the write channel itself is gone every suppressed
-            // message would otherwise spend an attempt on a line nothing can receive.
-            const bool bCapLineLanded = writeLine( prefix, capLine );
-            {
-                lock_guard<mutex> guard( m_reportMutex );
-                const bool bGiveUp = !bCapLineLanded && ++suppressed.m_ulFailedAttempts >= 8;
-                if ( bCapLineLanded || bGiveUp )
+                const bool bInserted = seen.insert( msg ).second;
+                if ( bInserted )
                 {
-                    suppressed.m_ulFailedAttempts = 0;
-                    suppressed.m_ulReportAt = ulSuppressed > ( ULONG_MAX / 2 ) ? ULONG_MAX : ulSuppressed * 2;
+                    bWritten = writeLineLocked( prefix, msg );
+                    if ( !bWritten )
+                        seen.erase( msg );
+                    bEcho = true;
                 }
             }
         }
-        return EReportClaim::Suppressed;
+        if ( bEcho )
+        {
+            try
+            {
+                const string echo = string( bEchoCap ? capLine : msg.c_str() ) + "\n";
+                OutputDebugString( echo.c_str() );
+            }
+            catch ( ... )
+            {
+            }
+        }
+        return bWritten;
     }
 
-    // Shared by every channel so the file line and the debugger copy cant drift, and guarded because the stream and the
-    // file name are one object however many threads report. Returns whether the file line was written, because a caller
-    // that resends a notice reads that answer. The stream is cleared before the open and tested after the close: one that
-    // failed once stays failed until cleared, so without both, one transient error makes every later line fail the same way.
-    // The debugger copy is made after the guard is released, because OutputDebugString blocks for as long as a debugger
-    // takes to consume the line and anything queued behind it on this mutex is a reporter that cannot report. The trace
-    // channel turns that copy off rather than paying it: it writes several lines a second, and a sink that stalls the whole
-    // reporting chain is the one failure a liveness channel must not have.
-    bool writeLine( const char *prefix, const string &msg, bool bEchoToDebugger = true )
+    // Caller holds m_reportMutex; returns whether the line landed. Clear before open and check fail after close, or later writes fail.
+    bool writeLineLocked( const char *prefix, const string &msg )
     {
         bool bWritten = false;
         try
         {
+            if ( pLogStream )
             {
-                lock_guard<mutex> guard( m_reportMutex );
-                if ( pLogStream )
+                if ( !pLogStream->is_open() )
                 {
-                    if ( !pLogStream->is_open() )
-                    {
-                        pLogStream->clear();
-                        pLogStream->open( m_fileName, fstream::out | fstream::app );
-                    }
-                    *pLogStream << prefix << msg << "\n";
-                    pLogStream->close();
-                    bWritten = !pLogStream->fail();
+                    pLogStream->clear();
+                    pLogStream->open( m_fileName, fstream::out | fstream::app );
                 }
+                *pLogStream << prefix << msg << "\n";
+                pLogStream->close();
+                bWritten = !pLogStream->fail();
             }
-            if ( bEchoToDebugger )
-                OutputDebugString( ( msg + "\n" ).c_str() );
         }
         catch ( ... )
         {
+        }
+        return bWritten;
+    }
+
+    bool writeLine( const char *prefix, const string &msg, bool bEchoToDebugger = true )
+    {
+        bool bWritten = false;
+        {
+            lock_guard<mutex> guard( m_reportMutex );
+            bWritten = writeLineLocked( prefix, msg );
+        }
+        if ( bEchoToDebugger )
+        {
+            try
+            {
+                OutputDebugString( ( msg + "\n" ).c_str() );
+            }
+            catch ( ... )
+            {
+            }
         }
         return bWritten;
     }

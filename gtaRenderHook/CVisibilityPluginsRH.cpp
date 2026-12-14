@@ -30,7 +30,12 @@ void CVisibilityPluginsRH::RenderWeaponsForPed( CPed * pedWithWeapon )
         return;
 
     {
-        auto pedWeaponType = pedWithWeapon->m_aWeapons[pedWithWeapon->m_nActiveWeaponSlot].m_nType;
+        // Bounds-check the game-supplied slot; widening each side avoids signedness warnings.
+        const long long llWeaponSlots = static_cast<long long>( sizeof( pedWithWeapon->m_aWeapons ) / sizeof( pedWithWeapon->m_aWeapons[0] ) );
+        const long long llWeaponSlot = static_cast<long long>( pedWithWeapon->m_nActiveWeaponSlot );
+        if ( llWeaponSlot < 0 || llWeaponSlots <= llWeaponSlot )
+            return;
+        auto pedWeaponType = pedWithWeapon->m_aWeapons[llWeaponSlot].m_nType;
         bool isParachute = pedWeaponType == eWeaponType::WEAPON_PARACHUTE;
 
         auto boneID = !isParachute ? 24 : 3;

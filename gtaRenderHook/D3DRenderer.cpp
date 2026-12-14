@@ -1035,8 +1035,8 @@ void CD3DRenderer::ObserveHostMode()
     s_uiHostModeSampleCountdown = kHostModeSampleInterval;
     if ( !ReadHostModeIndex( hostModeIndex ) )
         return;
-    if ( hostModeIndex != 0 )
-        s_bHostModeIndexSeen = true;
+    // Any successful read ends thinning, including 0; only a failed read keeps the 1-in-64 sampling.
+    s_bHostModeIndexSeen = true;
     // A single field answers 2 questions and the answers coincide: "already observed" and "boot value seen and skipped".
     if ( hostModeIndex == m_uiObservedHostMode )
         return;

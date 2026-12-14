@@ -1948,9 +1948,8 @@ void CRwD3D1XEngine::SetTexture( RwTexture * tex, int Stage )
     if ( Stage == 0 )
     {
         const RwInt8 anisotropicDegree = RpAnisotTextureGetMaxAnisotropy( tex );
-        // A degree above 1 means the texture asked for anisotropic sampling, which outranks the mapped mode, so the filter is left alone.
-        if ( anisotropicDegree <= 1 )
-            RenderStateSet( rwRENDERSTATETEXTUREFILTER, RwTextureGetFilterMode( tex ) );
+        // Write the mapped filter before anisotropy, which only promotes and never lowers it.
+        RenderStateSet( rwRENDERSTATETEXTUREFILTER, RwTextureGetFilterMode( tex ) );
         RenderStateSet( rwRENDERSTATETEXTUREADDRESSU, RwTextureGetAddressingU( tex ) );
         RenderStateSet( rwRENDERSTATETEXTUREADDRESSV, RwTextureGetAddressingV( tex ) );
         g_pStateMgr->SetTextureAnisotropy( anisotropicDegree );

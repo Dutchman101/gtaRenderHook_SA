@@ -1854,12 +1854,31 @@ inline bool AttemptReclaimCodeSite( SHeldCodeSite &site, UINT_PTR ullOtherTarget
 
 // Signalled when the frame sweep finds a site not holding what this plugin wrote, so the watch thread sweeps at once. Null until then.
 inline std::atomic<HANDLE> g_hSiteWatchWake{ nullptr };
+// Shared while reading or signalling the wake handle, exclusive while closing it.
+inline SRWLOCK g_siteWatchWakeLock = SRWLOCK_INIT;
+
+// Frame sweep wakes are capped to 1 pass per interval; 2 passes are spaced at least this far apart.
+constexpr DWORD SITE_WATCH_SIGNAL_MIN_MS = 500;
+inline std::atomic<DWORD> g_ulSiteWatchLastSignal{ 0 };
 
 inline void SignalSiteWatchChange()
 {
+    if ( g_hSiteWatchWake.load( std::memory_order_acquire ) == nullptr )
+        return;
+    // Unsigned subtraction keeps tick wrap (49 days) reading as a long interval.
+    const DWORD ulNow = GetTickCount();
+    DWORD ulLast = g_ulSiteWatchLastSignal.load( std::memory_order_acquire );
+    if ( ulLast != 0 && ulNow - ulLast < SITE_WATCH_SIGNAL_MIN_MS )
+        return;
+    // Only 1 caller per interval signals; duplicates within it are already covered.
+    if ( !g_ulSiteWatchLastSignal.compare_exchange_strong( ulLast, ulNow, std::memory_order_acq_rel ) )
+        return;
+    // Hold shared across load and SetEvent so unload cant close the handle in between.
+    AcquireSRWLockShared( &g_siteWatchWakeLock );
     const HANDLE hWake = g_hSiteWatchWake.load( std::memory_order_acquire );
     if ( hWake != nullptr )
         SetEvent( hWake );
+    ReleaseSRWLockShared( &g_siteWatchWakeLock );
 }
 
 // A site that stopped holding this plugin's branch is taken back within the budget; after that it is contested.
@@ -2187,7 +2206,7 @@ inline void RevalidateOwnedSites()
     SRevalidateSlot sequence;
     if ( !sequence.Acquire() )
         return;
-    // Present and the idle hook both call this once per frame, so the tick collapses the 2 calls; the routine only reports.
+    // Present and idle hooks can call this several times per frame; coarse ticks can skip a frame's sweep.
     static DWORD s_ulLastSweepTick = 0;
     const DWORD ulSweepTick = GetTickCount();
     if ( ulSweepTick == s_ulLastSweepTick )
@@ -2375,13 +2394,9 @@ inline void ReportSiteAuditOnce()
     s_iAuditState.store( AUDIT_DONE, std::memory_order_release );
 }
 
-// Every channel we report a lost site through runs on a frame, and a host can take both away, after which nothing here
-// runs and a displaced code hook is never named. This pass only reads the two tables, so it cant contend for a site: the
-// reporting is what has to survive. A state is written only after two passes see it, because a site being put back right
-// now reads as taken for a moment. Nothing here uses the logger, which the frame thread owns.
-// The frame sweep signals a displacement, so this interval is only the backstop for a site it no longer reaches.
+// Backstop site-table pass: no logger, and 2 sweeps need SITE_WATCH_SIGNAL_MIN_MS spacing.
 constexpr const char *SITE_WATCH_FILE_NAME = "gtaRenderHook_sitewatch.log";
-constexpr DWORD SITE_WATCH_INTERVAL_MS = 4000;
+constexpr DWORD SITE_WATCH_INTERVAL_MS = SITE_WATCH_SIGNAL_MIN_MS;
 constexpr size_t SITE_WATCH_LINE_LENGTH = 320;
 constexpr unsigned long SITE_WATCH_STATE_BITS = 5;
 constexpr unsigned long MAX_SITE_WATCH_ROWS = MAX_EXCLUSIVE_SLOTS + MAX_HELD_CODE_SITES;
@@ -2612,6 +2627,8 @@ inline std::atomic<HANDLE> g_hSiteWatchThread{ nullptr };
 
 inline DWORD WINAPI SiteWatchThreadProc( void * )
 {
+    // Limit sweeps to 1 per signal interval so 2 passes cant read the same mid-write site back to back.
+    DWORD ulLastPassTick = 0;
     for ( ;; )
     {
         const HANDLE hStop = g_hSiteWatchStopEvent.load( std::memory_order_acquire );
@@ -2626,9 +2643,17 @@ inline DWORD WINAPI SiteWatchThreadProc( void * )
         {
             if ( g_bSiteWatchStop.load( std::memory_order_acquire ) )
                 return 0;
-            // Twice: a state is written only once 2 passes have seen it stand, so the second rules out a transient.
+            // Run 1 pass per wake, spaced by the signal interval; a state needs 2 distinct looks and the timeout is the backstop.
+            const DWORD ulSincePass = GetTickCount() - ulLastPassTick;
+            if ( ulLastPassTick != 0 && ulSincePass < SITE_WATCH_SIGNAL_MIN_MS )
+            {
+                const HANDLE hStopNow = g_hSiteWatchStopEvent.load( std::memory_order_acquire );
+                if ( hStopNow != nullptr &&
+                     WaitForSingleObject( hStopNow, SITE_WATCH_SIGNAL_MIN_MS - ulSincePass ) == WAIT_OBJECT_0 )
+                    return 0;
+            }
             SiteWatchPass();
-            SiteWatchPass();
+            ulLastPassTick = GetTickCount();
             continue;
         }
         // A wait that didnt wait returns at once, so carrying on would read every site as fast as the processor allows.
@@ -2680,8 +2705,9 @@ inline void StartSiteWatchThread()
         static std::atomic<bool> s_bWakeFailureReported{ false };
         if ( !s_bWakeFailureReported.load( std::memory_order_acquire ) &&
              ReportPatchNote( "Site watch",
-                              "could not create the event its thread wakes on, so the site watch reads on its interval "
-                              "rather than when a site moves; what it records is unchanged, only how soon" ) )
+                              "could not create the event its thread wakes on, so the site watch reads only on its "
+                              "interval rather than when a site moves; a state now needs 2 intervals to be written, so "
+                              "one that stands for less than that is never recorded" ) )
             s_bWakeFailureReported.store( true, std::memory_order_release );
     }
     const HANDLE hThread = CreateThread( nullptr, 0, &SiteWatchThreadProc, nullptr, 0, nullptr );
@@ -2689,10 +2715,12 @@ inline void StartSiteWatchThread()
     {
         // The event is closed again so the thread procedure's own guard cannot see a handle nothing will signal.
         g_hSiteWatchStopEvent.store( nullptr, std::memory_order_release );
-        // The wake goes with it: signalling a closed handle is worse than signalling a null one.
+        // Close wake under the exclusive hold so an in-flight signaller completes before the handle closes.
+        AcquireSRWLockExclusive( &g_siteWatchWakeLock );
         const HANDLE hWake = g_hSiteWatchWake.exchange( nullptr, std::memory_order_acq_rel );
         if ( hWake != nullptr )
             CloseHandle( hWake );
+        ReleaseSRWLockExclusive( &g_siteWatchWakeLock );
         CloseHandle( hStop );
         g_bSiteWatchStarted.store( false, std::memory_order_release );
         s_ulCreationFailures.fetch_add( 1, std::memory_order_acq_rel );
@@ -2739,8 +2767,10 @@ inline void StopSiteWatchThread()
         CloseHandle( hStop );
         g_hSiteWatchStopEvent.store( nullptr, std::memory_order_release );
     }
-    // Closed only here, since only a joined thread stopped waiting on it, and the frame sweep is already gone.
+    // Closed after the thread stops; exclusive hold waits for active signallers, later ones see null.
+    AcquireSRWLockExclusive( &g_siteWatchWakeLock );
     const HANDLE hWake = g_hSiteWatchWake.exchange( nullptr, std::memory_order_acq_rel );
     if ( hWake != nullptr )
         CloseHandle( hWake );
+    ReleaseSRWLockExclusive( &g_siteWatchWakeLock );
 }

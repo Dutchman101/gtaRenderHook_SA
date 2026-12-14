@@ -481,6 +481,7 @@ void CD3D1XStateManager::SetTextureAnisotropy( RwInt8 maxAnisotropy )
         m_bSampDescReqUpdate = true;
     }
     // Set on every call, since inside the changed-guard a run of textures sharing a degree kept the previous filter.
+    // Only promotes to anisotropic; caller must set the mapped filter before calling.
     if ( maxAnisotropy > 1 && m_sampDesc.Filter != D3D11_FILTER_ANISOTROPIC )
     {
         m_sampDesc.Filter = D3D11_FILTER_ANISOTROPIC;

@@ -30,7 +30,13 @@ namespace
     constexpr uintptr_t kRwOffModelId      = 0x48;
     constexpr uintptr_t kRwOffTypeMask     = 0x4C;
 
-    constexpr DWORD kMtaD3DXFXDoNotSaveShaderState = 2u; // D3DXFX_DONOTSAVESHADERSTATE
+    // d3dx9effect.h isnt included; restate the 2 save-state flags. Capture passes only the shader-state flag.
+    constexpr DWORD kMtaD3DXFXDoNotSaveState = 0x1u;
+    constexpr DWORD kMtaD3DXFXDoNotSaveShaderState = 0x2u;
+    static_assert( kMtaD3DXFXDoNotSaveShaderState == 2u * kMtaD3DXFXDoNotSaveState,
+                   "the shader-state flag is the bit above the state flag; editing one without the other makes this stale" );
+    static_assert( ( kMtaD3DXFXDoNotSaveShaderState & kMtaD3DXFXDoNotSaveState ) == 0,
+                   "two distinct flags, so passing one never implies the other" );
 
     // The colour-output semantic is written in five places: the two detectors that classify a shader and the three
     // sites in the two generators that emit the declaration. Shader semantics compare without case, so a spelling
@@ -94,6 +100,12 @@ namespace
     // IDirect3DVertexShader9 / IDirect3DPixelShader9 COM vtable slot.
     constexpr size_t kShader9SlotGetFunction = 4;
 
+    // Texture COM slots from d3d9.h: the 2 interfaces share 0..20, covered by the span check for the 3 calls below.
+    constexpr size_t kTexture9SlotGetLevelDesc    = 17;
+    constexpr size_t kTexture9SlotGetSurfaceLevel = 18;
+    constexpr size_t kTexture9SlotLockRect        = 19;
+    constexpr size_t kTexture9SlotUnlockRect      = 20;
+
     template <typename T>
     void ReleaseCom( T*& p )
     {
@@ -101,6 +113,34 @@ namespace
         {
             p->Release();
             p = nullptr;
+        }
+    }
+
+    bool MtaShaderBridgeDebugError( const char* pText )
+    {
+        if ( g_pDebug == nullptr || pText == nullptr )
+            return false;
+        try
+        {
+            return g_pDebug->printError( std::string( pText ) );
+        }
+        catch ( ... )
+        {
+            return false;
+        }
+    }
+
+    bool MtaShaderBridgeDebugRecord( const char* pText )
+    {
+        if ( g_pDebug == nullptr || pText == nullptr )
+            return false;
+        try
+        {
+            return g_pDebug->printRecord( std::string( pText ) );
+        }
+        catch ( ... )
+        {
+            return false;
         }
     }
 
@@ -150,11 +190,14 @@ namespace
     unsigned long long g_spanProofsTaken = 0;
     unsigned long long g_spanProofsReused = 0;
 
-    // Work the bridge cannot drop without the player seeing it; captures and applies count apart, a failed apply resyncs.
     struct SBridgeCost
     {
         unsigned long long captures = 0;
-        unsigned long long stateBlockApplies = 0;
+        // Count baseline writes and restores at opposite ends so an early return without restore shows as imbalance.
+        unsigned long long baselineWrites = 0;
+        unsigned long long baselineRestores = 0;
+        unsigned long long baselineWriteRefusals = 0;
+        unsigned long long baselineRestoreRefusals = 0;
         unsigned long long mirrorBytes = 0;
         unsigned long long mirrorUploads = 0;
         unsigned long long mirrorMs = 0;
@@ -343,7 +386,7 @@ namespace
 
         bool operator==( const RasterStateKey& o ) const
         {
-            // Block compare like its 3 siblings: pad1 is hashed but never compared, and -0.0f compares equal yet hashes apart.
+            // Compare all bytes like the other keys so the hash/compare bytes match; -0.0f and +0.0f stay distinct.
             return std::memcmp( this, &o, sizeof( *this ) ) == 0;
         }
     };
@@ -387,15 +430,19 @@ namespace
     // it never re-arms because a value outside the enumeration cannot start existing without a rebuild.
     void NoteMapperFallback( bool& bAlreadyReported, const char* pWhat, unsigned long ulValue )
     {
-        if ( bAlreadyReported )
+        if ( bAlreadyReported || g_pDebug == nullptr )
             return;
-        bAlreadyReported = true;
-        if ( g_pDebug == nullptr )
-            return;
-        std::ostringstream text;
-        text << "MTA shader bridge: " << pWhat << " has no mapping for value " << ulValue
-             << ", so the replay substitutes the state its fallback returns";
-        g_pDebug->printRecord( text.str() );
+        try
+        {
+            std::ostringstream text;
+            text << "MTA shader bridge: " << pWhat << " has no mapping for value " << ulValue
+                 << ", so the replay substitutes the state its fallback returns";
+            if ( MtaShaderBridgeDebugRecord( text.str().c_str() ) )
+                bAlreadyReported = true;
+        }
+        catch ( ... )
+        {
+        }
     }
 
     // A D3D9 "both" factor names both slots in 1 enumerant; expanded before the key so it stays canonical, alpha inverted.
@@ -1330,7 +1377,8 @@ bool CMtaShaderBridge::TranslateD3D9AsmToSM4HLSL( const char*  asmText,
                                                   bool         isPixelShader,
                                                   int          vertexFormat,
                                                   std::string& outHlsl,
-                                                  std::string& outErr )
+                                                  std::string& outErr,
+                                                  unsigned*    outColorMask )
 {
     if ( asmText == nullptr || asmText[0] == '\0' )
     {
@@ -2035,19 +2083,23 @@ bool CMtaShaderBridge::TranslateD3D9AsmToSM4HLSL( const char*  asmText,
     }
 
     outHlsl = full.str();
+    if ( outColorMask != nullptr )
+        *outColorMask = st.writesColorMask;
     return true;
 }
 
-// Runtime caches, D3D9 texture mirroring, capture, and replay
+// Device/compiler refusals are transient and die with the device; permanent negatives and successes stay until ReleaseAll.
 struct CachedVSEntry
 {
     ID3D11VertexShader* vs = nullptr;
     ID3D11InputLayout*  il = nullptr;
+    bool                transient = false;
 };
 
 struct CachedPSEntry
 {
     ID3D11PixelShader* ps = nullptr;
+    bool               transient = false;
     // One bit per SV_Target slot the shader declares; the default names the single-target case until the compiled
     // shader is asked.
     unsigned           writesColorMask = 1u;
@@ -2056,7 +2108,7 @@ struct CachedPSEntry
 // Index over psCache, keyed by the shader object. A miss lets a multi-target draw run, so a mask is published once and never replaced.
 std::unordered_map<ID3D11PixelShader*, unsigned> g_psColorMasks;
 
-// Reflection is the authority; the text scan is a fallback that can match a discarded declaration. UINT32_MAX means unreadable.
+// Reflects compiler outputs to check them against the assembly parse; UINT32_MAX means reflection failed.
 uint32_t WritesColorMaskFromReflection( const void* pBytecode, size_t bytecodeSize )
 {
     if ( pBytecode == nullptr || bytecodeSize == 0 )
@@ -2133,6 +2185,282 @@ struct SInlineGeometry
     std::vector<uint16_t>      indices;
 };
 
+constexpr DWORD kCaptureStageCount = 8;
+
+// Shared table per state family for all passes; bBaseline marks written slots, others are read-only (stage 0 is saved/restored).
+struct SStateValue
+{
+    DWORD dwState;
+    DWORD dwValue;
+    bool  bBaseline;
+};
+
+constexpr SStateValue kCaptureRenderStates[] =
+{
+    // The 22 baseline render states: raster, blend and lighting baseline for translated shaders.
+    { D3DRS_ZENABLE, D3DZB_TRUE, true },
+    { D3DRS_ZWRITEENABLE, TRUE, true },
+    { D3DRS_ZFUNC, D3DCMP_LESSEQUAL, true },
+    { D3DRS_ALPHABLENDENABLE, FALSE, true },
+    { D3DRS_SRCBLEND, D3DBLEND_ONE, true },
+    { D3DRS_DESTBLEND, D3DBLEND_ZERO, true },
+    { D3DRS_BLENDOP, D3DBLENDOP_ADD, true },
+    { D3DRS_SRCBLENDALPHA, D3DBLEND_ONE, true },
+    { D3DRS_DESTBLENDALPHA, D3DBLEND_ZERO, true },
+    { D3DRS_BLENDOPALPHA, D3DBLENDOP_ADD, true },
+    { D3DRS_CULLMODE, D3DCULL_CCW, true },
+    { D3DRS_FILLMODE, D3DFILL_SOLID, true },
+    { D3DRS_SRGBWRITEENABLE, FALSE, true },
+    // Lighting on here for translated shaders; off in ApplyCleanD3D9RenderState9 so the host quad isnt lit.
+    { D3DRS_LIGHTING, TRUE, true },
+    { D3DRS_COLORVERTEX, TRUE, true },
+    { D3DRS_DIFFUSEMATERIALSOURCE, D3DMCS_COLOR1, true },
+    { D3DRS_AMBIENTMATERIALSOURCE, D3DMCS_MATERIAL, true },
+    { D3DRS_EMISSIVEMATERIALSOURCE, D3DMCS_MATERIAL, true },
+    { D3DRS_SPECULARMATERIALSOURCE, D3DMCS_COLOR2, true },
+    { D3DRS_FOGENABLE, FALSE, true },
+    { D3DRS_LOCALVIEWER, FALSE, true },
+    { D3DRS_NORMALIZENORMALS, FALSE, true },
+    // These 8 are read only; alpha test/depth bias are per-draw or layer state, and the rest feed replay constants.
+    { D3DRS_ALPHATESTENABLE, FALSE, false },
+    { D3DRS_ALPHAREF, 0, false },
+    { D3DRS_ALPHAFUNC, D3DCMP_ALWAYS, false },
+    { D3DRS_DEPTHBIAS, 0, false },
+    { D3DRS_SLOPESCALEDEPTHBIAS, 0, false },
+    // Read for the replay blend key and texture-factor constant; the draw supplies white itself when untextured.
+    { D3DRS_SEPARATEALPHABLENDENABLE, FALSE, false },
+    { D3DRS_COLORWRITEENABLE, 0xF, false },
+    { D3DRS_TEXTUREFACTOR, 0xFFFFFFFF, false },
+};
+
+constexpr SStateValue kCaptureSamplerStates[] =
+{
+    { D3DSAMP_MINFILTER, D3DTEXF_LINEAR, true },
+    { D3DSAMP_MAGFILTER, D3DTEXF_LINEAR, true },
+    { D3DSAMP_MIPFILTER, D3DTEXF_LINEAR, true },
+    { D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP, true },
+    { D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP, true },
+    { D3DSAMP_ADDRESSW, D3DTADDRESS_WRAP, true },
+    { D3DSAMP_MAXANISOTROPY, 1, true },
+    { D3DSAMP_BORDERCOLOR, 0, true },
+};
+
+// Stage-0 states read into fixed-function record; found-state saves/restores them around the baseline.
+constexpr SStateValue kCaptureStageStates[] =
+{
+    { D3DTSS_COLOROP, D3DTOP_MODULATE, true },
+    { D3DTSS_COLORARG1, D3DTA_TEXTURE, true },
+    { D3DTSS_COLORARG2, D3DTA_DIFFUSE, true },
+    { D3DTSS_ALPHAOP, D3DTOP_MODULATE, true },
+    { D3DTSS_ALPHAARG1, D3DTA_TEXTURE, true },
+    { D3DTSS_ALPHAARG2, D3DTA_DIFFUSE, true },
+    { D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE, true },
+};
+
+// Read-ok masks hold 1 bit per slot; lists over 32 would silently lose the extra slots.
+static_assert( _countof( kCaptureRenderStates ) <= 32, "one bit per slot in a 32-bit mask" );
+static_assert( _countof( kCaptureSamplerStates ) <= 32, "one bit per slot in a 32-bit mask" );
+static_assert( _countof( kCaptureStageStates ) <= 32, "one bit per slot in a 32-bit mask" );
+
+// Caller state saved before baseline; failed reads keep bits clear so restore writes only observed values.
+struct SFoundCaptureState9
+{
+    DWORD               renderState[ _countof( kCaptureRenderStates ) ] = {};
+    DWORD               samplerState[ kCaptureStageCount ][ _countof( kCaptureSamplerStates ) ] = {};
+    DWORD               stageState[ _countof( kCaptureStageStates ) ] = {};
+    uint32_t            renderReadOk = 0;
+    uint32_t            samplerReadOk[ kCaptureStageCount ] = {};
+    uint32_t            stageReadOk = 0;
+    // Holds GetTexture's reference so restore can rebind a texture the caller still owns.
+    IDirect3DBaseTexture9* texture[ kCaptureStageCount ] = {};
+    bool                textureReadOk[ kCaptureStageCount ] = {};
+};
+
+// Refusals tracked per state family so 1 family's failure doesnt hide another; 1st HRESULT is kept for reporting.
+struct SFoundStateTransferResult
+{
+    uint32_t renderRefused = 0;
+    uint32_t samplerRefused = 0;
+    uint32_t stageRefused = 0;
+    uint32_t textureRefused = 0;
+    HRESULT renderFirst = S_OK;
+    HRESULT samplerFirst = S_OK;
+    HRESULT stageFirst = S_OK;
+    HRESULT textureFirst = S_OK;
+
+    static void Note( HRESULT hr, uint32_t& count, HRESULT& first )
+    {
+        if ( FAILED( hr ) )
+        {
+            ++count;
+            if ( first == S_OK )
+                first = hr;
+        }
+    }
+
+    bool AnyRefused() const
+    {
+        return renderRefused != 0 || samplerRefused != 0 || stageRefused != 0 || textureRefused != 0;
+    }
+};
+
+static SFoundStateTransferResult ReadFoundCaptureState9( IDirect3DDevice9* pDev9, SFoundCaptureState9& found )
+{
+    SFoundStateTransferResult result;
+    if ( pDev9 == nullptr )
+        return result;
+
+    for ( size_t i = 0; i < _countof( kCaptureRenderStates ); ++i )
+    {
+        const HRESULT hr = pDev9->GetRenderState( static_cast<D3DRENDERSTATETYPE>( kCaptureRenderStates[i].dwState ),
+                                                  &found.renderState[i] );
+        if ( SUCCEEDED( hr ) )
+            found.renderReadOk |= ( 1u << i );
+        else
+            SFoundStateTransferResult::Note( hr, result.renderRefused, result.renderFirst );
+    }
+    for ( size_t i = 0; i < _countof( kCaptureStageStates ); ++i )
+    {
+        const HRESULT hr = pDev9->GetTextureStageState( 0,
+                                                        static_cast<D3DTEXTURESTAGESTATETYPE>( kCaptureStageStates[i].dwState ),
+                                                        &found.stageState[i] );
+        if ( SUCCEEDED( hr ) )
+            found.stageReadOk |= ( 1u << i );
+        else
+            SFoundStateTransferResult::Note( hr, result.stageRefused, result.stageFirst );
+    }
+    for ( DWORD s = 0; s < kCaptureStageCount; ++s )
+    {
+        for ( size_t i = 0; i < _countof( kCaptureSamplerStates ); ++i )
+        {
+            const HRESULT hr = pDev9->GetSamplerState( s,
+                                                       static_cast<D3DSAMPLERSTATETYPE>( kCaptureSamplerStates[i].dwState ),
+                                                       &found.samplerState[s][i] );
+            if ( SUCCEEDED( hr ) )
+                found.samplerReadOk[s] |= ( 1u << i );
+            else
+                SFoundStateTransferResult::Note( hr, result.samplerRefused, result.samplerFirst );
+        }
+        IDirect3DBaseTexture9* pTexture = nullptr;
+        const HRESULT hr = pDev9->GetTexture( s, &pTexture );
+        if ( SUCCEEDED( hr ) )
+        {
+            found.texture[s] = pTexture;
+            found.textureReadOk[s] = true;
+        }
+        else
+        {
+            ReleaseCom( pTexture );
+            SFoundStateTransferResult::Note( hr, result.textureRefused, result.textureFirst );
+        }
+    }
+    return result;
+}
+
+// Restores slots with read-ok bits, releases texture refs and clears the masks so a 2nd call is a no-op; returns write refusals.
+static SFoundStateTransferResult RestoreFoundCaptureState9( IDirect3DDevice9* pDev9, SFoundCaptureState9& found )
+{
+    SFoundStateTransferResult result;
+    if ( pDev9 != nullptr )
+    {
+        for ( size_t i = 0; i < _countof( kCaptureRenderStates ); ++i )
+        {
+            if ( ( found.renderReadOk & ( 1u << i ) ) != 0 )
+            {
+                const HRESULT hr = pDev9->SetRenderState(
+                    static_cast<D3DRENDERSTATETYPE>( kCaptureRenderStates[i].dwState ), found.renderState[i] );
+                SFoundStateTransferResult::Note( hr, result.renderRefused, result.renderFirst );
+            }
+        }
+        for ( size_t i = 0; i < _countof( kCaptureStageStates ); ++i )
+        {
+            if ( ( found.stageReadOk & ( 1u << i ) ) != 0 )
+            {
+                const HRESULT hr = pDev9->SetTextureStageState(
+                    0, static_cast<D3DTEXTURESTAGESTATETYPE>( kCaptureStageStates[i].dwState ), found.stageState[i] );
+                SFoundStateTransferResult::Note( hr, result.stageRefused, result.stageFirst );
+            }
+        }
+        for ( DWORD s = 0; s < kCaptureStageCount; ++s )
+        {
+            for ( size_t i = 0; i < _countof( kCaptureSamplerStates ); ++i )
+            {
+                if ( ( found.samplerReadOk[s] & ( 1u << i ) ) != 0 )
+                {
+                    const HRESULT hr = pDev9->SetSamplerState(
+                        s, static_cast<D3DSAMPLERSTATETYPE>( kCaptureSamplerStates[i].dwState ),
+                        found.samplerState[s][i] );
+                    SFoundStateTransferResult::Note( hr, result.samplerRefused, result.samplerFirst );
+                }
+            }
+        }
+        for ( DWORD s = 0; s < kCaptureStageCount; ++s )
+        {
+            if ( found.textureReadOk[s] )
+            {
+                const HRESULT hr = pDev9->SetTexture( s, found.texture[s] );
+                SFoundStateTransferResult::Note( hr, result.textureRefused, result.textureFirst );
+            }
+        }
+    }
+    found.renderReadOk = 0;
+    for ( DWORD s = 0; s < kCaptureStageCount; ++s )
+        found.samplerReadOk[s] = 0;
+    found.stageReadOk = 0;
+    for ( DWORD s = 0; s < kCaptureStageCount; ++s )
+    {
+        found.textureReadOk[s] = false;
+        ReleaseCom( found.texture[s] );
+    }
+    return result;
+}
+
+// Clean baseline written directly (no D3DSBT_ALL re-upload); only bBaseline rows written, transforms/read-only left alone.
+// Setters still run after refusal, and the refused count is kept with the 1st HRESULT.
+struct SBaselineWriteResult
+{
+    HRESULT  firstRefused = S_OK;
+    uint32_t refused = 0;
+};
+
+static SBaselineWriteResult ApplyCleanD3D9CaptureBaseline( IDirect3DDevice9* pDev9 )
+{
+    SBaselineWriteResult result;
+    if ( pDev9 == nullptr )
+    {
+        result.firstRefused = E_FAIL;
+        result.refused = 1;
+        return result;
+    }
+
+    const auto record = [&result]( HRESULT hr )
+    {
+        if ( FAILED( hr ) )
+        {
+            ++result.refused;
+            if ( result.firstRefused == S_OK )
+                result.firstRefused = hr;
+        }
+    };
+
+    record( pDev9->SetVertexShader( nullptr ) );
+    record( pDev9->SetPixelShader( nullptr ) );
+    for ( const SStateValue& entry : kCaptureStageStates )
+        record( pDev9->SetTextureStageState( 0, static_cast<D3DTEXTURESTAGESTATETYPE>( entry.dwState ), entry.dwValue ) );
+    for ( DWORD s = 0; s < kCaptureStageCount; ++s )
+    {
+        record( pDev9->SetTexture( s, nullptr ) );
+        for ( const SStateValue& entry : kCaptureSamplerStates )
+            record( pDev9->SetSamplerState( s, static_cast<D3DSAMPLERSTATETYPE>( entry.dwState ), entry.dwValue ) );
+    }
+    for ( const SStateValue& entry : kCaptureRenderStates )
+    {
+        if ( entry.bBaseline )
+            record( pDev9->SetRenderState( static_cast<D3DRENDERSTATETYPE>( entry.dwState ), entry.dwValue ) );
+    }
+    return result;
+}
+
 struct CapturedPassDraw
 {
     EMtaVertexFormat         vertexFormat = EMtaVertexFormat::Simple;
@@ -2157,9 +2485,6 @@ struct CapturedPassDraw
     bool                     hasSkinBones = false;
     uint32_t                 boneOffset = 0;
 
-    MtaVSConstantsCB         vsCB{};
-    MtaPSConstantsCB         psCB{};
-    // The pass fills 8,576 B either way, so the record names a slot in the const-buffer arena and copies stay small.
     uint32_t                 vsConstOffset = 0;
     uint32_t                 psConstOffset = 0;
     ID3D11VertexShader*      dx11VS = nullptr;
@@ -2184,7 +2509,8 @@ struct CapturedPassDraw
 };
 
 // A single bit per reason the replay reports a queued draw it could not reproduce. Each reaches the log once per session.
-enum EReplayIssue : uint32_t
+// All 64 issue bits are assigned; new families need a 2nd mask, and shared bits are noted at their declarations.
+enum EReplayIssue : uint64_t
 {
     ReplayIssueNoShaders = 1u << 0,
     // Both shapes of a mask the replay cannot serve - more than 1 target, or none - share 1 bit; the message names the mask.
@@ -2217,6 +2543,54 @@ enum EReplayIssue : uint32_t
     ReplayIssueColorMaskRepublished = 1u << 20,
     // A skinned draw whose bone set is no longer in the frame arena. Never expected, since the queue outlives no frame.
     ReplayIssueSkinBones = 1u << 21,
+    // Shared mirror open failures keep the mirror on readback; 2 refusal causes get 2 bits.
+    ReplayIssueSharedMirrorOpen = 1u << 22,
+    ReplayIssueSharedMirrorLevel = 1u << 23,
+    // Per-draw state read failed; replay still runs with defaults. Also covers vertex-declaration reads (no free bit).
+    ReplayIssueStateRead = 1u << 24,
+    // Capture's baseline write failed after per-device setup, so 1 draw replayed on a partial baseline.
+    ReplayIssueCaptureBaselineWrite = 1u << 25,
+    // Read families have separate bits; view/projection share 1 (all 64 used) so the 2 are named but a later failure is silent.
+    ReplayIssueSceneTransformRead = 1u << 26,
+    ReplayIssueTextureTransformRead = 1u << 27,
+    ReplayIssueSamplerRead = 1u << 28,
+    ReplayIssueStageStateRead = 1u << 29,
+    ReplayIssueFoundRenderRead = 1u << 30,
+    ReplayIssueFoundSamplerRead = 1u << 31,
+    // Reflected replica outputs disagree with the assembly parse, so the published colour mask is wrong.
+    ReplayIssueColorMaskReflectedDisagree = 1ull << 32,
+    // Stage-0 probe couldnt read the original binding; capture still uses its token, but the device's own pointer is unknown.
+    ReplayIssueStage0ProbeRead = 1ull << 33,
+    ReplayIssuePassBegin = 1ull << 34,
+    ReplayIssueShaderObjectRead = 1ull << 35,
+    ReplayIssueLightEnableRead = 1ull << 36,
+    ReplayIssueFoundStageRead = 1ull << 37,
+    ReplayIssueFoundTextureRead = 1ull << 38,
+    ReplayIssueVSDisassemble = 1ull << 39,
+    ReplayIssuePSDisassemble = 1ull << 40,
+    ReplayIssueVSFloatConstantRead = 1ull << 41,
+    ReplayIssueVSIntConstantRead = 1ull << 42,
+    ReplayIssueVSBoolConstantRead = 1ull << 43,
+    ReplayIssuePSFloatConstantRead = 1ull << 44,
+    ReplayIssuePSIntConstantRead = 1ull << 45,
+    ReplayIssuePSBoolConstantRead = 1ull << 46,
+    ReplayIssueStageTextureRead0 = 1ull << 47,
+    ReplayIssueStageTextureRead1 = 1ull << 48,
+    ReplayIssueStageTextureRead2 = 1ull << 49,
+    ReplayIssueStageTextureRead3 = 1ull << 50,
+    ReplayIssueStageTextureRead4 = 1ull << 51,
+    ReplayIssueStageTextureRead5 = 1ull << 52,
+    ReplayIssueStageTextureRead6 = 1ull << 53,
+    ReplayIssueStageTextureRead7 = 1ull << 54,
+    ReplayIssueFoundRenderRestore = 1ull << 55,
+    ReplayIssueFoundSamplerRestore = 1ull << 56,
+    ReplayIssueFoundStageRestore = 1ull << 57,
+    ReplayIssueFoundTextureRestore = 1ull << 58,
+    ReplayIssueStage0ProbeBind = 1ull << 59,
+    ReplayIssueStage0ProbeRestore = 1ull << 60,
+    ReplayIssueDeclarationWrite = 1ull << 61,
+    ReplayIssueSceneOverrideHandback = 1ull << 62,
+    ReplayIssueMaterialRestore = 1ull << 63,
 };
 
 // Both named because the quantity is written in 4 places - initial value, reset, caps derivation and the clamp on the read.
@@ -2234,8 +2608,64 @@ constexpr unsigned int kPruneIntervalFrames  = 60u;
 
 // Slots in the replay's dynamic-buffer ring: a slot grows by releasing its buffer, so sharing 1 drops a buffer a draw bound.
 constexpr size_t kReplayRingDepth = 8u;
-// Distinct (effect, pass) keys held for the frame, layer flag included. More keys than this only costs re-reads.
 constexpr size_t kPassStateMemoSlots = 16u;
+
+// The resolver cant prove effect entry arity, so these thunks save/restore esp around each call. They are naked,
+// file-scope, not reentrant (D3DX code cant re-enter), and use 1 global slot since naked code has no saved register.
+static uintptr_t g_mtaCallStackSlot = 0;
+
+#pragma warning( push )
+#pragma warning( disable : 4100 )  // parameters are read from stack by asm, not by name
+// __cdecl stack: [esp] ret, [esp+4] pfn, [esp+8] pThis; callee pop is undone by the saved esp.
+__declspec( naked ) inline void MtaCallVoidThisCall( void* pfn, void* pThis )
+{
+    __asm
+    {
+        mov  eax, [ esp + 4 ]
+        mov  ecx, [ esp + 8 ]
+        mov  dword ptr [ g_mtaCallStackSlot ], esp
+        call eax
+        mov  ecx, dword ptr [ g_mtaCallStackSlot ]
+        mov  esp, ecx
+        ret
+    }
+}
+
+// __cdecl stack: ret, pfn, pThis, pPasses, dwFlags, bSaveState; 3 pushes read 20 bytes above current esp each.
+__declspec( naked ) inline HRESULT MtaCallBeginThisCall( void* pfn, void* pThis, unsigned int* pPasses,
+                                                         DWORD dwFlags, bool bSaveState )
+{
+    __asm
+    {
+        mov  eax, [ esp + 4 ]
+        mov  ecx, [ esp + 8 ]
+        mov  dword ptr [ g_mtaCallStackSlot ], esp
+        push [ esp + 20 ]
+        push [ esp + 20 ]
+        push [ esp + 20 ]
+        call eax
+        mov  ecx, dword ptr [ g_mtaCallStackSlot ]
+        mov  esp, ecx
+        ret
+    }
+}
+
+// __cdecl stack: ret, pfn, pThis, bSaveState.
+__declspec( naked ) inline HRESULT MtaCallEndThisCall( void* pfn, void* pThis, bool bSaveState )
+{
+    __asm
+    {
+        mov  eax, [ esp + 4 ]
+        mov  ecx, [ esp + 8 ]
+        mov  dword ptr [ g_mtaCallStackSlot ], esp
+        push [ esp + 12 ]
+        call eax
+        mov  ecx, dword ptr [ g_mtaCallStackSlot ]
+        mov  esp, ecx
+        ret
+    }
+}
+#pragma warning( pop )
 
 struct CMtaShaderBridge::Impl
 {
@@ -2254,7 +2684,6 @@ struct CMtaShaderBridge::Impl
 
     IDirect3DTexture9*     originalStage0Token9 = nullptr;
     IDirect3DBaseTexture9* realStage0Token9 = nullptr;
-    IDirect3DStateBlock9*  captureResetState9 = nullptr;
     IDirect3DDevice9*      cachedDevice9 = nullptr;
     // Set by CaptureShaderItemPasses' caps query. Defaults to the ceiling: a failed query leaves it, and too low truncates silently.
     UINT                   psFloatConstCount9 = kPsFloatConstBudgetMax;
@@ -2289,22 +2718,22 @@ struct CMtaShaderBridge::Impl
     std::vector<MtaVSConstantsCB> vsConstArena;
     std::vector<MtaPSConstantsCB> psConstArena;
 
-    // A pass applies its own state, so 9 draws of a 2-pass effect read the same 91 values. Keyed on effect, pass and layer.
+    // Per-pass state memo: same pass across draws shares values; wrap selects the technique so it is in the key.
     struct PassStateMemo
     {
+        const void*  effectWrap = nullptr;
         const void*  effectObj = nullptr;
         uint32_t     pass = 0;
         bool         layer = false;
         bool         valid = false;
+        // Raw effect addresses can be reused after free, so entries are valid only for the frame they were filled.
+        unsigned int frame = 0;
         decltype( CapturedPassDraw::blendKey )    blendKey{};
         decltype( CapturedPassDraw::depthKey )    depthKey{};
         decltype( CapturedPassDraw::rasterKey )   rasterKey{};
         SamplerStateKey samplers[8]{};
-        decltype( CapturedPassDraw::blendFactor ) blendFactor{};
-        decltype( CapturedPassDraw::sampleMask )  sampleMask{};
-        decltype( CapturedPassDraw::scissorRect ) scissorRect{};
         decltype( CapturedPassDraw::stencilRef )  stencilRef{};
-        float        tfactor[4]{};
+        // Per-draw values (blend factor, sample mask, texture factor, scissor) are not memoised.
         uint32_t     alphaMeta[4]{};
         uint32_t     ffStage0[4]{};
         uint32_t     ffStage1[4]{};
@@ -2391,27 +2820,68 @@ struct CMtaShaderBridge::Impl
 
     bool depthNudgeRecorded = false;
     bool replayQueueRecorded = false;
-    // Set when a baseline state block could not be created, so the baseline writes below arent paid again every pass.
+    bool sceneSunReadRefusedReported = false;
+    bool sceneSunWriteRefusedReported = false;
     bool captureBaselineDeclined = false;
+    bool captureBaselineReady = false;
 
-    uint32_t replayIssuesReported = 0;
+    uint64_t replayIssuesReported = 0;
     void ReportReplayIssue( EReplayIssue issue, const char* text )
     {
-        const uint32_t bit = static_cast<uint32_t>( issue );
+        const uint64_t bit = static_cast<uint64_t>( issue );
         if ( ( replayIssuesReported & bit ) != 0 )
             return;
-        replayIssuesReported |= bit;
         if ( g_pDebug == nullptr )
             return;
-        // Built in this caller's argument list, outside printError's own guard, so an allocation failure here escapes as an exception.
+        bool reported = false;
         try
         {
-            g_pDebug->printError( std::string( "RenderHook MTA replay: " ) + text );
+            // Mark the issue reported only if the sink actually wrote the line.
+            reported = g_pDebug->printError( std::string( "RenderHook MTA replay: " ) + text );
         }
         catch ( ... )
         {
-            // Cleared so the next occurrence reports again instead of losing it to 1 allocation failure. A declined write isnt covered.
-            replayIssuesReported &= ~bit;
+            reported = false;
+        }
+        // Bit means the issue reached the file; a failed write stays clear so a later occurrence retries.
+        if ( reported )
+            replayIssuesReported |= bit;
+    }
+
+    void ReportSceneSunRefusal( bool& flag, const char* text )
+    {
+        if ( flag || text == nullptr )
+            return;
+        bool reported = false;
+        try
+        {
+            reported = MtaShaderBridgeDebugError( ( std::string( "RenderHook MTA replay: " ) + text ).c_str() );
+        }
+        catch ( ... )
+        {
+            reported = false;
+        }
+        if ( reported )
+            flag = true;
+    }
+
+    void ReportRefusalDetail( EReplayIssue issue, const char* text, uint32_t refused, HRESULT hr )
+    {
+        try
+        {
+            std::ostringstream hexText;
+            hexText << std::hex << static_cast<unsigned long>( hr );
+            std::string hex = hexText.str();
+            std::ostringstream line;
+            line << text << " (" << refused << " refused, first hr=0x";
+            if ( hex.size() < 8 )
+                line << std::string( 8 - hex.size(), '0' );
+            line << hex << ")";
+            ReportReplayIssue( issue, line.str().c_str() );
+        }
+        catch ( ... )
+        {
+            ReportReplayIssue( issue, text );
         }
     }
 
@@ -2420,11 +2890,17 @@ struct CMtaShaderBridge::Impl
     {
         if ( g_pDebug == nullptr || startTick == 0 || frameCounter > 5 )
             return;
-        std::ostringstream text;
-        text << "MTA shader translate: stage=" << stage
-             << " key=" << std::hex << shaderKey << std::dec
-             << " ms=" << static_cast<unsigned long>( GetTickCount64() - startTick );
-        g_pDebug->printRecord( text.str() );
+        try
+        {
+            std::ostringstream text;
+            text << "MTA shader translate: stage=" << stage
+                 << " key=" << std::hex << shaderKey << std::dec
+                 << " ms=" << static_cast<unsigned long>( GetTickCount64() - startTick );
+            MtaShaderBridgeDebugRecord( text.str().c_str() );
+        }
+        catch ( ... )
+        {
+        }
     }
 
     void ReleaseD3D9OwnedObjects()
@@ -2434,6 +2910,8 @@ struct CMtaShaderBridge::Impl
             ReleaseCom( kv.second.srv11 );
             ReleaseCom( kv.second.tex11 );
             ReleaseCom( kv.second.sysSurf9 );
+            // shared9Surf is 1 of 4 owned objects; this is the only whole-cache teardown.
+            ReleaseCom( kv.second.shared9Surf );
             // The entry holds a reference on its own key, so the address cannot be recycled under the mapping while a
             // captured draw still names it. Both this path and the frame prune give that reference back.
             kv.first->Release();
@@ -2445,7 +2923,6 @@ struct CMtaShaderBridge::Impl
         // Release unwrapped reference strictly before proxy wrapper so CProxyDirect3DTexture reaches count == 0.
         ReleaseCom( realStage0Token9 );
         ReleaseCom( originalStage0Token9 );
-        ReleaseCom( captureResetState9 );
         cachedDevice9 = nullptr;
         // Back to the ceiling because the re-awarding caps query can fail, and a failure leaving the floor truncates silently.
         psFloatConstCount9 = kPsFloatConstBudgetMax;
@@ -2453,8 +2930,33 @@ struct CMtaShaderBridge::Impl
         scissorProbeRecorded = false;
         depthNudgeRecorded = false;
         replayQueueRecorded = false;
+        sceneSunReadRefusedReported = false;
+        sceneSunWriteRefusedReported = false;
         replayIssuesReported = 0;
         captureBaselineDeclined = false;
+        captureBaselineReady = false;
+        // Drop transient negative cache entries for the departing device; permanent negatives stay.
+        for ( auto it = vsCache.begin(); it != vsCache.end(); )
+        {
+            if ( !it->second.transient )
+            {
+                ++it;
+                continue;
+            }
+            ReleaseCom( it->second.vs );
+            ReleaseCom( it->second.il );
+            it = vsCache.erase( it );
+        }
+        for ( auto it = psCache.begin(); it != psCache.end(); )
+        {
+            if ( !it->second.transient )
+            {
+                ++it;
+                continue;
+            }
+            ReleaseCom( it->second.ps );
+            it = psCache.erase( it );
+        }
     }
 
     void ReleaseAll()
@@ -2571,35 +3073,62 @@ struct CMtaShaderBridge::Impl
         }
         if ( originalStage0Token9 != nullptr && realStage0Token9 == nullptr )
         {
+            // Probe needs the prior stage-0 binding to restore it; if that read fails, skip the probe rather than clearing stage 0.
             IDirect3DBaseTexture9* prevTex0 = nullptr;
-            pDev9->GetTexture( 0, &prevTex0 );
-            pDev9->SetTexture( 0, originalStage0Token9 );
-            pDev9->GetTexture( 0, &realStage0Token9 );
-            pDev9->SetTexture( 0, prevTex0 );
-            ReleaseCom( prevTex0 );
+            const HRESULT hrPrev = pDev9->GetTexture( 0, &prevTex0 );
+            if ( FAILED( hrPrev ) )
+                ReleaseCom( prevTex0 );
+            const bool prevRead = SUCCEEDED( hrPrev );
+            if ( !prevRead )
+            {
+                ReportReplayIssue( ReplayIssueStage0ProbeRead,
+                                   "the stage-0 binding could not be read, so the probe was not attempted and the saved "
+                                   "content is recognised by the token alone" );
+            }
+            else
+            {
+                const HRESULT hrBind = pDev9->SetTexture( 0, originalStage0Token9 );
+                if ( FAILED( hrBind ) )
+                {
+                    ReportReplayIssue( ReplayIssueStage0ProbeBind,
+                                       "the stage-0 probe binding could not be written, so the probe was not run and "
+                                       "the saved content is recognised by the token alone" );
+                }
+                else
+                {
+                    const HRESULT hrProbe = pDev9->GetTexture( 0, &realStage0Token9 );
+                    if ( FAILED( hrProbe ) || realStage0Token9 == nullptr )
+                    {
+                        ReleaseCom( realStage0Token9 );
+                        ReportReplayIssue( ReplayIssueStage0ProbeRead,
+                                           "the stage-0 probe read failed, so the device pointer is unknown and the "
+                                           "saved content is recognised by the token alone" );
+                    }
+                    const HRESULT hrRestore = pDev9->SetTexture( 0, prevTex0 );
+                    if ( FAILED( hrRestore ) )
+                    {
+                        ReportReplayIssue( ReplayIssueStage0ProbeRestore,
+                                           "the stage-0 binding could not be restored after the probe, so the live "
+                                           "device is left with the probe token bound" );
+                    }
+                }
+                ReleaseCom( prevTex0 );
+            }
             if ( realStage0Token9 == nullptr )
             {
                 realStage0Token9 = originalStage0Token9;
                 realStage0Token9->AddRef();
             }
         }
-        if ( captureResetState9 == nullptr )
+        if ( !captureBaselineReady )
         {
             if ( captureBaselineDeclined )
                 return false;
-            // Snapshot clean baseline D3D9 states so every shader capture starts from a known state. The block created
-            // below records these values, and every capture applies it before reading the content, so what a capture
-            // sees is the content's own state and not whatever the previous draw left behind.
-            //
-            // These writes go onto the live device, and the caller reaches the restore only after the whole capture
-            // has run. A capture that returns earlier - a distance-culled pass, for instance - would therefore leave
-            // the device on this baseline for the native draws that follow. A second block is taken before the first
-            // write and applied back before this function returns, so the device is handed back exactly as it was
-            // found and the baseline survives only inside the block.
+            // Applying this clean baseline every capture gives passes a known start instead of the prior draw's state.
+            // Baseline writes hit the live device; the state block below saves and restores the found state right away.
             IDirect3DStateBlock9* preDefaultsState9 = nullptr;
             // The block is what hands the found state back, so the baseline below is written only once the block
-            // exists. Without it every write would outlive this function, and the second block created at the end of
-            // this branch would still make the function report success while the device stayed on the baseline.
+            // exists. Without it, every write would outlive this call and report success on a leaked baseline.
             const HRESULT hrPreDefaultsState9 = pDev9->CreateStateBlock( D3DSBT_ALL, &preDefaultsState9 );
             if ( FAILED( hrPreDefaultsState9 ) || preDefaultsState9 == nullptr )
             {
@@ -2609,139 +3138,108 @@ struct CMtaShaderBridge::Impl
                 return false;
             }
 
-            pDev9->SetVertexShader( nullptr );
-            pDev9->SetPixelShader( nullptr );
-            for ( DWORD s = 0; s < 8; ++s )
+            const SBaselineWriteResult baseline = ApplyCleanD3D9CaptureBaseline( pDev9 );
+            if ( FAILED( baseline.firstRefused ) )
             {
-                pDev9->SetTexture( s, nullptr );
-                pDev9->SetSamplerState( s, D3DSAMP_MINFILTER, D3DTEXF_LINEAR );
-                pDev9->SetSamplerState( s, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR );
-                pDev9->SetSamplerState( s, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR );
-                pDev9->SetSamplerState( s, D3DSAMP_ADDRESSU, D3DTADDRESS_WRAP );
-                pDev9->SetSamplerState( s, D3DSAMP_ADDRESSV, D3DTADDRESS_WRAP );
-                pDev9->SetSamplerState( s, D3DSAMP_ADDRESSW, D3DTADDRESS_WRAP );
-                pDev9->SetSamplerState( s, D3DSAMP_MAXANISOTROPY, 1 );
-                pDev9->SetSamplerState( s, D3DSAMP_BORDERCOLOR, 0 );
-            }
-            pDev9->SetRenderState( D3DRS_ZENABLE, D3DZB_TRUE );
-            pDev9->SetRenderState( D3DRS_ZWRITEENABLE, TRUE );
-            pDev9->SetRenderState( D3DRS_ZFUNC, D3DCMP_LESSEQUAL );
-            pDev9->SetRenderState( D3DRS_ALPHABLENDENABLE, FALSE );
-            pDev9->SetRenderState( D3DRS_SRCBLEND, D3DBLEND_ONE );
-            pDev9->SetRenderState( D3DRS_DESTBLEND, D3DBLEND_ZERO );
-            pDev9->SetRenderState( D3DRS_BLENDOP, D3DBLENDOP_ADD );
-            pDev9->SetRenderState( D3DRS_SEPARATEALPHABLENDENABLE, FALSE );
-            pDev9->SetRenderState( D3DRS_SRCBLENDALPHA, D3DBLEND_ONE );
-            pDev9->SetRenderState( D3DRS_DESTBLENDALPHA, D3DBLEND_ZERO );
-            pDev9->SetRenderState( D3DRS_BLENDOPALPHA, D3DBLENDOP_ADD );
-            pDev9->SetRenderState( D3DRS_ALPHATESTENABLE, FALSE );
-            pDev9->SetRenderState( D3DRS_ALPHAREF, 0 );
-            pDev9->SetRenderState( D3DRS_ALPHAFUNC, D3DCMP_ALWAYS );
-            pDev9->SetRenderState( D3DRS_CULLMODE, D3DCULL_CCW );
-            pDev9->SetRenderState( D3DRS_FILLMODE, D3DFILL_SOLID );
-            const float zero = 0.0f;
-            DWORD zeroDw = 0;
-            std::memcpy( &zeroDw, &zero, sizeof( DWORD ) );
-            pDev9->SetRenderState( D3DRS_DEPTHBIAS, zeroDw );
-            pDev9->SetRenderState( D3DRS_SLOPESCALEDEPTHBIAS, zeroDw );
-            pDev9->SetRenderState( D3DRS_COLORWRITEENABLE, 0xF );
-            pDev9->SetRenderState( D3DRS_SRGBWRITEENABLE, FALSE );
-            pDev9->SetTextureStageState( 0, D3DTSS_COLOROP, D3DTOP_MODULATE );
-            pDev9->SetTextureStageState( 0, D3DTSS_COLORARG1, D3DTA_TEXTURE );
-            pDev9->SetTextureStageState( 0, D3DTSS_COLORARG2, D3DTA_DIFFUSE );
-            pDev9->SetTextureStageState( 0, D3DTSS_ALPHAOP, D3DTOP_MODULATE );
-            pDev9->SetTextureStageState( 0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE );
-            pDev9->SetTextureStageState( 0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE );
-            pDev9->SetTextureStageState( 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE );
-            // These are the fixed-function lighting and fog defaults a translated shader expects to read. Left at
-            // whatever the device happened to hold at startup, the captured reset state would bake that into every
-            // replay, and a shader that samples the fog or material source would read an unrelated value.
-            pDev9->SetRenderState( D3DRS_LIGHTING, TRUE );
-            pDev9->SetRenderState( D3DRS_COLORVERTEX, TRUE );
-            pDev9->SetRenderState( D3DRS_DIFFUSEMATERIALSOURCE, D3DMCS_COLOR1 );
-            pDev9->SetRenderState( D3DRS_AMBIENTMATERIALSOURCE, D3DMCS_MATERIAL );
-            pDev9->SetRenderState( D3DRS_EMISSIVEMATERIALSOURCE, D3DMCS_MATERIAL );
-            pDev9->SetRenderState( D3DRS_SPECULARMATERIALSOURCE, D3DMCS_COLOR2 );
-            pDev9->SetRenderState( D3DRS_FOGENABLE, FALSE );
-            pDev9->SetRenderState( D3DRS_LOCALVIEWER, FALSE );
-            pDev9->SetRenderState( D3DRS_NORMALIZENORMALS, FALSE );
-            pDev9->SetRenderState( D3DRS_TEXTUREFACTOR, 0xFFFFFFFF );
-            const HRESULT hrCaptureResetState9 = pDev9->CreateStateBlock( D3DSBT_ALL, &captureResetState9 );
-            if ( FAILED( hrCaptureResetState9 ) || captureResetState9 == nullptr )
-            {
-                // The baseline is already on the live device and no block records it, so the found state is handed
-                // back before the capture is declined. Returning here with the writes still applied would leave every
-                // native draw that follows on this baseline, which is the state the first block exists to prevent.
-                preDefaultsState9->Apply();
+                // Partial baseline is live, so restore found state before declining; read that result too so a failed restore is named.
+                const HRESULT hrHandback = preDefaultsState9->Apply();
                 ReleaseCom( preDefaultsState9 );
                 captureBaselineDeclined = true;
                 ReportReplayIssue( ReplayIssueCaptureBaseline,
-                                   "the state block recording the capture baseline could not be created, so the capture baseline is declined" );
+                                   SUCCEEDED( hrHandback )
+                                       ? "a write establishing the capture baseline was refused, so the capture baseline is declined"
+                                       : "a write establishing the capture baseline was refused and the found state could not be put back, so every later draw runs on part of it" );
                 return false;
             }
 
             // The apply here is what keeps the baseline from outliving this function on any path that does not reach
             // the capture restore. The block taken before the first write is what makes that possible, and its create
-            // is checked above for exactly that reason.
-            preDefaultsState9->Apply();
+            // is checked above for exactly that reason. A refused hand-back is declined instead of leaving the baseline live.
+            const HRESULT hrHandback = preDefaultsState9->Apply();
             ReleaseCom( preDefaultsState9 );
+            if ( FAILED( hrHandback ) )
+            {
+                captureBaselineDeclined = true;
+                ReportReplayIssue( ReplayIssueCaptureBaseline,
+                                   "the state recorded before the capture baseline could not be put back, so the capture baseline is declined" );
+                return false;
+            }
+            captureBaselineReady = true;
         }
-        return originalStage0Token9 != nullptr && captureResetState9 != nullptr;
+        return originalStage0Token9 != nullptr && captureBaselineReady;
     }
 
     bool GetOrCompileVS( IDirect3DVertexShader9* pVS9, EMtaVertexFormat fmt,
                          ID3D11VertexShader*& outVS, ID3D11InputLayout*& outIL )
     {
-        uint64_t key = static_cast<uint64_t>( fmt ) * 0x9E3779B97F4A7C15ULL;
+        uint64_t key = 0;
         std::vector<unsigned char> bytecode;
         if ( pVS9 != nullptr )
         {
-            // Reading the bytecode back is the expensive part of a cache hit, so a shader object already read
-            // once answers from this map instead. What is stored is the bytecode hash alone, and the format is
-            // folded in afterwards: the input layout follows the format, and one shader object is met with each
-            // of them, so a single entry per object would hand the second format the layout built for the first.
             auto ptrIt = vsBytecodeKey.find( pVS9 );
             if ( ptrIt != vsBytecodeKey.end() )
             {
-                const uint64_t bytecodeKey = ptrIt->second;
-                key = bytecodeKey * 0x9E3779B97F4A7C15ULL + static_cast<uint64_t>( fmt ) * 0xC2B2AE3D27D4EB4FULL;
-                // The map holds the hash alone, so a format this shader object has not answered for yet reaches the
-                // disassembly with an empty bytecode buffer and caches a dead entry. Dropping the map entry sends this
-                // call through the readback below, and the next format answers from the cache above instead.
-                if ( vsCache.find( key ) == vsCache.end() )
+                const uint64_t derived = ptrIt->second * 0x9E3779B97F4A7C15ULL +
+                                         static_cast<uint64_t>( fmt ) * 0xC2B2AE3D27D4EB4FULL;
+                auto cachedIt = vsCache.find( derived );
+                if ( cachedIt != vsCache.end() )
                 {
-                    ptrIt->first->Release();
-                    vsBytecodeKey.erase( ptrIt );
-                    ptrIt = vsBytecodeKey.end();
+                    if ( !cachedIt->second.transient )
+                    {
+                        outVS = cachedIt->second.vs;
+                        outIL = cachedIt->second.il;
+                        return outVS != nullptr && outIL != nullptr;
+                    }
+                    // Drop transient compile/create failure so a later draw retries readback and compile.
+                    ReleaseCom( cachedIt->second.vs );
+                    ReleaseCom( cachedIt->second.il );
+                    vsCache.erase( cachedIt );
                 }
             }
-            if ( ptrIt == vsBytecodeKey.end() )
+            if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pVS9 ), sizeof( void* ) ) )
+                return false;
+            const uintptr_t* vt = *reinterpret_cast<const uintptr_t* const*>( pVS9 );
+            using TGetFn = HRESULT ( __stdcall * )( void*, void*, UINT* );
+            if ( !IsReadableMem( reinterpret_cast<uintptr_t>( vt ), ( kShader9SlotGetFunction + 1 ) * sizeof( void* ) ) )
+                return false;
+            auto pfnGetFn = reinterpret_cast<TGetFn>( vt[kShader9SlotGetFunction] );
+            UINT size = 0;
+            if ( FAILED( pfnGetFn( pVS9, nullptr, &size ) ) || size == 0 || size > ( 1u << 20 ) )
+                return false;
+            bytecode.resize( size );
+            if ( FAILED( pfnGetFn( pVS9, bytecode.data(), &size ) ) )
+                return false;
+            const uint64_t bytecodeKey = HashBytesFNV1a( bytecode.data(), bytecode.size(), 0x9E3779B97F4A7C15ULL );
+            key = bytecodeKey * 0x9E3779B97F4A7C15ULL +
+                  static_cast<uint64_t>( fmt ) * 0xC2B2AE3D27D4EB4FULL;
+            if ( ptrIt != vsBytecodeKey.end() )
             {
-                if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pVS9 ), sizeof( void* ) ) )
-                    return false;
-                const uintptr_t* vt = *reinterpret_cast<const uintptr_t* const*>( pVS9 );
-                using TGetFn = HRESULT ( __stdcall * )( void*, void*, UINT* );
-                auto pfnGetFn = reinterpret_cast<TGetFn>( vt[kShader9SlotGetFunction] );
-                UINT size = 0;
-                if ( FAILED( pfnGetFn( pVS9, nullptr, &size ) ) || size == 0 || size > ( 1u << 20 ) )
-                    return false;
-                bytecode.resize( size );
-                if ( FAILED( pfnGetFn( pVS9, bytecode.data(), &size ) ) )
-                    return false;
-                const uint64_t bytecodeKey = HashBytesFNV1a( bytecode.data(), bytecode.size(), 0x9E3779B97F4A7C15ULL );
-                key = bytecodeKey * 0x9E3779B97F4A7C15ULL + static_cast<uint64_t>( fmt ) * 0xC2B2AE3D27D4EB4FULL;
-                // One reference is held per map slot, released where the slot is cleared.
+                if ( ptrIt->second != bytecodeKey )
+                    ptrIt->second = bytecodeKey;
+            }
+            else
+            {
                 pVS9->AddRef();
                 vsBytecodeKey[pVS9] = bytecodeKey;
             }
+        }
+        else
+        {
+            key = static_cast<uint64_t>( fmt ) * 0x9E3779B97F4A7C15ULL;
         }
 
         auto it = vsCache.find( key );
         if ( it != vsCache.end() )
         {
-            outVS = it->second.vs;
-            outIL = it->second.il;
-            return outVS != nullptr && outIL != nullptr;
+            if ( !it->second.transient )
+            {
+                outVS = it->second.vs;
+                outIL = it->second.il;
+                return outVS != nullptr && outIL != nullptr;
+            }
+            ReleaseCom( it->second.vs );
+            ReleaseCom( it->second.il );
+            vsCache.erase( it );
         }
 
         std::string hlsl, err;
@@ -2759,14 +3257,25 @@ struct CMtaShaderBridge::Impl
                                          D3D_DISASM_ENABLE_DEFAULT_VALUE_PRINTS, nullptr, &asmBlob ) ) || !asmBlob )
             {
                 // Cached as failed, because the bytecode cannot change for this hash. Without the negative entry the
-                // disassembly is retried on every draw that reaches this shader.
+                // disassembly would retry every draw; caching it silently would hide why the replica renders nothing.
+                ReportReplayIssue( ReplayIssueVSDisassemble,
+                                   "a vertex shader could not be disassembled, so every draw that uses it replays with no replica" );
                 vsCache[key] = CachedVSEntry{};
                 return false;
             }
             if ( !CMtaShaderBridge::TranslateD3D9AsmToSM4HLSL( static_cast<const char*>( asmBlob->GetBufferPointer() ),
                                                               false, static_cast<int>( fmt ), hlsl, err ) )
             {
-                g_pDebug->printError( std::string( "MtaShaderBridge VS translate failed: " ) + err );
+                try
+                {
+                    // Logged 1 time per session, so include the shader key to identify which shader failed.
+                    std::ostringstream text;
+                    text << "MtaShaderBridge VS translate failed for key " << std::hex << key << ": " << err;
+                    MtaShaderBridgeDebugError( text.str().c_str() );
+                }
+                catch ( ... )
+                {
+                }
                 vsCache[key] = CachedVSEntry{};
                 return false;
             }
@@ -2777,9 +3286,20 @@ struct CMtaShaderBridge::Impl
         if ( FAILED( D3DCompile( hlsl.data(), hlsl.size(), "MtaBridgeVS", nullptr, nullptr,
                                  "main", "vs_4_0", 0, 0, &dxbc, &errBlob ) ) || !dxbc )
         {
-            const char* msg = errBlob ? static_cast<const char*>( errBlob->GetBufferPointer() ) : "unknown compile error";
-            g_pDebug->printError( std::string( "MtaShaderBridge VS compile failed: " ) + msg );
-            vsCache[key] = CachedVSEntry{};
+            try
+            {
+                const char* msg = errBlob ? static_cast<const char*>( errBlob->GetBufferPointer() ) : "unknown compile error";
+                std::ostringstream text;
+                text << "MtaShaderBridge VS compile failed for key " << std::hex << key << ": " << msg;
+                MtaShaderBridgeDebugError( text.str().c_str() );
+            }
+            catch ( ... )
+            {
+            }
+            // Mark transient: an out-of-memory compile may succeed later or on a new device.
+            CachedVSEntry refusal{};
+            refusal.transient = true;
+            vsCache[key] = refusal;
             return false;
         }
 
@@ -2787,11 +3307,19 @@ struct CMtaShaderBridge::Impl
         if ( FAILED( device->CreateVertexShader( dxbc->GetBufferPointer(), dxbc->GetBufferSize(), nullptr, &entry.vs ) ) )
         {
             // A shader that compiles but will not create is otherwise negative-cached with nothing written, leaving a
-            // replica that silently renders nothing for as long as the session lasts.
-            std::ostringstream text;
-            text << "MtaShaderBridge VS create failed for key " << std::hex << key;
-            g_pDebug->printError( text.str() );
-            vsCache[key] = CachedVSEntry{};
+            // replica that renders nothing silently. Mark the entry transient since the failure can die with the device.
+            try
+            {
+                std::ostringstream text;
+                text << "MtaShaderBridge VS create failed for key " << std::hex << key;
+                MtaShaderBridgeDebugError( text.str().c_str() );
+            }
+            catch ( ... )
+            {
+            }
+            CachedVSEntry refusal{};
+            refusal.transient = true;
+            vsCache[key] = refusal;
             return false;
         }
 
@@ -2831,13 +3359,21 @@ struct CMtaShaderBridge::Impl
         if ( FAILED( device->CreateInputLayout( layout.data(), layout.size(), dxbc->GetBufferPointer(),
                                                 dxbc->GetBufferSize(), &entry.il ) ) )
         {
-            // Reported like the create gate above: the negative entry below is permanent, and a refused mesh renders with nothing saying why.
-            std::ostringstream text;
-            text << "MtaShaderBridge VS input layout create failed for key " << std::hex << key
-                 << " and vertex format " << static_cast<int>( fmt );
-            g_pDebug->printError( text.str() );
+            // Report like the create gate; the cached refusal outlives the draw and would silence later mesh failures.
+            try
+            {
+                std::ostringstream text;
+                text << "MtaShaderBridge VS input layout create failed for key " << std::hex << key
+                     << " and vertex format " << static_cast<int>( fmt );
+                MtaShaderBridgeDebugError( text.str().c_str() );
+            }
+            catch ( ... )
+            {
+            }
             ReleaseCom( entry.vs );
-            vsCache[key] = CachedVSEntry{};
+            CachedVSEntry refusal{};
+            refusal.transient = true;
+            vsCache[key] = refusal;
             return false;
         }
 
@@ -2857,19 +3393,25 @@ struct CMtaShaderBridge::Impl
             auto ptrIt = psBytecodeKey.find( pPS9 );
             if ( ptrIt != psBytecodeKey.end() )
             {
-                auto cacheIt = psCache.find( ptrIt->second );
-                if ( cacheIt != psCache.end() )
+                auto cachedIt = psCache.find( ptrIt->second );
+                if ( cachedIt != psCache.end() )
                 {
-                    outPS = cacheIt->second.ps;
-                    return outPS != nullptr;
+                    if ( !cachedIt->second.transient )
+                    {
+                        outPS = cachedIt->second.ps;
+                        return outPS != nullptr;
+                    }
+                    // Drop transient compile/create failure so a later draw retries bytecode read and compile.
+                    ReleaseCom( cachedIt->second.ps );
+                    psCache.erase( cachedIt );
                 }
-                ptrIt->first->Release();
-                psBytecodeKey.erase( ptrIt );
             }
             if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pPS9 ), sizeof( void* ) ) )
                 return false;
             const uintptr_t* vt = *reinterpret_cast<const uintptr_t* const*>( pPS9 );
             using TGetFn = HRESULT ( __stdcall * )( void*, void*, UINT* );
+            if ( !IsReadableMem( reinterpret_cast<uintptr_t>( vt ), ( kShader9SlotGetFunction + 1 ) * sizeof( void* ) ) )
+                return false;
             auto pfnGetFn = reinterpret_cast<TGetFn>( vt[kShader9SlotGetFunction] );
             UINT size = 0;
             if ( FAILED( pfnGetFn( pPS9, nullptr, &size ) ) || size == 0 || size > ( 1u << 20 ) )
@@ -2877,19 +3419,31 @@ struct CMtaShaderBridge::Impl
             bytecode.resize( size );
             if ( FAILED( pfnGetFn( pPS9, bytecode.data(), &size ) ) )
                 return false;
-            key = HashBytesFNV1a( bytecode.data(), bytecode.size(), key );
-            pPS9->AddRef();
-            psBytecodeKey[pPS9] = key;
+            key = HashBytesFNV1a( bytecode.data(), bytecode.size(), 0x517CC1B727220A95ULL );
+            if ( ptrIt != psBytecodeKey.end() )
+                ptrIt->second = key;
+            else
+            {
+                pPS9->AddRef();
+                psBytecodeKey[pPS9] = key;
+            }
         }
 
         auto it = psCache.find( key );
         if ( it != psCache.end() )
         {
-            outPS = it->second.ps;
-            return outPS != nullptr;
+            if ( !it->second.transient )
+            {
+                outPS = it->second.ps;
+                return outPS != nullptr;
+            }
+            ReleaseCom( it->second.ps );
+            psCache.erase( it );
         }
 
         std::string hlsl, err;
+        // Assembly-parsed colour mask; fixed-function stays 0 and publication adds target 0.
+        unsigned parsedColorMask = 0u;
         // Same gate as the vertex side: the clock read is skipped once the record can no longer be written.
         const ULONGLONG translateStart = ( frameCounter <= 5 ) ? GetTickCount64() : 0;
         if ( pPS9 == nullptr )
@@ -2903,14 +3457,24 @@ struct CMtaShaderBridge::Impl
                                          D3D_DISASM_ENABLE_DEFAULT_VALUE_PRINTS, nullptr, &asmBlob ) ) || !asmBlob )
             {
                 // Cached as failed, because the bytecode cannot change for this hash. Without the negative entry the
-                // disassembly is retried on every draw that reaches this shader.
+                // disassembly would retry each draw; caching it silently would hide why the replica is missing.
+                ReportReplayIssue( ReplayIssuePSDisassemble,
+                                   "a pixel shader could not be disassembled, so every draw that uses it replays with no replica" );
                 psCache[key] = CachedPSEntry{};
                 return false;
             }
             if ( !CMtaShaderBridge::TranslateD3D9AsmToSM4HLSL( static_cast<const char*>( asmBlob->GetBufferPointer() ),
-                                                              true, 0, hlsl, err ) )
+                                                              true, 0, hlsl, err, &parsedColorMask ) )
             {
-                g_pDebug->printError( std::string( "MtaShaderBridge PS translate failed: " ) + err );
+                try
+                {
+                    std::ostringstream text;
+                    text << "MtaShaderBridge PS translate failed for key " << std::hex << key << ": " << err;
+                    MtaShaderBridgeDebugError( text.str().c_str() );
+                }
+                catch ( ... )
+                {
+                }
                 psCache[key] = CachedPSEntry{};
                 return false;
             }
@@ -2921,47 +3485,60 @@ struct CMtaShaderBridge::Impl
         if ( FAILED( D3DCompile( hlsl.data(), hlsl.size(), "MtaBridgePS", nullptr, nullptr,
                                  "main", "ps_4_0", 0, 0, &dxbc, &errBlob ) ) || !dxbc )
         {
-            const char* msg = errBlob ? static_cast<const char*>( errBlob->GetBufferPointer() ) : "unknown compile error";
-            g_pDebug->printError( std::string( "MtaShaderBridge PS compile failed: " ) + msg );
-            psCache[key] = CachedPSEntry{};
+            try
+            {
+                const char* msg = errBlob ? static_cast<const char*>( errBlob->GetBufferPointer() ) : "unknown compile error";
+                std::ostringstream text;
+                text << "MtaShaderBridge PS compile failed for key " << std::hex << key << ": " << msg;
+                MtaShaderBridgeDebugError( text.str().c_str() );
+            }
+            catch ( ... )
+            {
+            }
+            // Mark transient: an out-of-memory compile may succeed later or on a new device.
+            CachedPSEntry refusal{};
+            refusal.transient = true;
+            psCache[key] = refusal;
             return false;
         }
 
         CachedPSEntry entry{};
         if ( FAILED( device->CreatePixelShader( dxbc->GetBufferPointer(), dxbc->GetBufferSize(), nullptr, &entry.ps ) ) )
         {
-            // Reported like the vertex create gate: the negative entry below is permanent, so later draws are refused in silence.
-            std::ostringstream text;
-            text << "MtaShaderBridge PS create failed for key " << std::hex << key;
-            g_pDebug->printError( text.str() );
-            psCache[key] = CachedPSEntry{};
+            // Report like the vertex create gate; the cached refusal would otherwise fail later draws silently.
+            try
+            {
+                std::ostringstream text;
+                text << "MtaShaderBridge PS create failed for key " << std::hex << key;
+                MtaShaderBridgeDebugError( text.str().c_str() );
+            }
+            catch ( ... )
+            {
+            }
+            CachedPSEntry refusal{};
+            refusal.transient = true;
+            psCache[key] = refusal;
             return false;
         }
 
-        // The generated body declares an SV_Target slot exactly for the outputs the assembly writes, so the emitted
-        // text is the record of how many targets this shader fills. Every slot above 0 is checked rather than slot 1
-        // alone, because a shader that fills only a later slot still needs one the replay cannot supply.
-        //
-        // Reflection is asked first: it reads the outputs the compiler actually kept, while a text search matches the
-        // declaration wherever it appears, including one the compiler dropped. The scan is the fallback for a blob
-        // reflection cannot read, so a shader whose outputs cannot be counted is still classified as it was before,
-        // and a shader reflection read as declaring no colour output keeps that answer instead of being rescanned.
+        // Replica always declares SV_Target0 plus higher parsed bits, so published mask = parse | 1.
+        entry.writesColorMask = parsedColorMask | 1u;
+        // Reflection mismatch means the compiler dropped a target the source fills; UINT32_MAX means unreadable and is skipped.
         const uint32_t reflectedMask = WritesColorMaskFromReflection( dxbc->GetBufferPointer(), dxbc->GetBufferSize() );
-        if ( reflectedMask != UINT32_MAX )
+        if ( reflectedMask != UINT32_MAX && reflectedMask != entry.writesColorMask )
         {
-            entry.writesColorMask = reflectedMask;
-        }
-        else
-        {
-            entry.writesColorMask = 1u;
-            for ( unsigned c = 1; c < 4; ++c )
+            try
             {
-                // Matched without regard to case, against the same name the generators write and the reflection
-                // detector compares. A shader whose declaration was spelled differently is still classified rather
-                // than being read as single-target, which is the answer that lets a multi-target draw overwrite the
-                // scene.
-                if ( ContainsIgnoringCase( hlsl, std::string( kColorOutputSemantic ) + std::to_string( c ) ) )
-                    entry.writesColorMask |= ( 1u << c );
+                std::ostringstream text;
+                text << "the compiled replica declares a different set of colour outputs than the assembly writes, so a "
+                        "target the source fills has none (assembly 0x" << entry.writesColorMask
+                     << ", replica 0x" << reflectedMask << ")";
+                ReportReplayIssue( ReplayIssueColorMaskReflectedDisagree, text.str().c_str() );
+            }
+            catch ( ... )
+            {
+                ReportReplayIssue( ReplayIssueColorMaskReflectedDisagree,
+                                   "the compiled replica declares a different set of colour outputs than the assembly writes" );
             }
         }
         psCache[key] = entry;
@@ -3006,6 +3583,15 @@ struct CMtaShaderBridge::Impl
     {
         if ( pTex9 == nullptr || pDev9 == nullptr || device == nullptr || context == nullptr )
             return nullptr;
+
+        // Validate object and full vtable span through UnlockRect before any virtual call; also covers the derived calls.
+        if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pTex9 ), sizeof( void* ) ) )
+            return nullptr;
+        {
+            void** const vt = *reinterpret_cast<void***>( pTex9 );
+            if ( !IsReadableMem( reinterpret_cast<uintptr_t>( vt ), ( kTexture9SlotUnlockRect + 1 ) * sizeof( void* ) ) )
+                return nullptr;
+        }
 
         // Checked before the per-texture descriptor work: a texture bound by many draws derives 1 descriptor, not 1 per bind.
         auto fastLookup = texCache.find( pTex9 );
@@ -3324,6 +3910,7 @@ struct CMtaShaderBridge::Impl
             if ( isDynamic && entry.shared9Surf != nullptr && entry.mipMirror == 1 )
             {
                 // Mirror and target are 1 surface to the driver, so a GPU copy refreshes it whole, with no readback or upload.
+                // Drop the shared surface after a refused copy; keep readback for this entry instead of retrying every frame.
                 auto* srcTex = static_cast<IDirect3DTexture9*>( pTex9 );
                 IDirect3DSurface9* pSrcSurf = nullptr;
                 bool copied = false;
@@ -3396,14 +3983,12 @@ struct CMtaShaderBridge::Impl
             td.Format = fmt11;
             td.SampleDesc.Count = 1;
             td.Usage = D3D11_USAGE_DEFAULT;
-            // The render-target bit is a precondition of the generate-mips misc flag rather than a hint, so a
-            // chain texture must carry both. The levels GenerateMips fills are still read through the shader
-            // resource view below, which is why the resource is bound as both.
-            td.BindFlags = D3D11_BIND_SHADER_RESOURCE |
-                           ( mipAuto ? D3D11_BIND_RENDER_TARGET : 0 );
             // A dynamic target cannot be polled cheaply, so its mirror is worth sharing; a refusal just clears the bit.
             const bool shareable = isDynamic && !isCube && arraySlices == 1 && !mipAuto && srcMipLevels == 1 &&
                                    ( desc.Usage & D3DUSAGE_RENDERTARGET ) != 0;
+            // GenerateMips and D3D9 shared-mirror opens need BIND_RENDER_TARGET; SRV is still needed for sampling.
+            td.BindFlags = D3D11_BIND_SHADER_RESOURCE |
+                           ( ( mipAuto || shareable ) ? D3D11_BIND_RENDER_TARGET : 0 );
             td.MiscFlags = ( isCube ? D3D11_RESOURCE_MISC_TEXTURECUBE : 0 ) |
                            ( mipAuto ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0 ) |
                            ( shareable ? D3D11_RESOURCE_MISC_SHARED : 0 );
@@ -3474,11 +4059,17 @@ struct CMtaShaderBridge::Impl
                      pShareRes != nullptr && SUCCEEDED( pShareRes->GetSharedHandle( &hShare ) ) && hShare != nullptr )
                 {
                     IDirect3DTexture9* pShared9 = nullptr;
-                    if ( SUCCEEDED( pDev9->CreateTexture( desc.Width, desc.Height, 1, 0, desc.Format, D3DPOOL_DEFAULT,
-                                                          &pShared9, &hShare ) ) &&
-                         pShared9 != nullptr && SUCCEEDED( pShared9->GetSurfaceLevel( 0, &entry.shared9Surf ) ) )
+                    const HRESULT hrMirrorOpen = pDev9->CreateTexture( desc.Width, desc.Height, 1, D3DUSAGE_RENDERTARGET,
+                                                                      desc.Format, D3DPOOL_DEFAULT, &pShared9, &hShare );
+                    if ( FAILED( hrMirrorOpen ) || pShared9 == nullptr )
                     {
-                        // Acquired in the condition above; a surface that did not arrive is reported once below.
+                        ReportReplayIssue( ReplayIssueSharedMirrorOpen,
+                                          "the shared-mirror D3D9 texture could not be opened, so this mirror keeps using the readback upload path" );
+                    }
+                    else if ( FAILED( pShared9->GetSurfaceLevel( 0, &entry.shared9Surf ) ) || entry.shared9Surf == nullptr )
+                    {
+                        ReportReplayIssue( ReplayIssueSharedMirrorLevel,
+                                          "the shared-mirror D3D9 level 0 surface could not be obtained, so this mirror keeps using the readback upload path" );
                     }
                     ReleaseCom( pShared9 );
                 }
@@ -3744,36 +4335,6 @@ struct CMtaShaderBridge::Impl
         return ss;
     }
 
-    // Re-asserts the render states the capture baseline touches. The proxy writes straight to the device, so a read-back is its value.
-    // Read it as the set of states this function re-asserts through the proxy, not as the list that restores them. The
-    // restore is the state block recorded before the capture ran, and one of those puts back every state the capture
-    // touched, so a state missing from this list is restored by the block rather than left behind; what an omission
-    // costs is that the state is not re-asserted here. Nor is the list the baseline's set: it carries states the
-    // baseline never writes, so it can be neither read as that set nor edited as though it were.
-    void ResyncProxyRenderStates( IDirect3DDevice9* pDev9 )
-    {
-        static const D3DRENDERSTATETYPE kStates[] = {
-            D3DRS_LIGHTING, D3DRS_AMBIENT, D3DRS_SPECULARENABLE, D3DRS_ALPHABLENDENABLE, D3DRS_SRCBLEND,
-            D3DRS_DESTBLEND, D3DRS_BLENDOP, D3DRS_SEPARATEALPHABLENDENABLE, D3DRS_SRCBLENDALPHA,
-            D3DRS_DESTBLENDALPHA, D3DRS_ALPHATESTENABLE, D3DRS_ALPHAREF, D3DRS_ALPHAFUNC, D3DRS_ZENABLE,
-            D3DRS_ZWRITEENABLE, D3DRS_ZFUNC, D3DRS_CULLMODE, D3DRS_DEPTHBIAS, D3DRS_SLOPESCALEDEPTHBIAS,
-            D3DRS_POINTSPRITEENABLE, D3DRS_COLORWRITEENABLE, D3DRS_FILLMODE, D3DRS_SHADEMODE,
-            D3DRS_SCISSORTESTENABLE, D3DRS_STENCILENABLE, D3DRS_MULTISAMPLEANTIALIAS, D3DRS_SRGBWRITEENABLE,
-            // Texture factor, vertex colour and the material-source selectors, re-asserted with the rest.
-            D3DRS_FOGENABLE, D3DRS_FOGCOLOR, D3DRS_FOGSTART, D3DRS_FOGEND, D3DRS_FOGDENSITY,
-            D3DRS_TEXTUREFACTOR, D3DRS_COLORVERTEX, D3DRS_DIFFUSEMATERIALSOURCE, D3DRS_AMBIENTMATERIALSOURCE,
-            D3DRS_EMISSIVEMATERIALSOURCE, D3DRS_SPECULARMATERIALSOURCE,
-            // The last 3 states the baseline sets. Named here means read and written by the loop below; the restore is the state block.
-            D3DRS_LOCALVIEWER, D3DRS_NORMALIZENORMALS, D3DRS_BLENDOPALPHA };
-
-        for ( D3DRENDERSTATETYPE state : kStates )
-        {
-            DWORD value = 0;
-            if ( SUCCEEDED( pDev9->GetRenderState( state, &value ) ) )
-                pDev9->SetRenderState( state, value );
-        }
-    }
-
     // The mapped shader parameters read the bound declaration to decide whether the geometry carries normals. Nothing
     // is ever drawn through this declaration: it exists so that question is answered affirmatively while the parameters
     // are applied, and the game's own layout is bound again immediately afterwards.
@@ -3840,13 +4401,28 @@ struct CMtaShaderBridge::Impl
             // than on the saved value, which is zero when nothing was read.
             if ( SUCCEEDED( pDev9->GetRenderState( D3DRS_AMBIENT, &outSavedAmbient ) ) )
             {
-                pDev9->SetRenderState( D3DRS_AMBIENT, ambient );
-                outAmbientChanged = true;
+                if ( SUCCEEDED( pDev9->SetRenderState( D3DRS_AMBIENT, ambient ) ) )
+                    outAmbientChanged = true;
+                else
+                    ReportReplayIssue( ReplayIssueSceneOverrideHandback,
+                                       "the ambient write was refused, so this frame draws without the configured ambient" );
+            }
+            else
+            {
+                ReportSceneSunRefusal( sceneSunReadRefusedReported,
+                                      "the ambient state could not be read, so this frame draws without the configured ambient" );
             }
         }
 
         BOOL enabled = FALSE;
-        if ( SUCCEEDED( pDev9->GetLightEnable( 0, &enabled ) ) && enabled )
+        // If light-enable read failed, leave the slot alone: exit would otherwise disable whatever was there.
+        if ( FAILED( pDev9->GetLightEnable( 0, &enabled ) ) )
+        {
+            ReportReplayIssue( ReplayIssueLightEnableRead,
+                               "the sun light slot could not be read, so this frame draws without the installed sun" );
+            return;
+        }
+        if ( enabled )
             return;
 
         // The table holds 16 entries and the game steps its index with a mask of 15, so a value at or above the extent
@@ -3870,16 +4446,28 @@ struct CMtaShaderBridge::Impl
         light.Ambient.b = light.Diffuse.b * 0.25f;
         light.Ambient.a = 1.0f;
 
-        // The definition outlives this call and a state block does not carry light definitions, so the slot is read
+        // The definition outlives this call and the baseline carries no lights, so the slot is read
         // before it is overwritten and handed back to the caller with the enable flag.
         if ( FAILED( pDev9->GetLight( 0, &outSavedLight ) ) )
+        {
+            ReportSceneSunRefusal( sceneSunReadRefusedReported,
+                                  "the sun light definition could not be read, so this frame draws without the installed sun" );
             return;
+        }
 
         if ( SUCCEEDED( pDev9->SetLight( 0, &light ) ) )
         {
             outLightChanged = true;
             if ( SUCCEEDED( pDev9->LightEnable( 0, TRUE ) ) )
                 outAddedLight = true;
+            else
+                ReportReplayIssue( ReplayIssueSceneOverrideHandback,
+                                   "enabling the sun light was refused, so this frame draws without the installed sun" );
+        }
+        else
+        {
+            ReportSceneSunRefusal( sceneSunWriteRefusedReported,
+                                  "writing the sun light was refused, so this frame draws without the installed sun" );
         }
     }
 
@@ -3907,7 +4495,12 @@ struct CMtaShaderBridge::Impl
         void* pEffectWrap = nullptr;
         void* pEffectObj = nullptr;
         auto chainIt = itemChainCache.find( pShaderItem );
-        if ( chainIt != itemChainCache.end() )
+        // Released effects leave stale pointers readable, so re-prove all 3 spans here (cached proof lasts 1 frame).
+        const bool bChainCached = chainIt != itemChainCache.end() &&
+                                  IsObjectSpanReadable( chainIt->second.pShaderInst, kShaderInstOffWrap + sizeof( void* ), g_validationEpoch ) &&
+                                  IsObjectSpanReadable( chainIt->second.pEffectWrap, kEffectWrapOffEffect + sizeof( void* ), g_validationEpoch ) &&
+                                  IsObjectSpanReadable( chainIt->second.pEffectObj, sizeof( void* ), g_validationEpoch );
+        if ( bChainCached )
         {
             fMaxDistanceSq = chainIt->second.fMaxDistanceSq;
             pShaderInst = chainIt->second.pShaderInst;
@@ -3916,6 +4509,8 @@ struct CMtaShaderBridge::Impl
         }
         else
         {
+            if ( chainIt != itemChainCache.end() )
+                itemChainCache.erase( chainIt );
             fMaxDistanceSq = *reinterpret_cast<const float*>( reinterpret_cast<uintptr_t>( pShaderItem ) + kShaderItemOffMaxDistSq );
 
             pShaderInst = *reinterpret_cast<void* const*>( reinterpret_cast<uintptr_t>( pShaderItem ) + kShaderItemOffInstance );
@@ -3948,20 +4543,49 @@ struct CMtaShaderBridge::Impl
         // RenderHook's DSV and its GreaterEqual depth state, while DEPTHBUFFER carries a standard-Z copy produced
         // by the bridge's depth convert pass. A shader that mixes the two must convert, and gProjection must not
         // be changed to the standard form without also flipping the depth comparison.
-        D3DMATRIX d3dWorld{}, d3dView{}, d3dProj{};
+        D3DMATRIX identityMatrix{};
+        identityMatrix._11 = 1.0f;
+        identityMatrix._22 = 1.0f;
+        identityMatrix._33 = 1.0f;
+        identityMatrix._44 = 1.0f;
+        D3DMATRIX d3dWorld = identityMatrix;
+        D3DMATRIX d3dView = identityMatrix;
+        D3DMATRIX d3dProj = identityMatrix;
         RwMatrixToD3DMATRIX( pWorldMatrix, d3dWorld );
-        if ( mainView != nullptr && mainRevProj != nullptr )
+        // Read view/projection separately so 1 refusal doesnt drop the other; each failed slot falls back to identity.
+        bool viewReadOk = true;
+        if ( mainView != nullptr )
         {
             std::memcpy( &d3dView, mainView, sizeof( d3dView ) );
+        }
+        else if ( FAILED( pDev9->GetTransform( D3DTS_VIEW, &d3dView ) ) )
+        {
+            d3dView = identityMatrix;
+            viewReadOk = false;
+        }
+        bool projReadOk = true;
+        if ( mainRevProj != nullptr )
+        {
             std::memcpy( &d3dProj, mainRevProj, sizeof( d3dProj ) );
         }
-        else
+        else if ( FAILED( pDev9->GetTransform( D3DTS_PROJECTION, &d3dProj ) ) )
         {
-            pDev9->GetTransform( D3DTS_VIEW, &d3dView );
-            pDev9->GetTransform( D3DTS_PROJECTION, &d3dProj );
+            d3dProj = identityMatrix;
+            projReadOk = false;
+        }
+        const bool transformReadOk = viewReadOk && projReadOk;
+        if ( !transformReadOk )
+        {
+            const char* const message =
+                !viewReadOk && !projReadOk
+                    ? "the camera view and projection transforms could not be read, so the replay uses the identity for both and this draw keeps its place"
+                    : !viewReadOk
+                        ? "the camera view transform could not be read, so the replay uses the identity for it and this draw keeps its place"
+                        : "the camera projection transform could not be read, so the replay uses the identity for it and this draw keeps its place";
+            ReportReplayIssue( ReplayIssueSceneTransformRead, message );
         }
 
-        if ( std::isfinite( fMaxDistanceSq ) && fMaxDistanceSq > 0.0f )
+        if ( transformReadOk && std::isfinite( fMaxDistanceSq ) && fMaxDistanceSq > 0.0f )
         {
             const float camX = -( d3dView._41 * d3dView._11 + d3dView._42 * d3dView._12 + d3dView._43 * d3dView._13 );
             const float camY = -( d3dView._41 * d3dView._21 + d3dView._42 * d3dView._22 + d3dView._43 * d3dView._23 );
@@ -4020,22 +4644,71 @@ struct CMtaShaderBridge::Impl
         if ( !EnsureD3D9CaptureHelpers( pDev9 ) )
             return false;
 
-        // Apply default clean state + Reversed-Z camera matrices + material diffuse onto D3D9.
-        // D3DSBT_ALL hands back every render state on apply, so this is needed only where that apply failed.
+        // Save caller state before baseline writes; write clean baseline directly instead of a state block.
+        SFoundCaptureState9 found;
+        const SFoundStateTransferResult foundReadResult = ReadFoundCaptureState9( pDev9, found );
+        if ( foundReadResult.renderRefused != 0 )
+        {
+            ReportRefusalDetail( ReplayIssueFoundRenderRead,
+                                 "a found render state could not be read, so the restore leaves the baseline in that slot",
+                                 foundReadResult.renderRefused, foundReadResult.renderFirst );
+        }
+        if ( foundReadResult.samplerRefused != 0 )
+        {
+            ReportRefusalDetail( ReplayIssueFoundSamplerRead,
+                                 "a found sampler state could not be read, so the restore leaves the baseline in that slot",
+                                 foundReadResult.samplerRefused, foundReadResult.samplerFirst );
+        }
+        if ( foundReadResult.stageRefused != 0 )
+        {
+            ReportRefusalDetail( ReplayIssueFoundStageRead,
+                                 "a found texture-stage state could not be read, so the restore leaves the baseline in that slot",
+                                 foundReadResult.stageRefused, foundReadResult.stageFirst );
+        }
+        if ( foundReadResult.textureRefused != 0 )
+        {
+            ReportRefusalDetail( ReplayIssueFoundTextureRead,
+                                 "a found stage texture could not be read, so the restore leaves the baseline binding in that stage",
+                                 foundReadResult.textureRefused, foundReadResult.textureFirst );
+        }
         ++g_bridgeCost.captures;
-        ++g_bridgeCost.stateBlockApplies;
-        const HRESULT restoreResult = captureResetState9->Apply();
-        if ( FAILED( restoreResult ) )
-            ResyncProxyRenderStates( pDev9 );
+        ++g_bridgeCost.baselineWrites;
+        const SBaselineWriteResult baselineWrites = ApplyCleanD3D9CaptureBaseline( pDev9 );
+        if ( baselineWrites.refused != 0 )
+        {
+            g_bridgeCost.baselineWriteRefusals += baselineWrites.refused;
+            // Dont retry refused setters; report the refusal and capture with the slots that did take.
+            ReportRefusalDetail( ReplayIssueCaptureBaselineWrite,
+                                 "a write establishing the capture baseline was refused, so this draw replays on a partly written baseline",
+                                 baselineWrites.refused, baselineWrites.firstRefused );
+        }
 
         IDirect3DVertexDeclaration9* savedDecl9 = nullptr;
-        pDev9->GetVertexDeclaration( &savedDecl9 );
+        const HRESULT hrDeclRead = pDev9->GetVertexDeclaration( &savedDecl9 );
+        const bool declReadOk = SUCCEEDED( hrDeclRead );
+        if ( !declReadOk )
+            ReleaseCom( savedDecl9 );
+        bool declApplied = false;
         // Im3D vertices carry no normal, so a declaration that exposes one hands the shader a zero vector and the
         // diffuse term collapses to the ambient value. The stock declaration stays in place for that format.
         if ( baseGeometry.vertexFormat != EMtaVertexFormat::Im3D )
         {
             if ( IDirect3DVertexDeclaration9* normalDecl9 = EnsureNormalDeclaration( pDev9 ) )
-                pDev9->SetVertexDeclaration( normalDecl9 );
+            {
+                const HRESULT hrDeclWrite = pDev9->SetVertexDeclaration( normalDecl9 );
+                if ( SUCCEEDED( hrDeclWrite ) )
+                    declApplied = true;
+                else
+                    ReportRefusalDetail( ReplayIssueDeclarationWrite,
+                                         "the normal vertex declaration install was refused, so this capture keeps the caller's declaration",
+                                         1, hrDeclWrite );
+            }
+        }
+        if ( declApplied && !declReadOk )
+        {
+            ReportRefusalDetail( ReplayIssueStateRead,
+                                 "the caller's vertex declaration could not be read, so the bridge declaration is cleared on hand-back instead of restoring the caller's",
+                                 1, hrDeclRead );
         }
 
         bool sunAdded = false;
@@ -4046,8 +4719,10 @@ struct CMtaShaderBridge::Impl
         EnsureSceneSunLight( pDev9, sunAdded, savedAmbient, ambientChanged, savedLight, lightChanged );
 
         pDev9->SetTransform( D3DTS_WORLD, &d3dWorld );
-        pDev9->SetTransform( D3DTS_VIEW, &d3dView );
-        pDev9->SetTransform( D3DTS_PROJECTION, &d3dProj );
+        if ( viewReadOk )
+            pDev9->SetTransform( D3DTS_VIEW, &d3dView );
+        if ( projReadOk )
+            pDev9->SetTransform( D3DTS_PROJECTION, &d3dProj );
 
         // Read before it is overwritten so the exit can hand it back. A read that fails leaves the struct zeroed and
         // reports nothing about what the device held, so the flag keeps a failed read from being written back as a
@@ -4085,57 +4760,117 @@ struct CMtaShaderBridge::Impl
             pDev9->SetRenderState( D3DRS_ZFUNC, D3DCMP_LESSEQUAL );
         }
 
-        // The arities below are the ones these calls are made with, not ones this code established. The resolver
-        // records where each entry point is and that its opening bytes reload this, which every framed method does,
-        // so it cannot tell a two-argument method from a four-argument one, and the two thunk entries forward the
-        // caller's argument block untouched. A 32-bit callee pops its own arguments, so an arity that is too small
-        // leaves the caller's frame short on return and the damage appears in its locals rather than at the call. The
-        // observation that would settle each one is a disassembly of the resolved entry counting the argument dwords
-        // it pops, inside the bytes the resolver already reads.
-        using TVoidThisCall = void ( __thiscall * )( void* );
-        using TBeginThisCall = HRESULT ( __thiscall * )( void*, unsigned int*, DWORD, bool );
-        using TEndThisCall = HRESULT ( __thiscall * )( void*, bool );
-
-        // The block applied at the top of this call is applied again here, so every write the capture made below that
-        // point is handed back on the paths that actually return: the transforms, the render states, the sampler
-        // states and the texture stage states the block recorded return in one step. The material is written back
-        // separately, because the capture overwrote it and handing back the block does not establish that it carries
-        // one. The transforms go last, because the block returns the transforms recorded when it was created and the
-        // frame is drawing with the camera's.
-        auto restoreCaptureBracket = [&]()
+        // Restore declaration, light and ambient before passes and from the bracket below; handed-back flag makes 2nd call a no-op.
+        bool sceneOverridesHandedBack = false;
+        auto restoreSceneOverrides = [&]()
         {
-            ++g_bridgeCost.stateBlockApplies;
-            captureResetState9->Apply();
-            if ( bMaterialCaptured )
-                pDev9->SetMaterial( &savedMaterial9 );
-            bridge->RestoreMainD3D9Transforms( pDev9 );
+            if ( sceneOverridesHandedBack )
+                return;
+            sceneOverridesHandedBack = true;
+            HRESULT hrFailure = S_OK;
+            uint32_t refused = 0;
+            auto note = [&hrFailure, &refused]( HRESULT hr )
+            {
+                if ( FAILED( hr ) )
+                {
+                    ++refused;
+                    if ( hrFailure == S_OK )
+                        hrFailure = hr;
+                }
+            };
+            if ( declApplied )
+            {
+                if ( declReadOk )
+                    note( pDev9->SetVertexDeclaration( savedDecl9 ) );
+                else
+                {
+                    // Caller declaration unreadable, so clear to null instead of claiming the original was restored.
+                    note( pDev9->SetVertexDeclaration( nullptr ) );
+                }
+            }
+            ReleaseCom( savedDecl9 );
+            if ( sunAdded )
+                note( pDev9->LightEnable( 0, FALSE ) );
+            if ( lightChanged )
+                note( pDev9->SetLight( 0, &savedLight ) );
+            if ( ambientChanged )
+                note( pDev9->SetRenderState( D3DRS_AMBIENT, savedAmbient ) );
+            if ( refused != 0 )
+            {
+                g_bridgeCost.baselineRestoreRefusals += refused;
+                ReportRefusalDetail( ReplayIssueSceneOverrideHandback,
+                                     "a scene override could not be handed back, so the device keeps part of the capture scene state",
+                                     refused, hrFailure );
+            }
         };
 
-        reinterpret_cast<TVoidThisCall>( pfnApplyParams )( pShaderInst );
-        reinterpret_cast<TVoidThisCall>( pfnApplyCommon )( pEffectWrap );
-        reinterpret_cast<TVoidThisCall>( pfnApplyMapped )( pEffectWrap );
+        // Restore found state, then transforms and material separately; refused writes counted apart from write/restore counts.
+        auto restoreCaptureBracket = [&]()
+        {
+            ++g_bridgeCost.baselineRestores;
+            restoreSceneOverrides();
+            const SFoundStateTransferResult restored = RestoreFoundCaptureState9( pDev9, found );
+            if ( restored.renderRefused != 0 )
+            {
+                g_bridgeCost.baselineRestoreRefusals += restored.renderRefused;
+                ReportRefusalDetail( ReplayIssueFoundRenderRestore,
+                                     "a found render state could not be written back, so the device keeps the capture value in that slot",
+                                     restored.renderRefused, restored.renderFirst );
+            }
+            if ( restored.samplerRefused != 0 )
+            {
+                g_bridgeCost.baselineRestoreRefusals += restored.samplerRefused;
+                ReportRefusalDetail( ReplayIssueFoundSamplerRestore,
+                                     "a found sampler state could not be written back, so the device keeps the capture value in that slot",
+                                     restored.samplerRefused, restored.samplerFirst );
+            }
+            if ( restored.stageRefused != 0 )
+            {
+                g_bridgeCost.baselineRestoreRefusals += restored.stageRefused;
+                ReportRefusalDetail( ReplayIssueFoundStageRestore,
+                                     "a found texture-stage state could not be written back, so the device keeps the capture value in that slot",
+                                     restored.stageRefused, restored.stageFirst );
+            }
+            if ( restored.textureRefused != 0 )
+            {
+                g_bridgeCost.baselineRestoreRefusals += restored.textureRefused;
+                ReportRefusalDetail( ReplayIssueFoundTextureRestore,
+                                     "a found stage texture could not be written back, so that stage keeps the capture binding",
+                                     restored.textureRefused, restored.textureFirst );
+            }
+            if ( bMaterialCaptured )
+            {
+                const HRESULT hrMaterial = pDev9->SetMaterial( &savedMaterial9 );
+                if ( FAILED( hrMaterial ) )
+                {
+                    ++g_bridgeCost.baselineRestoreRefusals;
+                    ReportRefusalDetail( ReplayIssueMaterialRestore,
+                                         "the found material could not be written back, so the device keeps the capture material",
+                                         1, hrMaterial );
+                }
+            }
+            if ( FAILED( bridge->RestoreMainD3D9Transforms( pDev9 ) ) )
+                ++g_bridgeCost.baselineRestoreRefusals;
+        };
+
+        MtaCallVoidThisCall( reinterpret_cast<void*>( pfnApplyParams ), pShaderInst );
+        MtaCallVoidThisCall( reinterpret_cast<void*>( pfnApplyCommon ), pEffectWrap );
+        MtaCallVoidThisCall( reinterpret_cast<void*>( pfnApplyMapped ), pEffectWrap );
 
         // The declaration, light and ambient above exist only so the parameters just applied see them. The draw fetches
         // through the game's own layout and lights, so each one is handed back before any pass runs.
-        pDev9->SetVertexDeclaration( savedDecl9 );
-        ReleaseCom( savedDecl9 );
-        if ( sunAdded )
-            pDev9->LightEnable( 0, FALSE );
-        if ( lightChanged )
-            pDev9->SetLight( 0, &savedLight );
-        if ( ambientChanged )
-            pDev9->SetRenderState( D3DRS_AMBIENT, savedAmbient );
+        restoreSceneOverrides();
 
         unsigned int numPasses = 0;
         // The pass count is passed first and the state flag second, which is the order this entry point was reached
         // through rather than the order the documented interface lists. Both readings stay open: nothing here measured
         // which one this target takes, and the trailing bool has no counterpart in the documented signature at all.
-        const HRESULT hrBegin = reinterpret_cast<TBeginThisCall>( pfnEffectBegin )( pEffectWrap, &numPasses, kMtaD3DXFXDoNotSaveShaderState, true );
+        const HRESULT hrBegin = MtaCallBeginThisCall( reinterpret_cast<void*>( pfnEffectBegin ), pEffectWrap, &numPasses, kMtaD3DXFXDoNotSaveShaderState, true );
         if ( SUCCEEDED( hrBegin ) && numPasses == 0 )
         {
             // A Begin that succeeded has to be closed even when the active technique holds no passes, or the effect
             // stays inside its Begin block and refuses every later Begin.
-            reinterpret_cast<TEndThisCall>( pfnEffectEnd )( pEffectWrap, true );
+            MtaCallEndThisCall( reinterpret_cast<void*>( pfnEffectEnd ), pEffectWrap, true );
         }
         if ( FAILED( hrBegin ) || numPasses == 0 )
         {
@@ -4167,22 +4902,34 @@ struct CMtaShaderBridge::Impl
         for ( unsigned int pass = 0; pass < numPasses; ++pass )
         {
             if ( FAILED( pfnBeginPass( pEffectObj, pass ) ) )
+            {
+                // Capture stops at the refused pass; log the pass index so a shorter replay is explained.
+                std::ostringstream text;
+                text << "the effect pass " << pass << " of " << numPasses
+                     << " could not be begun, so the passes after it are not captured";
+                ReportReplayIssue( ReplayIssuePassBegin, text.str().c_str() );
                 break;
+            }
 
             IDirect3DVertexShader9* pVS9 = nullptr;
             IDirect3DPixelShader9* pPS9 = nullptr;
-            pDev9->GetVertexShader( &pVS9 );
-            pDev9->GetPixelShader( &pPS9 );
+            // Refused shader read leaves null like fixed-function, so drop the pass instead of synthesizing the wrong body.
+            const bool shadersRead = SUCCEEDED( pDev9->GetVertexShader( &pVS9 ) ) &&
+                                     SUCCEEDED( pDev9->GetPixelShader( &pPS9 ) );
+            if ( !shadersRead )
+                ReportReplayIssue( ReplayIssueShaderObjectRead,
+                                   "the pass's shader objects could not be read, so the pass is not captured" );
 
             ID3D11VertexShader* dx11VS = nullptr;
             ID3D11InputLayout* dx11IL = nullptr;
             ID3D11PixelShader* dx11PS = nullptr;
-            const bool compiled = GetOrCompileVS( pVS9, baseGeometry.vertexFormat, dx11VS, dx11IL ) &&
+            const bool compiled = shadersRead &&
+                                  GetOrCompileVS( pVS9, baseGeometry.vertexFormat, dx11VS, dx11IL ) &&
                                   GetOrCompilePS( pPS9, dx11PS );
 
             if ( compiled )
             {
-                // Built in place: the record carries 64 skin matrices, so a local would cost 2 moves instead of 1.
+                // Build the record in place; copying a local would duplicate its 8 bindings/samplers and state keys.
                 queuedDraws.push_back( baseGeometry );
                 CapturedPassDraw& cap = queuedDraws.back();
                 if ( cap.vb != nullptr ) cap.vb->AddRef();
@@ -4201,11 +4948,17 @@ struct CMtaShaderBridge::Impl
                 cap.vsConstOffset = static_cast<uint32_t>( vsBase );
                 cap.psConstOffset = static_cast<uint32_t>( psBase );
 
-                // Read VS constants from D3D9 device.
-                pDev9->GetVertexShaderConstantF( 0, &vsCB.vc[0][0], 256 );
-                pDev9->GetVertexShaderConstantI( 0, &vsCB.vi[0][0], 16 );
+                // Arena slot is value-initialized, so a refused VS constant read leaves it clear instead of carrying the prior draw.
+                if ( FAILED( pDev9->GetVertexShaderConstantF( 0, &vsCB.vc[0][0], 256 ) ) )
+                    ReportReplayIssue( ReplayIssueVSFloatConstantRead,
+                                       "the vertex shader float constants could not be read, so the replay runs with them cleared" );
+                if ( FAILED( pDev9->GetVertexShaderConstantI( 0, &vsCB.vi[0][0], 16 ) ) )
+                    ReportReplayIssue( ReplayIssueVSIntConstantRead,
+                                       "the vertex shader integer constants could not be read, so the replay runs with them cleared" );
                 BOOL vbArr[32]{};
-                pDev9->GetVertexShaderConstantB( 0, vbArr, 16 );
+                if ( FAILED( pDev9->GetVertexShaderConstantB( 0, vbArr, 16 ) ) )
+                    ReportReplayIssue( ReplayIssueVSBoolConstantRead,
+                                       "the vertex shader boolean constants could not be read, so the replay runs with them taken as false" );
                 uint32_t vbMask = 0;
                 for ( int b = 0; b < 16; ++b )
                     if ( vbArr[b] ) vbMask |= ( 1u << b );
@@ -4214,11 +4967,13 @@ struct CMtaShaderBridge::Impl
                 std::memcpy( vsCB.worldMat, &d3dWorld, sizeof( d3dWorld ) );
                 std::memcpy( vsCB.viewMat, &d3dView, sizeof( d3dView ) );
                 std::memcpy( vsCB.projMat, &d3dProj, sizeof( d3dProj ) );
-                // These reads depend only on effect, pass and layer, so the memo holds that triple's copy for the frame.
+                // Memo keys on wrap/technique, effect, pass and layer.
                 PassStateMemo* memo = nullptr;
                 for ( size_t mi = 0; mi < kPassStateMemoSlots; ++mi )
                 {
-                    if ( passStateMemo[mi].valid && passStateMemo[mi].effectObj == pEffectObj
+                    if ( passStateMemo[mi].valid && passStateMemo[mi].frame == frameCounter
+                         && passStateMemo[mi].effectWrap == pEffectWrap
+                         && passStateMemo[mi].effectObj == pEffectObj
                          && passStateMemo[mi].pass == pass && passStateMemo[mi].layer == isLayer )
                     {
                         memo = &passStateMemo[mi];
@@ -4226,19 +4981,51 @@ struct CMtaShaderBridge::Impl
                     }
                 }
                 const bool memoHit = ( memo != nullptr );
-                // Both probes leave the destination alone on a hit, so the bool says whether a value arrived at all.
-                auto probeRS = [pDev9, memoHit]( D3DRENDERSTATETYPE state, DWORD* out ) -> bool
+                // probeRS/probeTSS only write out on a miss; a failed read keeps its default and is reported 1 time.
+                auto probeRS = [this, pDev9, memoHit]( D3DRENDERSTATETYPE state, DWORD* out ) -> bool
                 {
-                    return !memoHit && SUCCEEDED( pDev9->GetRenderState( state, out ) );
+                    if ( memoHit )
+                        return false;
+                    if ( FAILED( pDev9->GetRenderState( state, out ) ) )
+                    {
+                        ReportReplayIssue( ReplayIssueStateRead, "a state read failed, so its capture carries the default" );
+                        return false;
+                    }
+                    return true;
                 };
-                auto probeTSS = [pDev9, memoHit]( DWORD stage, D3DTEXTURESTAGESTATETYPE type, DWORD* out ) -> bool
+                auto probeTSS = [this, pDev9, memoHit]( DWORD stage, D3DTEXTURESTAGESTATETYPE type, DWORD* out ) -> bool
                 {
-                    return !memoHit && SUCCEEDED( pDev9->GetTextureStageState( stage, type, out ) );
+                    if ( memoHit )
+                        return false;
+                    if ( FAILED( pDev9->GetTextureStageState( stage, type, out ) ) )
+                    {
+                        ReportReplayIssue( ReplayIssueStageStateRead, "a texture-stage read failed, so its capture carries the default" );
+                        return false;
+                    }
+                    return true;
+                };
+                // Per-draw state reads bypass the pass-state memo.
+                auto readEachDraw = [this, pDev9]( D3DRENDERSTATETYPE state, DWORD& out ) -> bool
+                {
+                    DWORD dwScratch = 0;
+                    if ( FAILED( pDev9->GetRenderState( state, &dwScratch ) ) )
+                    {
+                        // Failed read keeps the default; report 1 time.
+                        ReportReplayIssue( ReplayIssueStateRead, "a state read failed, so its capture carries the default" );
+                        return false;
+                    }
+                    out = dwScratch;
+                    return true;
                 };
 
                 // World, view, projection and texture matrices: the producer sets these per draw, so they bypass the memo.
-                D3DMATRIX texMat0{};
-                pDev9->GetTransform( D3DTS_TEXTURE0, &texMat0 );
+                D3DMATRIX texMat0 = identityMatrix;
+                if ( FAILED( pDev9->GetTransform( D3DTS_TEXTURE0, &texMat0 ) ) )
+                {
+                    texMat0 = identityMatrix;
+                    ReportReplayIssue( ReplayIssueTextureTransformRead,
+                                       "the texture transform could not be read, so its capture carries the identity" );
+                }
                 std::memcpy( vsCB.texMat0, &texMat0, sizeof( texMat0 ) );
                 vsCB.matDiffuse[0] = mat9.Diffuse.r;
                 vsCB.matDiffuse[1] = mat9.Diffuse.g;
@@ -4249,27 +5036,34 @@ struct CMtaShaderBridge::Impl
                 vsCB.ffControl[0] = ( cap.vertexFormat == EMtaVertexFormat::Skin ) ? 1.0f : 0.0f;
                 vsCB.ffControl[1] = memoHit ? memo->ffControl1 : ( ( ttff != D3DTTFF_DISABLE ) ? 1.0f : 0.0f );
 
-                // A failed read says nothing about the device, so the count stands; narrowing it confines later captures.
+                // On read failure, drop budget to the floor even if retry fails; report if the floor also refuses.
                 const UINT psConstsToRead = (std::min)( psFloatConstCount9, kPsFloatConstBudgetMax );
                 HRESULT hrPsConsts = pDev9->GetPixelShaderConstantF( 0, &psCB.pc[0][0], psConstsToRead );
                 if ( FAILED( hrPsConsts ) )
                 {
                     std::memset( &psCB.pc[0][0], 0, sizeof( psCB.pc ) );
                     if ( psConstsToRead > kPsFloatConstBudgetMin )
-                        hrPsConsts = pDev9->GetPixelShaderConstantF( 0, &psCB.pc[0][0], kPsFloatConstBudgetMin );
+                    {
+                        const HRESULT hrFloor = pDev9->GetPixelShaderConstantF( 0, &psCB.pc[0][0], kPsFloatConstBudgetMin );
+                        if ( SUCCEEDED( hrFloor ) )
+                            psFloatConstCount9 = kPsFloatConstBudgetMin;
+                        hrPsConsts = hrFloor;
+                    }
                     if ( FAILED( hrPsConsts ) )
                     {
                         std::memset( &psCB.pc[0][0], 0, sizeof( psCB.pc ) );
-                        ReportReplayIssue( ReplayIssueConstantData,
+                        // Write the floor count on failure so later captures dont keep paying the refused read.
+                        psFloatConstCount9 = kPsFloatConstBudgetMin;
+                        ReportReplayIssue( ReplayIssuePSFloatConstantRead,
                                            "the pixel shader float constants could not be read, so the replay runs with them cleared" );
                     }
                 }
                 if ( FAILED( pDev9->GetPixelShaderConstantI( 0, &psCB.pi[0][0], 16 ) ) )
-                    ReportReplayIssue( ReplayIssueConstantData,
+                    ReportReplayIssue( ReplayIssuePSIntConstantRead,
                                        "the pixel shader integer constants could not be read, so the replay runs with them cleared" );
                 BOOL pbArr[32]{};
                 if ( FAILED( pDev9->GetPixelShaderConstantB( 0, pbArr, 16 ) ) )
-                    ReportReplayIssue( ReplayIssueConstantData,
+                    ReportReplayIssue( ReplayIssuePSBoolConstantRead,
                                        "the pixel shader boolean constants could not be read, so the replay runs with them taken as false" );
                 uint32_t pbMask = 0;
                 for ( int b = 0; b < 16; ++b )
@@ -4277,7 +5071,7 @@ struct CMtaShaderBridge::Impl
                 psCB.pbMask[0] = pbMask;
 
                 DWORD dwTFactor = 0xFFFFFFFF;
-                probeRS( D3DRS_TEXTUREFACTOR, &dwTFactor );
+                readEachDraw( D3DRS_TEXTUREFACTOR, dwTFactor );
                 psCB.tfactor[0] = ( ( dwTFactor >> 16 ) & 0xFF ) / 255.0f;
                 psCB.tfactor[1] = ( ( dwTFactor >> 8 ) & 0xFF ) / 255.0f;
                 psCB.tfactor[2] = ( dwTFactor & 0xFF ) / 255.0f;
@@ -4321,13 +5115,16 @@ struct CMtaShaderBridge::Impl
                 // Closing it takes two changes together: a per stage sRGB flag on SamplerStateKey, and an sRGB format
                 // variant per mirror entry so the view the stage binds matches the flag. Reading the state alone
                 // would change nothing, because a linear format view ignores the sampler flag in D3D11.
-                auto readSampler = [pDev9, memoHit]( DWORD stage, D3DSAMPLERSTATETYPE type, DWORD& out ) -> bool
+                auto readSampler = [this, pDev9, memoHit]( DWORD stage, D3DSAMPLERSTATETYPE type, DWORD& out ) -> bool
                 {
                     if ( memoHit )
                         return false;
                     DWORD dwScratch = 0;
                     if ( FAILED( pDev9->GetSamplerState( stage, type, &dwScratch ) ) )
+                    {
+                        ReportReplayIssue( ReplayIssueSamplerRead, "a sampler read failed, so its capture carries the default" );
                         return false;
+                    }
                     out = dwScratch;
                     return true;
                 };
@@ -4335,7 +5132,12 @@ struct CMtaShaderBridge::Impl
                 for ( DWORD s = 0; s < 8; ++s )
                 {
                     IDirect3DBaseTexture9* pTex9 = nullptr;
-                    pDev9->GetTexture( s, &pTex9 );
+                    if ( FAILED( pDev9->GetTexture( s, &pTex9 ) ) )
+                    {
+                        ReleaseCom( pTex9 );
+                        ReportReplayIssue( static_cast<EReplayIssue>( 1ull << ( 47 + s ) ),
+                                           "a bound stage texture could not be read, so that stage replays unbound" );
+                    }
                     if ( pTex9 != nullptr )
                     {
                         if ( s == 0 && ( ( realStage0Token9 != nullptr && pTex9 == realStage0Token9 ) || pTex9 == originalStage0Token9 ) )
@@ -4386,13 +5188,16 @@ struct CMtaShaderBridge::Impl
                 // its destination untouched, so a single shared scratch would hand the next field the value read for
                 // the previous one. Every read below goes through this scratch and assigns only on success, so an
                 // unreadable field keeps the default its own type initialises it to.
-                auto readState = [pDev9, memoHit]( D3DRENDERSTATETYPE state, DWORD& out ) -> bool
+                auto readState = [this, pDev9, memoHit]( D3DRENDERSTATETYPE state, DWORD& out ) -> bool
                 {
                     if ( memoHit )
                         return false;
                     DWORD dwScratch = 0;
                     if ( FAILED( pDev9->GetRenderState( state, &dwScratch ) ) )
+                    {
+                        ReportReplayIssue( ReplayIssueStateRead, "a state read failed, so its capture carries the default" );
                         return false;
+                    }
                     out = dwScratch;
                     return true;
                 };
@@ -4433,13 +5238,14 @@ struct CMtaShaderBridge::Impl
                 CMtaShaderBridge::ConvertD3D9DepthBiasToReversedZDX11( DwordToFloat( dwBias ), DwordToFloat( dwSlopeBias ),
                                                                        cap.rasterKey.depthBias, cap.rasterKey.slopeBias );
 
-                probeRS( D3DRS_BLENDFACTOR, &cap.blendFactor );
-                // Carried per draw for the same reason as the blend factor: Direct3D 11 takes it as a bind argument.
+                // Blend factor and sample mask are per draw; read every capture.
+                readEachDraw( D3DRS_BLENDFACTOR, cap.blendFactor );
                 // Left out, a draw that masked samples would be replayed writing every sample.
-                probeRS( D3DRS_MULTISAMPLEMASK, &cap.sampleMask );
+                readEachDraw( D3DRS_MULTISAMPLEMASK, cap.sampleMask );
 
                 DWORD dwScissor = FALSE;
-                probeRS( D3DRS_SCISSORTESTENABLE, &dwScissor );
+                // Scissor enable is per draw; read every capture for the extent check below.
+                readEachDraw( D3DRS_SCISSORTESTENABLE, dwScissor );
                 cap.rasterKey.scissorEnable = ( dwScissor != 0 ) ? 1 : 0;
                 if ( dwScissor != 0 )
                 {
@@ -4469,11 +5275,17 @@ struct CMtaShaderBridge::Impl
 
                         if ( !scissorProbeRecorded && g_pDebug != nullptr )
                         {
-                            scissorProbeRecorded = true;
-                            std::ostringstream text;
-                            text << "MTA scissor extent: proxy=" << targetWidth << "x" << targetHeight
-                                 << " camera=" << frameWidth << "x" << frameHeight;
-                            g_pDebug->printRecord( text.str() );
+                            try
+                            {
+                                std::ostringstream text;
+                                text << "MTA scissor extent: proxy=" << targetWidth << "x" << targetHeight
+                                     << " camera=" << frameWidth << "x" << frameHeight;
+                                if ( MtaShaderBridgeDebugRecord( text.str().c_str() ) )
+                                    scissorProbeRecorded = true;
+                            }
+                            catch ( ... )
+                            {
+                            }
                         }
 
                         if ( !targetMeasured || frameWidth == 0u || frameHeight == 0u ||
@@ -4488,12 +5300,11 @@ struct CMtaShaderBridge::Impl
                                                "the scissor rectangle was read against a surface of another extent, so the draw is replayed unclipped" );
                         }
                     }
-                    else if ( !memoHit )
+                    else
                     {
                         // An unread rectangle stays zero, and a zero rectangle is empty, so replaying it would clip
                         // the draw away entirely. The test is turned off for this draw instead, which reproduces the
                         // content without the clip rather than reproducing a clip nobody asked for.
-                        // A memo hit is excluded: its rectangle was read on the first capture of the pass and restored below.
                         cap.rasterKey.scissorEnable = 0;
                         ReportReplayIssue( ReplayIssueScissorUnread,
                                            "the scissor rectangle could not be read, so the draw is replayed unclipped" );
@@ -4549,7 +5360,8 @@ struct CMtaShaderBridge::Impl
                 // The copies stay byte-wise so they survive a field added either side; ffStage0 copies 3 of its 4 words.
                 if ( memoHit )
                 {
-                    std::memcpy( &psCB.tfactor[0], memo->tfactor, sizeof( memo->tfactor ) );
+                    // Scissor enable is per draw, so keep this capture's value after copying the memo.
+                    const uint8_t scissorEnableThisDraw = cap.rasterKey.scissorEnable;
                     std::memcpy( &psCB.alphaMeta[0], memo->alphaMeta, sizeof( memo->alphaMeta ) );
                     std::memcpy( &psCB.ffStage0[0], memo->ffStage0, sizeof( memo->ffStage0[0] ) * 3 );
                     std::memcpy( &psCB.ffStage1[0], memo->ffStage1, sizeof( memo->ffStage1 ) );
@@ -4557,9 +5369,7 @@ struct CMtaShaderBridge::Impl
                     cap.blendKey = memo->blendKey;
                     cap.depthKey = memo->depthKey;
                     cap.rasterKey = memo->rasterKey;
-                    cap.blendFactor = memo->blendFactor;
-                    cap.sampleMask = memo->sampleMask;
-                    cap.scissorRect = memo->scissorRect;
+                    cap.rasterKey.scissorEnable = scissorEnableThisDraw;
                     cap.stencilRef = memo->stencilRef;
                 }
                 else
@@ -4573,14 +5383,15 @@ struct CMtaShaderBridge::Impl
                             break;
                         }
                     }
-                    // More keys than slots, so slot 0 is reused and the displaced key returns on a later frame.
+                    // Overflow reuses slot 0; the displaced key is recomputed on its next capture.
                     if ( slot == nullptr )
                         slot = &passStateMemo[0];
+                    slot->effectWrap = pEffectWrap;
                     slot->effectObj = pEffectObj;
                     slot->pass = pass;
                     slot->layer = isLayer;
+                    slot->frame = frameCounter;
                     slot->ffControl1 = vsCB.ffControl[1];
-                    std::memcpy( slot->tfactor, &psCB.tfactor[0], sizeof( slot->tfactor ) );
                     std::memcpy( slot->alphaMeta, &psCB.alphaMeta[0], sizeof( slot->alphaMeta ) );
                     std::memcpy( slot->ffStage0, &psCB.ffStage0[0], sizeof( slot->ffStage0[0] ) * 3 );
                     std::memcpy( slot->ffStage1, &psCB.ffStage1[0], sizeof( slot->ffStage1 ) );
@@ -4588,9 +5399,6 @@ struct CMtaShaderBridge::Impl
                     slot->blendKey = cap.blendKey;
                     slot->depthKey = cap.depthKey;
                     slot->rasterKey = cap.rasterKey;
-                    slot->blendFactor = cap.blendFactor;
-                    slot->sampleMask = cap.sampleMask;
-                    slot->scissorRect = cap.scissorRect;
                     slot->stencilRef = cap.stencilRef;
                     // Written last so a key is never seen as valid before its fields are in place.
                     slot->valid = true;
@@ -4604,7 +5412,7 @@ struct CMtaShaderBridge::Impl
             pfnEndPass( pEffectObj );
         }
 
-        reinterpret_cast<TEndThisCall>( pfnEffectEnd )( pEffectWrap, true );
+        MtaCallEndThisCall( reinterpret_cast<void*>( pfnEffectEnd ), pEffectWrap, true );
         for ( DWORD s = 0; s < 8; ++s )
             pDev9->SetTexture( s, nullptr );
         pDev9->SetVertexShader( nullptr );
@@ -4707,37 +5515,64 @@ void CMtaShaderBridge::BeginFrame()
     {
         if ( g_pDebug != nullptr )
         {
-            std::ostringstream text;
-            text << "MTA span proofs: taken=" << g_spanProofsTaken << " reused=" << g_spanProofsReused
-                 << " frames=" << kProofReportIntervalFrames;
-            g_pDebug->printRecord( text.str() );
+            bool recorded = false;
+            try
+            {
+                std::ostringstream text;
+                text << "MTA span proofs: taken=" << g_spanProofsTaken << " reused=" << g_spanProofsReused
+                     << " frames=" << kProofReportIntervalFrames;
+                recorded = MtaShaderBridgeDebugRecord( text.str().c_str() );
+            }
+            catch ( ... )
+            {
+                recorded = false;
+            }
+            if ( recorded )
+            {
+                g_spanProofsTaken = 0;
+                g_spanProofsReused = 0;
+            }
         }
-        g_spanProofsTaken = 0;
-        g_spanProofsReused = 0;
     }
 
-    // Same interval as the proofs, cleared on every 1 whether or not it printed, so a quiet interval cannot hand on totals.
+    // Same interval as span proofs; clear totals only if the report landed.
     if ( m_pImpl->frameCounter % kProofReportIntervalFrames == 0 )
     {
         if ( g_pDebug != nullptr &&
-             ( g_bridgeCost.captures != 0 || g_bridgeCost.mirrorUploads != 0 || g_bridgeCost.replayedDraws != 0 ) )
+             ( g_bridgeCost.captures != 0 || g_bridgeCost.mirrorUploads != 0 || g_bridgeCost.replayedDraws != 0 ||
+               g_bridgeCost.baselineWriteRefusals != 0 || g_bridgeCost.baselineRestoreRefusals != 0 ) )
         {
             // Built inside a guard: this runs on the frame path and a report is never worth an escaping failure.
+            bool recorded = false;
             try
             {
                 std::ostringstream text;
                 text << "MTA cost over " << kProofReportIntervalFrames << " frames: captures=" << g_bridgeCost.captures
-                     << " stateBlockApplies=" << g_bridgeCost.stateBlockApplies
+                     << " baselineWrites=" << g_bridgeCost.baselineWrites
+                     << " baselineRestores=" << g_bridgeCost.baselineRestores
+                     // Refusals are counted separately; matching write/restore counts dont prove either write landed.
+                     << " baselineImbalance="
+                     << ( g_bridgeCost.baselineWrites >= g_bridgeCost.baselineRestores
+                              ? g_bridgeCost.baselineWrites - g_bridgeCost.baselineRestores
+                              : g_bridgeCost.baselineRestores - g_bridgeCost.baselineWrites )
+                     << " baselineWriteRefusals=" << g_bridgeCost.baselineWriteRefusals
+                     << " baselineRestoreRefusals=" << g_bridgeCost.baselineRestoreRefusals
                      << " replayedDraws=" << g_bridgeCost.replayedDraws
                      << " mirrorUploads=" << g_bridgeCost.mirrorUploads
                      << " mirrorBytes=" << g_bridgeCost.mirrorBytes << " mirrorMs=" << g_bridgeCost.mirrorMs;
-                g_pDebug->printRecord( text.str() );
+                recorded = MtaShaderBridgeDebugRecord( text.str().c_str() );
             }
             catch ( ... )
             {
+                recorded = false;
             }
+            if ( recorded )
+                g_bridgeCost = SBridgeCost{};
         }
-        g_bridgeCost = SBridgeCost{};
+        else if ( g_pDebug != nullptr )
+        {
+            g_bridgeCost = SBridgeCost{};
+        }
     }
 
     // Drop mirrors unserved for a while. The window is a duration in ms so it measures the same at any frame rate.
@@ -4748,7 +5583,8 @@ void CMtaShaderBridge::BeginFrame()
     size_t prunedThisFrame = 0;
     for ( auto it = m_pImpl->texCache.begin(); it != m_pImpl->texCache.end() && prunedThisFrame < kMaxPrunedPerFrame; )
     {
-        if ( nowMs - it->second.lastUsedMs > kTextureIdleMs )        {
+        if ( nowMs - it->second.lastUsedMs > kTextureIdleMs )
+        {
             ++prunedThisFrame;
             ReleaseCom( it->second.srv11 );
             ReleaseCom( it->second.tex11 );
@@ -5025,17 +5861,15 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
         // The queue is emptied every frame and an empty one returns before anything below runs, so a frame that
         // captured nothing and a frame that replayed nothing leave the same trace. One record separates them, and it
         // is written before the return so a permanently empty queue is visible rather than silent.
-        m_pImpl->replayQueueRecorded = true;
         try
         {
             std::ostringstream text;
             text << "MTA replay queue on first pass: " << static_cast<unsigned int>( m_pImpl->queuedDraws.size() ) << " draws";
-            g_pDebug->printRecord( text.str() );
+            if ( MtaShaderBridgeDebugRecord( text.str().c_str() ) )
+                m_pImpl->replayQueueRecorded = true;
         }
         catch ( ... )
         {
-            // Cleared on a failed build so a later pass records it; a record the channel declined isnt covered, since printRecord returns 1 bool for both.
-            m_pImpl->replayQueueRecorded = false;
         }
     }
     if ( m_pImpl == nullptr || m_pImpl->queuedDraws.empty() )
@@ -5343,19 +6177,17 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
             replayRasterKey.depthBias = 1;
             if ( !m_pImpl->depthNudgeRecorded && g_pDebug != nullptr )
             {
-                // Recorded once with the values it acts on, because the nudge moves where every such draw lands.
-                m_pImpl->depthNudgeRecorded = true;
                 // Built inside a guard because this runs between the capture and the restore: an escaping failure would skip the restore.
                 try
                 {
                     std::ostringstream text;
                     text << "MTA replay depth nudge applied: captured bias=" << draw.rasterKey.depthBias
                          << " slope=" << draw.rasterKey.slopeBias;
-                    g_pDebug->printRecord( text.str() );
+                    if ( MtaShaderBridgeDebugRecord( text.str().c_str() ) )
+                        m_pImpl->depthNudgeRecorded = true;
                 }
                 catch ( ... )
                 {
-                    m_pImpl->depthNudgeRecorded = false;
                 }
             }
         }

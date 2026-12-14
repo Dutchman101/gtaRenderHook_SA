@@ -137,22 +137,26 @@ BOOL APIENTRY DllMain( HMODULE hModule,
                              "Patch batch: %lu of this plugin's patch writes %s refused and %s named above, so this "
                              "plugin is running with the hooks that were written and without the rest",
                              ulRefusals, ulRefusals == 1 ? "was" : "were", ulRefusals == 1 ? "is" : "are" );
-                g_pDebug->printError( report );
+                if ( g_pDebug )
+                    g_pDebug->printError( report );
             }
         }
 
         // One line naming the behaviours this build carries, so a log says which build produced it. A fixed literal that
         // changes only when a behaviour changes, with no build time and no version stamp, because a build that embedded one
         // would depend on when it was built rather than on what it was built from.
-        (void)g_pDebug->printRecord( "RenderHook behaviours: value and code sites owned and checked every frame, both "
-                                     "streamed rw object list limits raised from the frame path and from the streaming "
-                                     "hook, D3D device creation staged before assignment, adapter paired only with the "
-                                     "unknown driver type, frame entry points refused while no frame can be drawn, log "
-                                     "dedupe shared across threads, a read only site watch written beside the log, and a "
-                                     "frame stage stamp with a thread that reports whether the process is alive while a "
-                                     "frame is not returning" );
-        // Names this build's diagnostic take. Not on the chain capability line, which a refused run leaves empty.
-        (void)g_pDebug->printRecord( DiagnosticBuildTag() );
+        if ( g_pDebug )
+        {
+            (void)g_pDebug->printRecord( "RenderHook behaviours: value and code sites owned and checked every frame, both "
+                                         "streamed rw object list limits raised from the frame path and from the streaming "
+                                         "hook, D3D device creation staged before assignment, adapter paired only with the "
+                                         "unknown driver type, frame entry points refused while no frame can be drawn, log "
+                                         "dedupe shared across threads, a read only site watch written beside the log, and a "
+                                         "frame stage stamp with a thread that reports whether the process is alive while a "
+                                         "frame is not returning" );
+            // Build diagnostic tag, kept off the chain capability line that a refused run leaves empty.
+            (void)g_pDebug->printRecord( DiagnosticBuildTag() );
+        }
 
         break;
     case DLL_THREAD_ATTACH:

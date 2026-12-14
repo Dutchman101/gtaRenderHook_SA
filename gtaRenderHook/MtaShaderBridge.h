@@ -104,11 +104,13 @@ public:
     void RenderPostTonemapDraws();
 
     // Public static helpers used both at runtime and in standalone translator checks.
+    // outColorMask, when given, receives the assembly parse's colour mask for the published replay.
     static bool TranslateD3D9AsmToSM4HLSL( const char*  asmText,
                                             bool         isPixelShader,
                                             int          vertexFormat,
                                             std::string& outHlsl,
-                                            std::string& outErr );
+                                            std::string& outErr,
+                                            unsigned*    outColorMask = nullptr );
 
     static bool SynthesizeFixedFunctionHLSL( bool         isPixelShader,
                                              int          vertexFormat,
