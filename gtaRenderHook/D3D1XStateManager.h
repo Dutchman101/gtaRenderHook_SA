@@ -299,6 +299,13 @@ public:
     */
     bool IsRasterDescRequiresUpdate();
     /*!
+        Returns a rasterizer state object for the description, taking a reference the caller must release. A description
+        already in the cache is answered by the cached object, so toggling one raster field around a draw stops paying a
+        create and a destroy per toggle. The key is exactly the field set IsRasterDescRequiresUpdate compares, which is
+        also every field CreateRasterizerState reads.
+    */
+    ID3D11RasterizerState* ResolveRasterState( ID3D11Device* dev, const D3D11_RASTERIZER_DESC& desc );
+    /*!
         Returns true if blend state has been changed.
     */
     bool IsBlendDescRequiresUpdate();
@@ -437,6 +444,17 @@ private:
     bool						m_bIndexBufferReqUpdate = false;
     bool						m_bVertexBufferReqUpdate = false;
     bool						m_bRenderTargetReqUpdate = false;
+
+    // Kept per description: a toggle costs 2 binds, not 2 create and destroy pairs. A replacement drops the cache's own reference only.
+    struct SRasterStateCacheEntry
+    {
+        D3D11_RASTERIZER_DESC	desc{};
+        ID3D11RasterizerState*	pState = nullptr;
+    };
+    static constexpr size_t		kRasterStateCacheCapacity = 48;
+    SRasterStateCacheEntry		m_rasterStateCache[kRasterStateCacheCapacity];
+    size_t						m_rasterStateCacheCount = 0;
+    size_t						m_rasterStateCacheNext = 0;
 };
 extern CD3D1XStateManager* g_pStateMgr;
 #endif // D3D1XStateManager_h__

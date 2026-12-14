@@ -16,6 +16,11 @@
 bool CD3DRenderer::s_bModeDecided = false;
 bool CD3DRenderer::s_bModeDecidedByRestore = false;
 
+// How often the host mode index is read until one arrives: about a second at 60 Hz, one loader-lock entry per read.
+static const unsigned int kHostModeSampleInterval = 64;
+static unsigned int s_uiHostModeSampleCountdown = 0;
+static bool s_bHostModeIndexSeen = false;
+
 // Single place the rate gets rounded, so the filter, the swap chain and the video mode cant disagree.
 static UINT DisplayModeRefreshHz( const DXGI_MODE_DESC& mode )
 {
@@ -509,17 +514,17 @@ bool CD3DRenderer::InitDevice()
         if ( storedWidth > 0 && storedHeight > 0 )
         {
             // The host offers no rate anywhere in its settings, so a stored rate records what an earlier build picked
-            // rather than a choice made by the player. The fastest rate at the stored size is taken and the stored value
-            // is only reported, never used to pick.
+            // rather than a player choice and is only reported, never used to pick; rates rank in whole Hz, so 60000/1001 and 60/1 tie.
             UINT bestRate = 0;
             for ( UINT i = 0; i < m_vAdapterModes.size(); i++ )
             {
                 const DXGI_MODE_DESC& mode = m_vAdapterModes[i];
                 if ( static_cast<int>( mode.Width ) != storedWidth || static_cast<int>( mode.Height ) != storedHeight )
                     continue;
-                if ( bRestored && mode.RefreshRate.Numerator <= bestRate )
+                const UINT modeRate = DisplayModeRefreshHz( mode );
+                if ( bRestored && modeRate <= bestRate )
                     continue;
-                bestRate = mode.RefreshRate.Numerator;
+                bestRate = modeRate;
                 restoreIndex = i;
                 bRestored = true;
                 restoreSource = "the previous session, at the fastest rate it offered";
@@ -542,7 +547,7 @@ bool CD3DRenderer::InitDevice()
         char modeRecord[224];
         snprintf( modeRecord, sizeof( modeRecord ),
                   "Display mode record: desktop %ux%u at %u Hz, stored %dx%d at %d Hz, host index %s, %u modes listed.",
-                  m_desktopMode.Width, m_desktopMode.Height, m_desktopMode.RefreshRate.Numerator, storedWidth, storedHeight,
+                  m_desktopMode.Width, m_desktopMode.Height, DisplayModeRefreshHz( m_desktopMode ), storedWidth, storedHeight,
                   storedRefresh, hostIndexText, static_cast<unsigned>( m_vAdapterModes.size() ) );
         g_pDebug->printRecord( modeRecord );
         if ( storedWidth > 0 && storedHeight > 0 )
@@ -553,7 +558,7 @@ bool CD3DRenderer::InitDevice()
                 if ( static_cast<int>( candidate.Width ) != storedWidth || static_cast<int>( candidate.Height ) != storedHeight )
                     continue;
                 snprintf( modeRecord, sizeof( modeRecord ), "Display mode candidate [%u] %ux%u at %u Hz.", i, candidate.Width,
-                          candidate.Height, candidate.RefreshRate.Numerator );
+                          candidate.Height, DisplayModeRefreshHz( candidate ) );
                 g_pDebug->printRecord( modeRecord );
             }
         }
@@ -1021,8 +1026,17 @@ void CD3DRenderer::ObserveHostMode()
     unsigned int hostModeIndex = 0;
     // A refused read records nothing rather than recording a zero the host never chose, and it keeps nothing in
     // m_uiObservedHostMode so a later frame that can read the address still records its choice.
+    // Thinned, not dropped: reading is the only way to learn that a host reports an index, so after the first the read runs every frame.
+    if ( !s_bHostModeIndexSeen && s_uiHostModeSampleCountdown != 0 )
+    {
+        s_uiHostModeSampleCountdown--;
+        return;
+    }
+    s_uiHostModeSampleCountdown = kHostModeSampleInterval;
     if ( !ReadHostModeIndex( hostModeIndex ) )
         return;
+    if ( hostModeIndex != 0 )
+        s_bHostModeIndexSeen = true;
     // A single field answers 2 questions and the answers coincide: "already observed" and "boot value seen and skipped".
     if ( hostModeIndex == m_uiObservedHostMode )
         return;
@@ -1057,11 +1071,11 @@ void CD3DRenderer::ObserveHostMode()
     m_uiObservedHostMode = hostModeIndex;
     if ( gDebugSettings.GetInt( "ModeWidth" ) == static_cast<int>( chosen.Width )
         && gDebugSettings.GetInt( "ModeHeight" ) == static_cast<int>( chosen.Height )
-        && gDebugSettings.GetInt( "ModeRefresh" ) == static_cast<int>( chosen.RefreshRate.Numerator ) )
+        && gDebugSettings.GetInt( "ModeRefresh" ) == static_cast<int>( DisplayModeRefreshHz( chosen ) ) )
         return;
     gDebugSettings.SetInt( "ModeWidth", static_cast<int>( chosen.Width ) );
     gDebugSettings.SetInt( "ModeHeight", static_cast<int>( chosen.Height ) );
-    gDebugSettings.SetInt( "ModeRefresh", static_cast<int>( chosen.RefreshRate.Numerator ) );
+    gDebugSettings.SetInt( "ModeRefresh", static_cast<int>( DisplayModeRefreshHz( chosen ) ) );
     bool bUnreadable = false;
     const bool bSaved = SettingsHolder::Instance()->SaveSettings( &bUnreadable );
     if ( bUnreadable )

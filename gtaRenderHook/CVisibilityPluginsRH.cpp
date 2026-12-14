@@ -25,17 +25,10 @@ void CVisibilityPluginsRH::RenderWeaponsForPed( CPed * pedWithWeapon )
     if ( pedWithWeapon == nullptr || pedWithWeapon->m_pRwObject == nullptr )
         return;
 
-    // The weapon clump is drawn here instead of through CPed::RenderWeapon, so this path opens its own entity
-    // scope; without it a shader applied to the ped never matches the weapon it holds.
-    CMtaBridge* pMtaBridge = CMtaBridge::GetActiveBridge();
-    bool bEntityRenderEntered = false;
-    const bool bEntityRenderOpened = pMtaBridge == nullptr || pMtaBridge->BeginMtaEntityRender( pedWithWeapon, bEntityRenderEntered );
-    CMtaBridge::MtaEntityRenderScope mtaEntityScope( pMtaBridge, pedWithWeapon, bEntityRenderEntered );
-
-    if ( !bEntityRenderOpened )
+    // The weapon is drawn here rather than through CPed::RenderWeapon, so this path opens its own entity scope.
+    if ( pedWithWeapon->m_pWeaponObject == nullptr )
         return;
 
-    if ( pedWithWeapon->m_pWeaponObject != nullptr )
     {
         auto pedWeaponType = pedWithWeapon->m_aWeapons[pedWithWeapon->m_nActiveWeaponSlot].m_nType;
         bool isParachute = pedWeaponType == eWeaponType::WEAPON_PARACHUTE;
@@ -64,6 +57,14 @@ void CVisibilityPluginsRH::RenderWeaponsForPed( CPed * pedWithWeapon )
             RwMatrixTranslate( &weaponFrame->modelling, &g_vParachuteOffset, rwCOMBINEPRECONCAT );
             RwMatrixRotate( &weaponFrame->modelling, &CPedIK__YaxisIK, 90.0f, rwCOMBINEPRECONCAT );
         }
+        // The entity scope opens at the 1st statement that reaches the renderer.
+        CMtaBridge* pMtaBridge = CMtaBridge::GetActiveBridge();
+        bool bEntityRenderEntered = false;
+        const bool bEntityRenderOpened = pMtaBridge == nullptr || pMtaBridge->BeginMtaEntityRender( pedWithWeapon, bEntityRenderEntered );
+        CMtaBridge::MtaEntityRenderScope mtaEntityScope( pMtaBridge, pedWithWeapon, bEntityRenderEntered );
+        if ( !bEntityRenderOpened )
+            return;
+
         DisableGunFlashAlpha( pedWithWeapon );
         //pedWithWeapon->SetGunFlashAlpha(false);
         RwFrameUpdateObjects( weaponFrame );

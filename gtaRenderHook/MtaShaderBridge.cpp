@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cctype>
 #include <cstring>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -148,6 +149,18 @@ namespace
     // Split between queries taken and reused. BeginFrame's reporting interval clears both.
     unsigned long long g_spanProofsTaken = 0;
     unsigned long long g_spanProofsReused = 0;
+
+    // Work the bridge cannot drop without the player seeing it; captures and applies count apart, a failed apply resyncs.
+    struct SBridgeCost
+    {
+        unsigned long long captures = 0;
+        unsigned long long stateBlockApplies = 0;
+        unsigned long long mirrorBytes = 0;
+        unsigned long long mirrorUploads = 0;
+        unsigned long long mirrorMs = 0;
+        unsigned long long replayedDraws = 0;
+    };
+    SBridgeCost g_bridgeCost;
 
     // A verdict is held for its frame only: a proof costs a kernel query, and the frame thread both draws and evicts in it.
     enum : size_t { kValidatedSlots = 64 };
@@ -330,8 +343,8 @@ namespace
 
         bool operator==( const RasterStateKey& o ) const
         {
-            return cullMode == o.cullMode && fillMode == o.fillMode && scissorEnable == o.scissorEnable &&
-                   depthBias == o.depthBias && slopeBias == o.slopeBias;
+            // Block compare like its 3 siblings: pad1 is hashed but never compared, and -0.0f compares equal yet hashes apart.
+            return std::memcmp( this, &o, sizeof( *this ) ) == 0;
         }
     };
 
@@ -353,8 +366,7 @@ namespace
         }
     };
 
-    // The state caches hash the whole object representation of their key, so a padding byte takes part in the hash
-    // while no code ever assigns it. Pinning each size keeps a later field addition from quietly introducing one.
+    // Size pinning stops a later field from adding 1, but equality must read the same bytes the hash reads.
     static_assert( sizeof( BlendStateKey ) == 8, "BlendStateKey must stay free of padding to hash correctly" );
     static_assert( sizeof( DepthStateKey ) == 16, "DepthStateKey must stay free of padding to hash correctly" );
     static_assert( sizeof( RasterStateKey ) == 12, "RasterStateKey must stay free of padding to hash correctly" );
@@ -386,6 +398,21 @@ namespace
         g_pDebug->printRecord( text.str() );
     }
 
+    // A D3D9 "both" factor names both slots in 1 enumerant; expanded before the key so it stays canonical, alpha inverted.
+    void ExpandD3D9BothBlendFactors( uint8_t& src, uint8_t& dst )
+    {
+        if ( src == D3DBLEND_BOTHSRCALPHA )
+        {
+            src = D3DBLEND_SRCALPHA;
+            dst = D3DBLEND_INVSRCALPHA;
+        }
+        else if ( src == D3DBLEND_BOTHINVSRCALPHA )
+        {
+            src = D3DBLEND_INVSRCALPHA;
+            dst = D3DBLEND_SRCALPHA;
+        }
+    }
+
     D3D11_BLEND MapD3D9Blend( DWORD b, bool isAlpha )
     {
         switch ( b )
@@ -408,6 +435,7 @@ namespace
             case D3DBLEND_INVBLENDFACTOR: return D3D11_BLEND_INV_BLEND_FACTOR;
             default:
             {
+                // Both-slot factors are expanded before this point, so a value here is one the table does not cover.
                 static bool bFallbackReported = false;
                 NoteMapperFallback( bFallbackReported, "the D3D9 blend factor mapper", b );
                 return D3D11_BLEND_ONE;
@@ -2087,14 +2115,28 @@ struct MirroredTexEntry
     bool                      hasBandHashes = false;
     // Records that the entry was examined this frame, not that the mirror matched: the rotating regime compares 1 band in 16.
     unsigned int              lastExaminedFrame = 0;
-    // Last frame the entry was served or created. The prune reads it, so a texture in continuous use is never recycled.
+    // Frame the entry was last served or created. The LRU floor reads it as an ordinal, since a long frame is not idle.
     unsigned int              lastUsedFrame = 0;
+    // Wall-clock stamp of the same event, read by the idle prune: that window is a duration, so frames wont do.
+    ULONGLONG                 lastUsedMs = 0;
+    // Copy destination shared with Direct3D 11, held only where the device granted a shared mirror for a render target.
+    IDirect3DSurface9*        shared9Surf = nullptr;
+};
+
+// Bone matrices per skinned draw, set by the skin shader's own constant buffer and by every producer that fills it.
+constexpr size_t kSkinBoneCount = 64u;
+
+// Geometry a draw carried in memory instead of in a buffer, captured once because every pass record names the block.
+struct SInlineGeometry
+{
+    std::vector<unsigned char> vertices;
+    std::vector<uint16_t>      indices;
 };
 
 struct CapturedPassDraw
 {
     EMtaVertexFormat         vertexFormat = EMtaVertexFormat::Simple;
-    // The data discriminates the 2 representations: vb with vbStride/vbOffset, or a non-empty inlineVertices. The replay prefers the inline copy.
+    // Discriminated by the data: vb plus vbStride/vbOffset, or a non-null inlineGeometry, which the replay prefers.
     ID3D11Buffer*            vb = nullptr;
     UINT                     vbStride = 0;
     UINT                     vbOffset = 0;
@@ -2109,13 +2151,17 @@ struct CapturedPassDraw
     UINT                     vertexCount = 0;
     bool                     indexed = true;
 
-    std::vector<unsigned char> inlineVertices;
-    std::vector<uint16_t>      inlineIndices;
+    // Null unless the draw arrived with its geometry in memory. Shared, not copied: every pass of 1 draw repeats it.
+    std::shared_ptr<const SInlineGeometry> inlineGeometry;
+    // Held in Impl::skinBoneArena by offset: over 3 kB and empty on unskinned draws, so it stays out of every copy.
     bool                     hasSkinBones = false;
-    RwMatrix4x3              skinBones[64]{};
+    uint32_t                 boneOffset = 0;
 
     MtaVSConstantsCB         vsCB{};
     MtaPSConstantsCB         psCB{};
+    // The pass fills 8,576 B either way, so the record names a slot in the const-buffer arena and copies stay small.
+    uint32_t                 vsConstOffset = 0;
+    uint32_t                 psConstOffset = 0;
     ID3D11VertexShader*      dx11VS = nullptr;
     ID3D11InputLayout*       dx11IL = nullptr;
     ID3D11PixelShader*       dx11PS = nullptr;
@@ -2169,30 +2215,48 @@ enum EReplayIssue : uint32_t
     ReplayIssueColorMaskUnclassified = 1u << 19,
     // Not unclassified: that shader was never classified, this one was classified twice and the index kept the first answer.
     ReplayIssueColorMaskRepublished = 1u << 20,
+    // A skinned draw whose bone set is no longer in the frame arena. Never expected, since the queue outlives no frame.
+    ReplayIssueSkinBones = 1u << 21,
 };
 
 // Both named because the quantity is written in 4 places - initial value, reset, caps derivation and the clamp on the read.
 constexpr UINT kPsFloatConstBudgetMax = 224u;
 constexpr UINT kPsFloatConstBudgetMin = 32u;
 
+// Cap on live mirrors: each holds a texture and a system copy, more than the time-based sweep can bound. 1 drops per insert.
+constexpr size_t kMaxMirroredTextures = 640u;
+// How long an entry must go unserved before the cap may drop it, so a texture the current frame draws with is never it.
+constexpr unsigned int kMirrorEvictIdleFloorFrames = 4u;
+// Idle window, releases per run and run interval. The window is a duration, so it measures the same at any frame rate.
+constexpr ULONGLONG    kTextureIdleMs        = 3000ull;
+constexpr size_t       kMaxPrunedPerFrame    = 32u;
+constexpr unsigned int kPruneIntervalFrames  = 60u;
+
+// Slots in the replay's dynamic-buffer ring: a slot grows by releasing its buffer, so sharing 1 drops a buffer a draw bound.
+constexpr size_t kReplayRingDepth = 8u;
+// Distinct (effect, pass) keys held for the frame, layer flag included. More keys than this only costs re-reads.
+constexpr size_t kPassStateMemoSlots = 16u;
+
 struct CMtaShaderBridge::Impl
 {
     ID3D11Device*        device = nullptr;
     ID3D11DeviceContext* context = nullptr;
 
-    ID3D11Buffer* vsCB11 = nullptr;
-    ID3D11Buffer* psCB11 = nullptr;
-    ID3D11Buffer* skinCB11 = nullptr;
-    ID3D11Buffer* im3dDynVB = nullptr;
-    ID3D11Buffer* im3dDynIB = nullptr;
-    UINT          im3dDynVBCap = 0;
-    UINT          im3dDynIBCap = 0;
+    ID3D11Buffer* vsCB11[kReplayRingDepth]{};
+    ID3D11Buffer* psCB11[kReplayRingDepth]{};
+    ID3D11Buffer* skinCB11[kReplayRingDepth]{};
+    ID3D11Buffer* im3dDynVB[kReplayRingDepth]{};
+    ID3D11Buffer* im3dDynIB[kReplayRingDepth]{};
+    UINT          im3dDynVBCap[kReplayRingDepth]{};
+    UINT          im3dDynIBCap[kReplayRingDepth]{};
+    // Advanced once per draw, so the depth bounds how many draws a slot stays unwritten for.
+    size_t        replayRingCursor = 0;
 
     IDirect3DTexture9*     originalStage0Token9 = nullptr;
     IDirect3DBaseTexture9* realStage0Token9 = nullptr;
     IDirect3DStateBlock9*  captureResetState9 = nullptr;
     IDirect3DDevice9*      cachedDevice9 = nullptr;
-    // Awarded by the caps query in CaptureShaderItemPasses. Starts at the ceiling, since a failed query leaves it and too low truncates silently.
+    // Set by CaptureShaderItemPasses' caps query. Defaults to the ceiling: a failed query leaves it, and too low truncates silently.
     UINT                   psFloatConstCount9 = kPsFloatConstBudgetMax;
     uint64_t               nextTexToken = 1;
 
@@ -2203,6 +2267,15 @@ struct CMtaShaderBridge::Impl
     // Shader object to the hash of bytecode read from it. Each entry holds a reference so the address cannot be recycled.
     std::unordered_map<IDirect3DVertexShader9*, uint64_t> vsBytecodeKey;
     std::unordered_map<IDirect3DPixelShader9*, uint64_t> psBytecodeKey;
+    // The 4 kernel queried proofs from item to effect object, once per layer per draw. Held for the frame; a failed chain is not.
+    struct SItemChain
+    {
+        void*  pShaderInst = nullptr;
+        void*  pEffectWrap = nullptr;
+        void*  pEffectObj = nullptr;
+        float  fMaxDistanceSq = 0.0f;
+    };
+    std::unordered_map<const void*, SItemChain> itemChainCache;
     std::unordered_map<IDirect3DBaseTexture9*, MirroredTexEntry> texCache;
     std::unordered_map<BlendStateKey, ID3D11BlendState*, PodHasher> blendCache;
     std::unordered_map<DepthStateKey, ID3D11DepthStencilState*, PodHasher> depthCache;
@@ -2210,6 +2283,35 @@ struct CMtaShaderBridge::Impl
     std::unordered_map<SamplerStateKey, ID3D11SamplerState*, PodHasher> samplerCache;
 
     std::vector<CapturedPassDraw> queuedDraws;
+    // Bone sets for queued draws, appended at capture. Cleared with the queue: a record's boneOffset names a slot here only.
+    std::vector<RwMatrix4x3>     skinBoneArena;
+    // Constant blocks for the queued draws, a slot per pass, named by the record's offset. Cleared with the queue.
+    std::vector<MtaVSConstantsCB> vsConstArena;
+    std::vector<MtaPSConstantsCB> psConstArena;
+
+    // A pass applies its own state, so 9 draws of a 2-pass effect read the same 91 values. Keyed on effect, pass and layer.
+    struct PassStateMemo
+    {
+        const void*  effectObj = nullptr;
+        uint32_t     pass = 0;
+        bool         layer = false;
+        bool         valid = false;
+        decltype( CapturedPassDraw::blendKey )    blendKey{};
+        decltype( CapturedPassDraw::depthKey )    depthKey{};
+        decltype( CapturedPassDraw::rasterKey )   rasterKey{};
+        SamplerStateKey samplers[8]{};
+        decltype( CapturedPassDraw::blendFactor ) blendFactor{};
+        decltype( CapturedPassDraw::sampleMask )  sampleMask{};
+        decltype( CapturedPassDraw::scissorRect ) scissorRect{};
+        decltype( CapturedPassDraw::stencilRef )  stencilRef{};
+        float        tfactor[4]{};
+        uint32_t     alphaMeta[4]{};
+        uint32_t     ffStage0[4]{};
+        uint32_t     ffStage1[4]{};
+        // ffControl.x is per draw (the mesh's vertex format), so only the texture-transform flag is memoised.
+        float        ffControl1 = 0.0f;
+    };
+    PassStateMemo passStateMemo[kPassStateMemoSlots];
 
     // Stands in for every slot whose capture failed, so 1 unusable texture doesnt lose the draw and its other 7 bindings.
     ID3D11SamplerState* defaultSampler11 = nullptr;
@@ -2337,6 +2439,7 @@ struct CMtaShaderBridge::Impl
             kv.first->Release();
         }
         texCache.clear();
+        itemChainCache.clear();
         scissorTargetValid = false;
         scissorTargetFrame = 0;
         // Release unwrapped reference strictly before proxy wrapper so CProxyDirect3DTexture reaches count == 0.
@@ -2385,13 +2488,17 @@ struct CMtaShaderBridge::Impl
         // Owned by D3D11, not by the proxy device, so it drops here rather than on a device reset.
         ReleaseCom( defaultSampler11 );
 
-        ReleaseCom( im3dDynVB );
-        ReleaseCom( im3dDynIB );
-        im3dDynVBCap = 0;
-        im3dDynIBCap = 0;
-        ReleaseCom( skinCB11 );
-        ReleaseCom( psCB11 );
-        ReleaseCom( vsCB11 );
+        for ( size_t i = 0; i < kReplayRingDepth; ++i )
+        {
+            ReleaseCom( im3dDynVB[i] );
+            ReleaseCom( im3dDynIB[i] );
+            im3dDynVBCap[i] = 0;
+            im3dDynIBCap[i] = 0;
+            ReleaseCom( skinCB11[i] );
+            ReleaseCom( psCB11[i] );
+            ReleaseCom( vsCB11[i] );
+        }
+        replayRingCursor = 0;
         ReleaseCom( context );
         ReleaseCom( device );
     }
@@ -2406,6 +2513,11 @@ struct CMtaShaderBridge::Impl
                 ReleaseCom( d.srvs[s] );
         }
         queuedDraws.clear();
+        skinBoneArena.clear();
+        vsConstArena.clear();
+        psConstArena.clear();
+        for ( auto& m : passStateMemo )
+            m.valid = false;
     }
 
     bool EnsureSharedBuffers()
@@ -2413,34 +2525,27 @@ struct CMtaShaderBridge::Impl
         if ( device == nullptr || context == nullptr )
             return false;
 
-        if ( vsCB11 == nullptr )
+        // A single descriptor shape covers all 3 constant buffers, built once per ring slot. A null slot is retried, never trusted.
+        const auto makeConstantBuffer = [this]( UINT structSize, ID3D11Buffer** ppOut ) -> bool
         {
             D3D11_BUFFER_DESC bd{};
-            bd.ByteWidth = ( sizeof( MtaVSConstantsCB ) + 15u ) & ~15u;
+            bd.ByteWidth = ( structSize + 15u ) & ~15u;
             bd.Usage = D3D11_USAGE_DYNAMIC;
             bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
             bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-            if ( FAILED( device->CreateBuffer( &bd, nullptr, &vsCB11 ) ) )
+            return SUCCEEDED( device->CreateBuffer( &bd, nullptr, ppOut ) );
+        };
+
+        for ( size_t i = 0; i < kReplayRingDepth; ++i )
+        {
+            if ( vsCB11[i] == nullptr &&
+                 !makeConstantBuffer( static_cast<UINT>( sizeof( MtaVSConstantsCB ) ), &vsCB11[i] ) )
                 return false;
-        }
-        if ( psCB11 == nullptr )
-        {
-            D3D11_BUFFER_DESC bd{};
-            bd.ByteWidth = ( sizeof( MtaPSConstantsCB ) + 15u ) & ~15u;
-            bd.Usage = D3D11_USAGE_DYNAMIC;
-            bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-            bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-            if ( FAILED( device->CreateBuffer( &bd, nullptr, &psCB11 ) ) )
+            if ( psCB11[i] == nullptr &&
+                 !makeConstantBuffer( static_cast<UINT>( sizeof( MtaPSConstantsCB ) ), &psCB11[i] ) )
                 return false;
-        }
-        if ( skinCB11 == nullptr )
-        {
-            D3D11_BUFFER_DESC bd{};
-            bd.ByteWidth = ( sizeof( PerSkinMatrixBuffer ) + 15u ) & ~15u;
-            bd.Usage = D3D11_USAGE_DYNAMIC;
-            bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-            bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-            if ( FAILED( device->CreateBuffer( &bd, nullptr, &skinCB11 ) ) )
+            if ( skinCB11[i] == nullptr &&
+                 !makeConstantBuffer( static_cast<UINT>( sizeof( PerSkinMatrixBuffer ) ), &skinCB11[i] ) )
                 return false;
         }
         return true;
@@ -2902,6 +3007,29 @@ struct CMtaShaderBridge::Impl
         if ( pTex9 == nullptr || pDev9 == nullptr || device == nullptr || context == nullptr )
             return nullptr;
 
+        // Checked before the per-texture descriptor work: a texture bound by many draws derives 1 descriptor, not 1 per bind.
+        auto fastLookup = texCache.find( pTex9 );
+        if ( fastLookup != texCache.end() )
+        {
+            MirroredTexEntry& fast = fastLookup->second;
+            if ( fast.srv11 != nullptr && fast.lastExaminedFrame == frameCounter )
+            {
+                bool tokenMatches = true;
+                if ( fast.hasAbaToken )
+                {
+                    uint64_t liveToken = 0;
+                    DWORD tokenSize = sizeof( liveToken );
+                    tokenMatches = SUCCEEDED( pTex9->GetPrivateData( kMtaBridgeTexTokenGuid, &liveToken, &tokenSize ) ) &&
+                                   tokenSize == sizeof( liveToken ) && liveToken == fast.abaToken;
+                }
+                if ( tokenMatches )
+                {
+                    fast.srv11->AddRef();
+                    return fast.srv11;
+                }
+            }
+        }
+
         const D3DRESOURCETYPE resType = pTex9->GetType();
         if ( resType != D3DRTYPE_TEXTURE && resType != D3DRTYPE_CUBETEXTURE )
             return nullptr;
@@ -2941,6 +3069,40 @@ struct CMtaShaderBridge::Impl
         }
         MirroredTexEntry& entry = texIt->second;
         entry.lastUsedFrame = frameCounter;
+        entry.lastUsedMs = GetTickCount64();
+        // Stamped before the fast path returns, so only a translation that actually runs reaches the total below.
+        const ULONGLONG mirrorStartMs = GetTickCount64();
+
+        // Enforced here, since the frame sweep only knows a frame interval. 1 LRU drop per insert holds the cap; none is in use.
+        if ( texCache.size() >= kMaxMirroredTextures )
+        {
+            auto lru = texCache.end();
+            auto oldest = texCache.end();
+            for ( auto it = texCache.begin(); it != texCache.end(); ++it )
+            {
+                if ( &it->second == &entry )
+                    continue;
+                if ( oldest == texCache.end() || it->second.lastUsedFrame < oldest->second.lastUsedFrame )
+                    oldest = it;
+                // A preference, not a veto: a burst fills the cap inside 1 floor window, so only the globally oldest drops.
+                if ( frameCounter - it->second.lastUsedFrame <= kMirrorEvictIdleFloorFrames )
+                    continue;
+                if ( lru == texCache.end() || it->second.lastUsedFrame < lru->second.lastUsedFrame )
+                    lru = it;
+            }
+            if ( lru == texCache.end() )
+                lru = oldest;
+            if ( lru != texCache.end() )
+            {
+                ReleaseCom( lru->second.srv11 );
+                ReleaseCom( lru->second.tex11 );
+                ReleaseCom( lru->second.sysSurf9 );
+                ReleaseCom( lru->second.shared9Surf );
+                // The entry's reference on its own key, given back at the same point the entry is dropped.
+                lru->first->Release();
+                texCache.erase( lru );
+            }
+        }
 
         const bool isDynamic = ( desc.Pool == D3DPOOL_DEFAULT ) &&
                                ( ( desc.Usage & ( D3DUSAGE_RENDERTARGET | D3DUSAGE_DYNAMIC ) ) != 0 );
@@ -2967,28 +3129,52 @@ struct CMtaShaderBridge::Impl
         const UINT srcRowBytes = isCompressed ? rowBytes : desc.Width * srcBlockBytes;
         const bool checkAllManagedRows = isManaged && ( static_cast<uint64_t>( rows ) * srcRowBytes <= 131072ull );
 
+        // A serial chain is latency-bound, so a 64 KB band is ~8,200 steps across 4 lanes. Word i takes lane i & 3.
         auto hashManagedBand = []( const unsigned char* bits, INT pitch, UINT numRows, UINT bytesPerRow, uint32_t band, uint32_t stride ) -> uint64_t
         {
-            uint64_t h = 14695981039346656037ULL ^ ( static_cast<uint64_t>( band ) * 0x9E3779B97F4A7C15ULL );
+            const uint64_t bandSeed = 14695981039346656037ULL ^ ( static_cast<uint64_t>( band ) * 0x9E3779B97F4A7C15ULL );
+            uint64_t lane[4] =
+            {
+                bandSeed,
+                bandSeed ^ 0x9E3779B97F4A7C15ULL,
+                bandSeed ^ 0xC2B2AE3D27D4EB4FULL,
+                bandSeed ^ 0x165667B19E3779F9ULL
+            };
             if ( bits == nullptr || pitch <= 0 || numRows == 0 || bytesPerRow == 0 || static_cast<UINT>( pitch ) < bytesPerRow )
-                return h;
+                return lane[0];
             for ( UINT y = band; y < numRows; y += stride )
             {
                 const unsigned char* row = bits + static_cast<size_t>( y ) * static_cast<size_t>( pitch );
                 const UINT words = bytesPerRow / 8u;
-                for ( UINT w = 0; w < words; ++w )
+                UINT w = 0;
+                for ( ; w + 4u <= words; w += 4u )
+                {
+                    uint64_t v0 = 0;
+                    uint64_t v1 = 0;
+                    uint64_t v2 = 0;
+                    uint64_t v3 = 0;
+                    std::memcpy( &v0, row + static_cast<size_t>( w ) * 8u, 8 );
+                    std::memcpy( &v1, row + static_cast<size_t>( w + 1u ) * 8u, 8 );
+                    std::memcpy( &v2, row + static_cast<size_t>( w + 2u ) * 8u, 8 );
+                    std::memcpy( &v3, row + static_cast<size_t>( w + 3u ) * 8u, 8 );
+                    lane[0] = ( lane[0] ^ v0 ) * 1099511628211ULL;
+                    lane[1] = ( lane[1] ^ v1 ) * 1099511628211ULL;
+                    lane[2] = ( lane[2] ^ v2 ) * 1099511628211ULL;
+                    lane[3] = ( lane[3] ^ v3 ) * 1099511628211ULL;
+                }
+                for ( ; w < words; ++w )
                 {
                     uint64_t v = 0;
                     std::memcpy( &v, row + static_cast<size_t>( w ) * 8u, 8 );
-                    h ^= v;
-                    h *= 1099511628211ULL;
+                    lane[w & 3u] = ( lane[w & 3u] ^ v ) * 1099511628211ULL;
                 }
-                for ( UINT b = words * 8u; b < bytesPerRow; ++b )
-                {
-                    h ^= row[b];
-                    h *= 1099511628211ULL;
-                }
+                const UINT byteStart = words * 8u;
+                for ( UINT b = byteStart; b < bytesPerRow; ++b )
+                    lane[( b / 8u ) & 3u] = ( lane[( b / 8u ) & 3u] ^ row[b] ) * 1099511628211ULL;
             }
+            uint64_t h = ( lane[0] ^ lane[1] ) * 1099511628211ULL;
+            h = ( h ^ lane[2] ) * 1099511628211ULL;
+            h = ( h ^ lane[3] ) * 1099511628211ULL;
             return h;
         };
 
@@ -3060,6 +3246,7 @@ struct CMtaShaderBridge::Impl
                     // single-level value would land inside face 0.
                     const UINT subres = D3D11CalcSubresource( 0, slice, entry.mipMirror );
                     context->UpdateSubresource( entry.tex11, subres, nullptr, uploadPtr, uploadPitch, 0 );
+                    g_bridgeCost.mirrorBytes += static_cast<unsigned long long>( rows ) * uploadPitch;
                 }
             }
         };
@@ -3104,6 +3291,8 @@ struct CMtaShaderBridge::Impl
                 {
                     context->UpdateSubresource( entry.tex11, D3D11CalcSubresource( mip, slice, mipCount ),
                                                 nullptr, mipLocked.pBits, static_cast<UINT>( mipLocked.Pitch ), 0 );
+                    g_bridgeCost.mirrorBytes += static_cast<unsigned long long>( levelHeight ) *
+                                                static_cast<unsigned long long>( mipLocked.Pitch );
                 }
 
                 unlockMip( mip );
@@ -3131,6 +3320,25 @@ struct CMtaShaderBridge::Impl
                 entry.lastExaminedFrame = frameCounter;
                 entry.srv11->AddRef();
                 return entry.srv11;
+            }
+            if ( isDynamic && entry.shared9Surf != nullptr && entry.mipMirror == 1 )
+            {
+                // Mirror and target are 1 surface to the driver, so a GPU copy refreshes it whole, with no readback or upload.
+                auto* srcTex = static_cast<IDirect3DTexture9*>( pTex9 );
+                IDirect3DSurface9* pSrcSurf = nullptr;
+                bool copied = false;
+                if ( SUCCEEDED( srcTex->GetSurfaceLevel( 0, &pSrcSurf ) ) && pSrcSurf != nullptr )
+                {
+                    copied = SUCCEEDED( pDev9->StretchRect( pSrcSurf, nullptr, entry.shared9Surf, nullptr, D3DTEXF_NONE ) );
+                    ReleaseCom( pSrcSurf );
+                }
+                if ( copied )
+                {
+                    entry.lastExaminedFrame = frameCounter;
+                    entry.srv11->AddRef();
+                    return entry.srv11;
+                }
+                ReleaseCom( entry.shared9Surf );
             }
             if ( isManaged )
             {
@@ -3175,6 +3383,7 @@ struct CMtaShaderBridge::Impl
             ReleaseCom( entry.srv11 );
             ReleaseCom( entry.tex11 );
             ReleaseCom( entry.sysSurf9 );
+            ReleaseCom( entry.shared9Surf );
             entry.hasAbaToken = false;
             entry.abaToken = 0;
             entry.hasBandHashes = false;
@@ -3192,10 +3401,21 @@ struct CMtaShaderBridge::Impl
             // resource view below, which is why the resource is bound as both.
             td.BindFlags = D3D11_BIND_SHADER_RESOURCE |
                            ( mipAuto ? D3D11_BIND_RENDER_TARGET : 0 );
+            // A dynamic target cannot be polled cheaply, so its mirror is worth sharing; a refusal just clears the bit.
+            const bool shareable = isDynamic && !isCube && arraySlices == 1 && !mipAuto && srcMipLevels == 1 &&
+                                   ( desc.Usage & D3DUSAGE_RENDERTARGET ) != 0;
             td.MiscFlags = ( isCube ? D3D11_RESOURCE_MISC_TEXTURECUBE : 0 ) |
-                           ( mipAuto ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0 );
+                           ( mipAuto ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0 ) |
+                           ( shareable ? D3D11_RESOURCE_MISC_SHARED : 0 );
 
-            if ( FAILED( device->CreateTexture2D( &td, nullptr, &entry.tex11 ) ) || entry.tex11 == nullptr )
+            if ( shareable && FAILED( device->CreateTexture2D( &td, nullptr, &entry.tex11 ) ) )
+            {
+                ReleaseCom( entry.tex11 );
+                td.MiscFlags &= ~static_cast<UINT>( D3D11_RESOURCE_MISC_SHARED );
+            }
+
+            if ( entry.tex11 == nullptr &&
+                 ( FAILED( device->CreateTexture2D( &td, nullptr, &entry.tex11 ) ) || entry.tex11 == nullptr ) )
             {
                 ReleaseCom( entry.tex11 );
                 if ( !mipAuto )
@@ -3239,6 +3459,30 @@ struct CMtaShaderBridge::Impl
             {
                 ReleaseCom( entry.tex11 );
                 return nullptr;
+            }
+
+            // A completed translation and the time it held the frame thread: a hitch on a game load is attributed here.
+            ++g_bridgeCost.mirrorUploads;
+            g_bridgeCost.mirrorMs += GetTickCount64() - mirrorStartMs;
+
+            // The shared path needs a D3D9 name for the same surface; resolved once at creation, and a refusal is final.
+            if ( ( td.MiscFlags & D3D11_RESOURCE_MISC_SHARED ) != 0 )
+            {
+                IDXGIResource* pShareRes = nullptr;
+                HANDLE hShare = nullptr;
+                if ( SUCCEEDED( entry.tex11->QueryInterface( __uuidof( IDXGIResource ), reinterpret_cast<void**>( &pShareRes ) ) ) &&
+                     pShareRes != nullptr && SUCCEEDED( pShareRes->GetSharedHandle( &hShare ) ) && hShare != nullptr )
+                {
+                    IDirect3DTexture9* pShared9 = nullptr;
+                    if ( SUCCEEDED( pDev9->CreateTexture( desc.Width, desc.Height, 1, 0, desc.Format, D3DPOOL_DEFAULT,
+                                                          &pShared9, &hShare ) ) &&
+                         pShared9 != nullptr && SUCCEEDED( pShared9->GetSurfaceLevel( 0, &entry.shared9Surf ) ) )
+                    {
+                        // Acquired in the condition above; a surface that did not arrive is reported once below.
+                    }
+                    ReleaseCom( pShared9 );
+                }
+                ReleaseCom( pShareRes );
             }
 
             entry.width = desc.Width;
@@ -3452,6 +3696,22 @@ struct CMtaShaderBridge::Impl
         rd.SlopeScaledDepthBias = key.slopeBias;
         rd.DepthClipEnable = TRUE;
         rd.ScissorEnable = key.scissorEnable ? TRUE : FALSE;
+        // Direct3D 11 has no point fill, and a cull outside the 3 D3D9 values is not a winding, so either is reported.
+        if ( key.fillMode == D3DFILL_POINT )
+        {
+            static bool bPointFillReported = false;
+            NoteMapperFallback( bPointFillReported, "the D3D9 point fill mode", key.fillMode );
+        }
+        else if ( key.fillMode != D3DFILL_SOLID && key.fillMode != D3DFILL_WIREFRAME )
+        {
+            static bool bFillFallbackReported = false;
+            NoteMapperFallback( bFillFallbackReported, "the D3D9 fill mode mapper", key.fillMode );
+        }
+        if ( key.cullMode != D3DCULL_NONE && key.cullMode != D3DCULL_CW && key.cullMode != D3DCULL_CCW )
+        {
+            static bool bCullFallbackReported = false;
+            NoteMapperFallback( bCullFallbackReported, "the D3D9 cull mode mapper", key.cullMode );
+        }
         ID3D11RasterizerState* rs = nullptr;
         if ( FAILED( device->CreateRasterizerState( &rd, &rs ) ) || rs == nullptr )
             return nullptr;
@@ -3641,17 +3901,40 @@ struct CMtaShaderBridge::Impl
         if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pShaderItem ), kShaderItemOffInstance + sizeof( void* ) ) )
             return false;
 
-        const float fMaxDistanceSq = *reinterpret_cast<const float*>( reinterpret_cast<uintptr_t>( pShaderItem ) + kShaderItemOffMaxDistSq );
+        // A lookup per item per frame instead of 4 kernel queried proofs; the cached entry is what the walk would return.
+        float fMaxDistanceSq = 0.0f;
+        void* pShaderInst = nullptr;
+        void* pEffectWrap = nullptr;
+        void* pEffectObj = nullptr;
+        auto chainIt = itemChainCache.find( pShaderItem );
+        if ( chainIt != itemChainCache.end() )
+        {
+            fMaxDistanceSq = chainIt->second.fMaxDistanceSq;
+            pShaderInst = chainIt->second.pShaderInst;
+            pEffectWrap = chainIt->second.pEffectWrap;
+            pEffectObj = chainIt->second.pEffectObj;
+        }
+        else
+        {
+            fMaxDistanceSq = *reinterpret_cast<const float*>( reinterpret_cast<uintptr_t>( pShaderItem ) + kShaderItemOffMaxDistSq );
 
-        void* pShaderInst = *reinterpret_cast<void* const*>( reinterpret_cast<uintptr_t>( pShaderItem ) + kShaderItemOffInstance );
-        if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pShaderInst ), kShaderInstOffWrap + sizeof( void* ) ) )
-            return false;
-        void* pEffectWrap = *reinterpret_cast<void* const*>( reinterpret_cast<uintptr_t>( pShaderInst ) + kShaderInstOffWrap );
-        if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pEffectWrap ), kEffectWrapOffEffect + sizeof( void* ) ) )
-            return false;
-        void* pEffectObj = *reinterpret_cast<void* const*>( reinterpret_cast<uintptr_t>( pEffectWrap ) + kEffectWrapOffEffect );
-        if ( pEffectObj == nullptr || !IsReadableMem( reinterpret_cast<uintptr_t>( pEffectObj ), sizeof( void* ) ) )
-            return false;
+            pShaderInst = *reinterpret_cast<void* const*>( reinterpret_cast<uintptr_t>( pShaderItem ) + kShaderItemOffInstance );
+            if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pShaderInst ), kShaderInstOffWrap + sizeof( void* ) ) )
+                return false;
+            pEffectWrap = *reinterpret_cast<void* const*>( reinterpret_cast<uintptr_t>( pShaderInst ) + kShaderInstOffWrap );
+            if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pEffectWrap ), kEffectWrapOffEffect + sizeof( void* ) ) )
+                return false;
+            pEffectObj = *reinterpret_cast<void* const*>( reinterpret_cast<uintptr_t>( pEffectWrap ) + kEffectWrapOffEffect );
+            if ( pEffectObj == nullptr || !IsReadableMem( reinterpret_cast<uintptr_t>( pEffectObj ), sizeof( void* ) ) )
+                return false;
+
+            Impl::SItemChain resolved;
+            resolved.pShaderInst = pShaderInst;
+            resolved.pEffectWrap = pEffectWrap;
+            resolved.pEffectObj = pEffectObj;
+            resolved.fMaxDistanceSq = fMaxDistanceSq;
+            itemChainCache.emplace( pShaderItem, resolved );
+        }
 
         void *pfnApplyParams = nullptr, *pfnApplyCommon = nullptr, *pfnApplyMapped = nullptr;
         void *pfnEffectBegin = nullptr, *pfnEffectEnd = nullptr;
@@ -3688,9 +3971,11 @@ struct CMtaShaderBridge::Impl
             float objX = 0.0f, objY = 0.0f, objZ = 0.0f;
             // Vertices describe the real world-space location, so they are preferred; the matrix translation is
             // the fallback and is a valid position even when it is the origin.
-            if ( !baseGeometry.inlineVertices.empty() && baseGeometry.inlineVertices.size() >= sizeof( RwIm3DVertex ) )
+            if ( baseGeometry.inlineGeometry != nullptr &&
+                 !baseGeometry.inlineGeometry->vertices.empty() &&
+                 baseGeometry.inlineGeometry->vertices.size() >= sizeof( RwIm3DVertex ) )
             {
-                const auto* verts = reinterpret_cast<const RwIm3DVertex*>( baseGeometry.inlineVertices.data() );
+                const auto* verts = reinterpret_cast<const RwIm3DVertex*>( baseGeometry.inlineGeometry->vertices.data() );
                 const float lx = verts[0].objVertex.x;
                 const float ly = verts[0].objVertex.y;
                 const float lz = verts[0].objVertex.z;
@@ -3737,6 +4022,8 @@ struct CMtaShaderBridge::Impl
 
         // Apply default clean state + Reversed-Z camera matrices + material diffuse onto D3D9.
         // D3DSBT_ALL hands back every render state on apply, so this is needed only where that apply failed.
+        ++g_bridgeCost.captures;
+        ++g_bridgeCost.stateBlockApplies;
         const HRESULT restoreResult = captureResetState9->Apply();
         if ( FAILED( restoreResult ) )
             ResyncProxyRenderStates( pDev9 );
@@ -3817,6 +4104,7 @@ struct CMtaShaderBridge::Impl
         // frame is drawing with the camera's.
         auto restoreCaptureBracket = [&]()
         {
+            ++g_bridgeCost.stateBlockApplies;
             captureResetState9->Apply();
             if ( bMaterialCaptured )
                 pDev9->SetMaterial( &savedMaterial9 );
@@ -3894,58 +4182,89 @@ struct CMtaShaderBridge::Impl
 
             if ( compiled )
             {
-                CapturedPassDraw cap = baseGeometry;
+                // Built in place: the record carries 64 skin matrices, so a local would cost 2 moves instead of 1.
+                queuedDraws.push_back( baseGeometry );
+                CapturedPassDraw& cap = queuedDraws.back();
                 if ( cap.vb != nullptr ) cap.vb->AddRef();
                 if ( cap.ib != nullptr ) cap.ib->AddRef();
                 cap.dx11VS = dx11VS;
                 cap.dx11IL = dx11IL;
                 cap.dx11PS = dx11PS;
 
+                // Written once per pass at 8,576 B, so they live in the frame arena and the record names a slot, not a copy.
+                const size_t vsBase = vsConstArena.size();
+                vsConstArena.emplace_back();
+                const size_t psBase = psConstArena.size();
+                psConstArena.emplace_back();
+                MtaVSConstantsCB& vsCB = vsConstArena[vsBase];
+                MtaPSConstantsCB& psCB = psConstArena[psBase];
+                cap.vsConstOffset = static_cast<uint32_t>( vsBase );
+                cap.psConstOffset = static_cast<uint32_t>( psBase );
+
                 // Read VS constants from D3D9 device.
-                pDev9->GetVertexShaderConstantF( 0, &cap.vsCB.vc[0][0], 256 );
-                pDev9->GetVertexShaderConstantI( 0, &cap.vsCB.vi[0][0], 16 );
+                pDev9->GetVertexShaderConstantF( 0, &vsCB.vc[0][0], 256 );
+                pDev9->GetVertexShaderConstantI( 0, &vsCB.vi[0][0], 16 );
                 BOOL vbArr[32]{};
                 pDev9->GetVertexShaderConstantB( 0, vbArr, 16 );
                 uint32_t vbMask = 0;
                 for ( int b = 0; b < 16; ++b )
                     if ( vbArr[b] ) vbMask |= ( 1u << b );
-                cap.vsCB.vbMask[0] = vbMask;
+                vsCB.vbMask[0] = vbMask;
 
-                std::memcpy( cap.vsCB.worldMat, &d3dWorld, sizeof( d3dWorld ) );
-                std::memcpy( cap.vsCB.viewMat, &d3dView, sizeof( d3dView ) );
-                std::memcpy( cap.vsCB.projMat, &d3dProj, sizeof( d3dProj ) );
+                std::memcpy( vsCB.worldMat, &d3dWorld, sizeof( d3dWorld ) );
+                std::memcpy( vsCB.viewMat, &d3dView, sizeof( d3dView ) );
+                std::memcpy( vsCB.projMat, &d3dProj, sizeof( d3dProj ) );
+                // These reads depend only on effect, pass and layer, so the memo holds that triple's copy for the frame.
+                PassStateMemo* memo = nullptr;
+                for ( size_t mi = 0; mi < kPassStateMemoSlots; ++mi )
+                {
+                    if ( passStateMemo[mi].valid && passStateMemo[mi].effectObj == pEffectObj
+                         && passStateMemo[mi].pass == pass && passStateMemo[mi].layer == isLayer )
+                    {
+                        memo = &passStateMemo[mi];
+                        break;
+                    }
+                }
+                const bool memoHit = ( memo != nullptr );
+                // Both probes leave the destination alone on a hit, so the bool says whether a value arrived at all.
+                auto probeRS = [pDev9, memoHit]( D3DRENDERSTATETYPE state, DWORD* out ) -> bool
+                {
+                    return !memoHit && SUCCEEDED( pDev9->GetRenderState( state, out ) );
+                };
+                auto probeTSS = [pDev9, memoHit]( DWORD stage, D3DTEXTURESTAGESTATETYPE type, DWORD* out ) -> bool
+                {
+                    return !memoHit && SUCCEEDED( pDev9->GetTextureStageState( stage, type, out ) );
+                };
+
+                // World, view, projection and texture matrices: the producer sets these per draw, so they bypass the memo.
                 D3DMATRIX texMat0{};
                 pDev9->GetTransform( D3DTS_TEXTURE0, &texMat0 );
-                std::memcpy( cap.vsCB.texMat0, &texMat0, sizeof( texMat0 ) );
-                cap.vsCB.matDiffuse[0] = mat9.Diffuse.r;
-                cap.vsCB.matDiffuse[1] = mat9.Diffuse.g;
-                cap.vsCB.matDiffuse[2] = mat9.Diffuse.b;
-                cap.vsCB.matDiffuse[3] = mat9.Diffuse.a;
-                DWORD ttff = 0;
-                pDev9->GetTextureStageState( 0, D3DTSS_TEXTURETRANSFORMFLAGS, &ttff );
-                cap.vsCB.ffControl[0] = ( cap.vertexFormat == EMtaVertexFormat::Skin ) ? 1.0f : 0.0f;
-                cap.vsCB.ffControl[1] = ( ttff != D3DTTFF_DISABLE ) ? 1.0f : 0.0f;
+                std::memcpy( vsCB.texMat0, &texMat0, sizeof( texMat0 ) );
+                vsCB.matDiffuse[0] = mat9.Diffuse.r;
+                vsCB.matDiffuse[1] = mat9.Diffuse.g;
+                vsCB.matDiffuse[2] = mat9.Diffuse.b;
+                vsCB.matDiffuse[3] = mat9.Diffuse.a;
+                DWORD ttff = D3DTTFF_DISABLE;
+                probeTSS( 0, D3DTSS_TEXTURETRANSFORMFLAGS, &ttff );
+                vsCB.ffControl[0] = ( cap.vertexFormat == EMtaVertexFormat::Skin ) ? 1.0f : 0.0f;
+                vsCB.ffControl[1] = memoHit ? memo->ffControl1 : ( ( ttff != D3DTTFF_DISABLE ) ? 1.0f : 0.0f );
 
-                // Read PS constants from D3D9 device. A failed read is evidence about this call, not about the
-                // device, so the count the caps query reported is left as it was: narrowing it here would confine
-                // every later capture to the retry width for the rest of the device's life. The block is cleared
-                // first so the registers above the retry hold a defined zero instead of an earlier draw's values.
-                // Cannot fire: the ensure above derives the budget from the caps. Kept as the bound on the read.
+                // A failed read says nothing about the device, so the count stands; narrowing it confines later captures.
                 const UINT psConstsToRead = (std::min)( psFloatConstCount9, kPsFloatConstBudgetMax );
-                HRESULT hrPsConsts = pDev9->GetPixelShaderConstantF( 0, &cap.psCB.pc[0][0], psConstsToRead );
+                HRESULT hrPsConsts = pDev9->GetPixelShaderConstantF( 0, &psCB.pc[0][0], psConstsToRead );
                 if ( FAILED( hrPsConsts ) )
                 {
-                    std::memset( &cap.psCB.pc[0][0], 0, sizeof( cap.psCB.pc ) );
+                    std::memset( &psCB.pc[0][0], 0, sizeof( psCB.pc ) );
                     if ( psConstsToRead > kPsFloatConstBudgetMin )
-                        hrPsConsts = pDev9->GetPixelShaderConstantF( 0, &cap.psCB.pc[0][0], kPsFloatConstBudgetMin );
+                        hrPsConsts = pDev9->GetPixelShaderConstantF( 0, &psCB.pc[0][0], kPsFloatConstBudgetMin );
                     if ( FAILED( hrPsConsts ) )
                     {
-                        std::memset( &cap.psCB.pc[0][0], 0, sizeof( cap.psCB.pc ) );
+                        std::memset( &psCB.pc[0][0], 0, sizeof( psCB.pc ) );
                         ReportReplayIssue( ReplayIssueConstantData,
                                            "the pixel shader float constants could not be read, so the replay runs with them cleared" );
                     }
                 }
-                if ( FAILED( pDev9->GetPixelShaderConstantI( 0, &cap.psCB.pi[0][0], 16 ) ) )
+                if ( FAILED( pDev9->GetPixelShaderConstantI( 0, &psCB.pi[0][0], 16 ) ) )
                     ReportReplayIssue( ReplayIssueConstantData,
                                        "the pixel shader integer constants could not be read, so the replay runs with them cleared" );
                 BOOL pbArr[32]{};
@@ -3955,42 +4274,42 @@ struct CMtaShaderBridge::Impl
                 uint32_t pbMask = 0;
                 for ( int b = 0; b < 16; ++b )
                     if ( pbArr[b] ) pbMask |= ( 1u << b );
-                cap.psCB.pbMask[0] = pbMask;
+                psCB.pbMask[0] = pbMask;
 
                 DWORD dwTFactor = 0xFFFFFFFF;
-                pDev9->GetRenderState( D3DRS_TEXTUREFACTOR, &dwTFactor );
-                cap.psCB.tfactor[0] = ( ( dwTFactor >> 16 ) & 0xFF ) / 255.0f;
-                cap.psCB.tfactor[1] = ( ( dwTFactor >> 8 ) & 0xFF ) / 255.0f;
-                cap.psCB.tfactor[2] = ( dwTFactor & 0xFF ) / 255.0f;
-                cap.psCB.tfactor[3] = ( ( dwTFactor >> 24 ) & 0xFF ) / 255.0f;
+                probeRS( D3DRS_TEXTUREFACTOR, &dwTFactor );
+                psCB.tfactor[0] = ( ( dwTFactor >> 16 ) & 0xFF ) / 255.0f;
+                psCB.tfactor[1] = ( ( dwTFactor >> 8 ) & 0xFF ) / 255.0f;
+                psCB.tfactor[2] = ( dwTFactor & 0xFF ) / 255.0f;
+                psCB.tfactor[3] = ( ( dwTFactor >> 24 ) & 0xFF ) / 255.0f;
 
                 DWORD dwAlphaTest = FALSE, dwAlphaFunc = D3DCMP_ALWAYS, dwAlphaRef = 0, dwColorWrite = 0xF;
-                pDev9->GetRenderState( D3DRS_ALPHATESTENABLE, &dwAlphaTest );
-                pDev9->GetRenderState( D3DRS_ALPHAFUNC, &dwAlphaFunc );
-                pDev9->GetRenderState( D3DRS_ALPHAREF, &dwAlphaRef );
-                pDev9->GetRenderState( D3DRS_COLORWRITEENABLE, &dwColorWrite );
+                probeRS( D3DRS_ALPHATESTENABLE, &dwAlphaTest );
+                probeRS( D3DRS_ALPHAFUNC, &dwAlphaFunc );
+                probeRS( D3DRS_ALPHAREF, &dwAlphaRef );
+                probeRS( D3DRS_COLORWRITEENABLE, &dwColorWrite );
                 const float fAlphaRef = ( (std::min)( 255u, static_cast<unsigned int>( dwAlphaRef ) ) ) / 255.0f;
                 uint32_t alphaRefBits = 0;
                 std::memcpy( &alphaRefBits, &fAlphaRef, sizeof( uint32_t ) );
-                cap.psCB.alphaMeta[0] = dwAlphaTest ? 1u : 0u;
-                cap.psCB.alphaMeta[1] = dwAlphaFunc;
-                cap.psCB.alphaMeta[2] = alphaRefBits;
+                psCB.alphaMeta[0] = dwAlphaTest ? 1u : 0u;
+                psCB.alphaMeta[1] = dwAlphaFunc;
+                psCB.alphaMeta[2] = alphaRefBits;
                 // The colour write mask is not written into the constant block: the shaders here read x, y and z only,
                 // and the mask travels to the blend state through blendKey.writeMask further down.
 
                 DWORD cOp = 4, cA1 = 2, cA2 = 0, aOp = 4, aA1 = 2, aA2 = 0;
-                pDev9->GetTextureStageState( 0, D3DTSS_COLOROP, &cOp );
-                pDev9->GetTextureStageState( 0, D3DTSS_COLORARG1, &cA1 );
-                pDev9->GetTextureStageState( 0, D3DTSS_COLORARG2, &cA2 );
-                pDev9->GetTextureStageState( 0, D3DTSS_ALPHAOP, &aOp );
-                pDev9->GetTextureStageState( 0, D3DTSS_ALPHAARG1, &aA1 );
-                pDev9->GetTextureStageState( 0, D3DTSS_ALPHAARG2, &aA2 );
-                cap.psCB.ffStage0[0] = cOp;
-                cap.psCB.ffStage0[1] = cA1;
-                cap.psCB.ffStage0[2] = cA2;
-                cap.psCB.ffStage1[0] = aOp;
-                cap.psCB.ffStage1[1] = aA1;
-                cap.psCB.ffStage1[2] = aA2;
+                probeTSS( 0, D3DTSS_COLOROP, &cOp );
+                probeTSS( 0, D3DTSS_COLORARG1, &cA1 );
+                probeTSS( 0, D3DTSS_COLORARG2, &cA2 );
+                probeTSS( 0, D3DTSS_ALPHAOP, &aOp );
+                probeTSS( 0, D3DTSS_ALPHAARG1, &aA1 );
+                probeTSS( 0, D3DTSS_ALPHAARG2, &aA2 );
+                psCB.ffStage0[0] = cOp;
+                psCB.ffStage0[1] = cA1;
+                psCB.ffStage0[2] = cA2;
+                psCB.ffStage1[0] = aOp;
+                psCB.ffStage1[1] = aA1;
+                psCB.ffStage1[2] = aA2;
 
                 // Read textures & samplers 0..7.
                 // Same scratch rule as the render states below: a failed sampler read assigns nothing, so the field
@@ -4002,8 +4321,10 @@ struct CMtaShaderBridge::Impl
                 // Closing it takes two changes together: a per stage sRGB flag on SamplerStateKey, and an sRGB format
                 // variant per mirror entry so the view the stage binds matches the flag. Reading the state alone
                 // would change nothing, because a linear format view ignores the sampler flag in D3D11.
-                auto readSampler = [pDev9]( DWORD stage, D3DSAMPLERSTATETYPE type, DWORD& out ) -> bool
+                auto readSampler = [pDev9, memoHit]( DWORD stage, D3DSAMPLERSTATETYPE type, DWORD& out ) -> bool
                 {
+                    if ( memoHit )
+                        return false;
                     DWORD dwScratch = 0;
                     if ( FAILED( pDev9->GetSamplerState( stage, type, &dwScratch ) ) )
                         return false;
@@ -4019,6 +4340,8 @@ struct CMtaShaderBridge::Impl
                     {
                         if ( s == 0 && ( ( realStage0Token9 != nullptr && pTex9 == realStage0Token9 ) || pTex9 == originalStage0Token9 ) )
                         {
+                            // The token stands where the saved content was, so the stage is populated either way.
+                            bStage0Bound = true;
                             if ( origMeshSRV != nullptr )
                             {
                                 origMeshSRV->AddRef();
@@ -4057,14 +4380,16 @@ struct CMtaShaderBridge::Impl
                 // The flag says a texture was bound to stage 0, not that it was mirrored successfully: a mirror that
                 // failed still means the content asked to sample, and reading it as untextured would hand the shader
                 // the diffuse colour in place of a stage that has content behind it.
-                cap.psCB.ffStage0[3] = ( bStage0Bound || cap.usesDepthBuffer[0] ) ? 1u : 0u;
+                psCB.ffStage0[3] = ( bStage0Bound || cap.usesDepthBuffer[0] ) ? 1u : 0u;
 
                 // Read blend, depth, and raster states (+ convert depth bias sign for Reversed-Z). A failed read leaves
                 // its destination untouched, so a single shared scratch would hand the next field the value read for
                 // the previous one. Every read below goes through this scratch and assigns only on success, so an
                 // unreadable field keeps the default its own type initialises it to.
-                auto readState = [pDev9]( D3DRENDERSTATETYPE state, DWORD& out ) -> bool
+                auto readState = [pDev9, memoHit]( D3DRENDERSTATETYPE state, DWORD& out ) -> bool
                 {
+                    if ( memoHit )
+                        return false;
                     DWORD dwScratch = 0;
                     if ( FAILED( pDev9->GetRenderState( state, &dwScratch ) ) )
                         return false;
@@ -4077,7 +4402,7 @@ struct CMtaShaderBridge::Impl
                 if ( readState( D3DRS_DESTBLEND, dwVal ) ) cap.blendKey.dstBlend = static_cast<uint8_t>( dwVal );
                 if ( readState( D3DRS_BLENDOP, dwVal ) )   cap.blendKey.blendOp = static_cast<uint8_t>( dwVal );
                 DWORD dwSepAlpha = FALSE;
-                pDev9->GetRenderState( D3DRS_SEPARATEALPHABLENDENABLE, &dwSepAlpha );
+                probeRS( D3DRS_SEPARATEALPHABLENDENABLE, &dwSepAlpha );
                 if ( dwSepAlpha )
                 {
                     if ( readState( D3DRS_SRCBLENDALPHA, dwVal ) )  cap.blendKey.srcAlpha = static_cast<uint8_t>( dwVal );
@@ -4090,6 +4415,9 @@ struct CMtaShaderBridge::Impl
                     cap.blendKey.dstAlpha = cap.blendKey.dstBlend;
                     cap.blendKey.alphaOp  = cap.blendKey.blendOp;
                 }
+                // Expanded before the key is hashed: the mapper takes 1 slot at a time and would collapse "both" to ONE/ONE.
+                ExpandD3D9BothBlendFactors( cap.blendKey.srcBlend, cap.blendKey.dstBlend );
+                ExpandD3D9BothBlendFactors( cap.blendKey.srcAlpha, cap.blendKey.dstAlpha );
                 cap.blendKey.writeMask = static_cast<uint8_t>( dwColorWrite & 0xF );
 
                 if ( readState( D3DRS_ZENABLE, dwVal ) )      cap.depthKey.depthEnable = ( dwVal != D3DZB_FALSE );
@@ -4100,18 +4428,18 @@ struct CMtaShaderBridge::Impl
                 if ( readState( D3DRS_CULLMODE, dwVal ) ) cap.rasterKey.cullMode = static_cast<uint8_t>( dwVal );
                 if ( readState( D3DRS_FILLMODE, dwVal ) ) cap.rasterKey.fillMode = static_cast<uint8_t>( dwVal );
                 DWORD dwBias = 0, dwSlopeBias = 0;
-                pDev9->GetRenderState( D3DRS_DEPTHBIAS, &dwBias );
-                pDev9->GetRenderState( D3DRS_SLOPESCALEDEPTHBIAS, &dwSlopeBias );
+                probeRS( D3DRS_DEPTHBIAS, &dwBias );
+                probeRS( D3DRS_SLOPESCALEDEPTHBIAS, &dwSlopeBias );
                 CMtaShaderBridge::ConvertD3D9DepthBiasToReversedZDX11( DwordToFloat( dwBias ), DwordToFloat( dwSlopeBias ),
                                                                        cap.rasterKey.depthBias, cap.rasterKey.slopeBias );
 
-                pDev9->GetRenderState( D3DRS_BLENDFACTOR, &cap.blendFactor );
+                probeRS( D3DRS_BLENDFACTOR, &cap.blendFactor );
                 // Carried per draw for the same reason as the blend factor: Direct3D 11 takes it as a bind argument.
                 // Left out, a draw that masked samples would be replayed writing every sample.
-                pDev9->GetRenderState( D3DRS_MULTISAMPLEMASK, &cap.sampleMask );
+                probeRS( D3DRS_MULTISAMPLEMASK, &cap.sampleMask );
 
                 DWORD dwScissor = FALSE;
-                pDev9->GetRenderState( D3DRS_SCISSORTESTENABLE, &dwScissor );
+                probeRS( D3DRS_SCISSORTESTENABLE, &dwScissor );
                 cap.rasterKey.scissorEnable = ( dwScissor != 0 ) ? 1 : 0;
                 if ( dwScissor != 0 )
                 {
@@ -4160,11 +4488,12 @@ struct CMtaShaderBridge::Impl
                                                "the scissor rectangle was read against a surface of another extent, so the draw is replayed unclipped" );
                         }
                     }
-                    else
+                    else if ( !memoHit )
                     {
                         // An unread rectangle stays zero, and a zero rectangle is empty, so replaying it would clip
                         // the draw away entirely. The test is turned off for this draw instead, which reproduces the
                         // content without the clip rather than reproducing a clip nobody asked for.
+                        // A memo hit is excluded: its rectangle was read on the first capture of the pass and restored below.
                         cap.rasterKey.scissorEnable = 0;
                         ReportReplayIssue( ReplayIssueScissorUnread,
                                            "the scissor rectangle could not be read, so the draw is replayed unclipped" );
@@ -4172,26 +4501,38 @@ struct CMtaShaderBridge::Impl
                 }
 
                 DWORD dwStencilEnable = FALSE;
-                pDev9->GetRenderState( D3DRS_STENCILENABLE, &dwStencilEnable );
+                probeRS( D3DRS_STENCILENABLE, &dwStencilEnable );
                 cap.depthKey.stencilEnable = ( dwStencilEnable != 0 ) ? 1 : 0;
                 if ( dwStencilEnable != 0 )
                 {
                     DWORD dwTwoSided = FALSE, dwStencilRef = 0;
-                    pDev9->GetRenderState( D3DRS_TWOSIDEDSTENCILMODE, &dwTwoSided );
-                    pDev9->GetRenderState( D3DRS_STENCILFAIL, &dwVal );      cap.depthKey.stencilFailOp = static_cast<uint8_t>( dwVal );
-                    pDev9->GetRenderState( D3DRS_STENCILZFAIL, &dwVal );     cap.depthKey.stencilDepthFailOp = static_cast<uint8_t>( dwVal );
-                    pDev9->GetRenderState( D3DRS_STENCILPASS, &dwVal );      cap.depthKey.stencilPassOp = static_cast<uint8_t>( dwVal );
-                    pDev9->GetRenderState( D3DRS_STENCILFUNC, &dwVal );      cap.depthKey.stencilFunc = static_cast<uint8_t>( dwVal );
-                    pDev9->GetRenderState( D3DRS_STENCILMASK, &dwVal );      cap.depthKey.stencilReadMask = static_cast<uint8_t>( dwVal & 0xFF );
-                    pDev9->GetRenderState( D3DRS_STENCILWRITEMASK, &dwVal ); cap.depthKey.stencilWriteMask = static_cast<uint8_t>( dwVal & 0xFF );
-                    pDev9->GetRenderState( D3DRS_STENCILREF, &dwStencilRef );
-                    cap.stencilRef = static_cast<uint8_t>( dwStencilRef & 0xFF );
+                    // Own scratch: dwVal still holds the last fill-mode or scissor word, so a failed read would key on it.
+                    DWORD dwStencilScratch = 0;
+                    probeRS( D3DRS_TWOSIDEDSTENCILMODE, &dwTwoSided );
+                    if ( probeRS( D3DRS_STENCILFAIL, &dwStencilScratch ) )
+                        cap.depthKey.stencilFailOp = static_cast<uint8_t>( dwStencilScratch );
+                    if ( probeRS( D3DRS_STENCILZFAIL, &dwStencilScratch ) )
+                        cap.depthKey.stencilDepthFailOp = static_cast<uint8_t>( dwStencilScratch );
+                    if ( probeRS( D3DRS_STENCILPASS, &dwStencilScratch ) )
+                        cap.depthKey.stencilPassOp = static_cast<uint8_t>( dwStencilScratch );
+                    if ( probeRS( D3DRS_STENCILFUNC, &dwStencilScratch ) )
+                        cap.depthKey.stencilFunc = static_cast<uint8_t>( dwStencilScratch );
+                    if ( probeRS( D3DRS_STENCILMASK, &dwStencilScratch ) )
+                        cap.depthKey.stencilReadMask = static_cast<uint8_t>( dwStencilScratch & 0xFF );
+                    if ( probeRS( D3DRS_STENCILWRITEMASK, &dwStencilScratch ) )
+                        cap.depthKey.stencilWriteMask = static_cast<uint8_t>( dwStencilScratch & 0xFF );
+                    if ( probeRS( D3DRS_STENCILREF, &dwStencilRef ) )
+                        cap.stencilRef = static_cast<uint8_t>( dwStencilRef & 0xFF );
                     if ( dwTwoSided )
                     {
-                        pDev9->GetRenderState( D3DRS_CCW_STENCILFAIL, &dwVal );  cap.depthKey.stencilBackFailOp = static_cast<uint8_t>( dwVal );
-                        pDev9->GetRenderState( D3DRS_CCW_STENCILZFAIL, &dwVal ); cap.depthKey.stencilBackDepthFailOp = static_cast<uint8_t>( dwVal );
-                        pDev9->GetRenderState( D3DRS_CCW_STENCILPASS, &dwVal );  cap.depthKey.stencilBackPassOp = static_cast<uint8_t>( dwVal );
-                        pDev9->GetRenderState( D3DRS_CCW_STENCILFUNC, &dwVal );  cap.depthKey.stencilBackFunc = static_cast<uint8_t>( dwVal );
+                        if ( probeRS( D3DRS_CCW_STENCILFAIL, &dwStencilScratch ) )
+                            cap.depthKey.stencilBackFailOp = static_cast<uint8_t>( dwStencilScratch );
+                        if ( probeRS( D3DRS_CCW_STENCILZFAIL, &dwStencilScratch ) )
+                            cap.depthKey.stencilBackDepthFailOp = static_cast<uint8_t>( dwStencilScratch );
+                        if ( probeRS( D3DRS_CCW_STENCILPASS, &dwStencilScratch ) )
+                            cap.depthKey.stencilBackPassOp = static_cast<uint8_t>( dwStencilScratch );
+                        if ( probeRS( D3DRS_CCW_STENCILFUNC, &dwStencilScratch ) )
+                            cap.depthKey.stencilBackFunc = static_cast<uint8_t>( dwStencilScratch );
                     }
                     else
                     {
@@ -4205,7 +4546,56 @@ struct CMtaShaderBridge::Impl
                     }
                 }
 
-                queuedDraws.push_back( std::move( cap ) );
+                // The copies stay byte-wise so they survive a field added either side; ffStage0 copies 3 of its 4 words.
+                if ( memoHit )
+                {
+                    std::memcpy( &psCB.tfactor[0], memo->tfactor, sizeof( memo->tfactor ) );
+                    std::memcpy( &psCB.alphaMeta[0], memo->alphaMeta, sizeof( memo->alphaMeta ) );
+                    std::memcpy( &psCB.ffStage0[0], memo->ffStage0, sizeof( memo->ffStage0[0] ) * 3 );
+                    std::memcpy( &psCB.ffStage1[0], memo->ffStage1, sizeof( memo->ffStage1 ) );
+                    std::memcpy( cap.samplers, memo->samplers, sizeof( cap.samplers ) );
+                    cap.blendKey = memo->blendKey;
+                    cap.depthKey = memo->depthKey;
+                    cap.rasterKey = memo->rasterKey;
+                    cap.blendFactor = memo->blendFactor;
+                    cap.sampleMask = memo->sampleMask;
+                    cap.scissorRect = memo->scissorRect;
+                    cap.stencilRef = memo->stencilRef;
+                }
+                else
+                {
+                    PassStateMemo* slot = nullptr;
+                    for ( size_t mi = 0; mi < kPassStateMemoSlots; ++mi )
+                    {
+                        if ( !passStateMemo[mi].valid )
+                        {
+                            slot = &passStateMemo[mi];
+                            break;
+                        }
+                    }
+                    // More keys than slots, so slot 0 is reused and the displaced key returns on a later frame.
+                    if ( slot == nullptr )
+                        slot = &passStateMemo[0];
+                    slot->effectObj = pEffectObj;
+                    slot->pass = pass;
+                    slot->layer = isLayer;
+                    slot->ffControl1 = vsCB.ffControl[1];
+                    std::memcpy( slot->tfactor, &psCB.tfactor[0], sizeof( slot->tfactor ) );
+                    std::memcpy( slot->alphaMeta, &psCB.alphaMeta[0], sizeof( slot->alphaMeta ) );
+                    std::memcpy( slot->ffStage0, &psCB.ffStage0[0], sizeof( slot->ffStage0[0] ) * 3 );
+                    std::memcpy( slot->ffStage1, &psCB.ffStage1[0], sizeof( slot->ffStage1 ) );
+                    std::memcpy( slot->samplers, cap.samplers, sizeof( slot->samplers ) );
+                    slot->blendKey = cap.blendKey;
+                    slot->depthKey = cap.depthKey;
+                    slot->rasterKey = cap.rasterKey;
+                    slot->blendFactor = cap.blendFactor;
+                    slot->sampleMask = cap.sampleMask;
+                    slot->scissorRect = cap.scissorRect;
+                    slot->stencilRef = cap.stencilRef;
+                    // Written last so a key is never seen as valid before its fields are in place.
+                    slot->valid = true;
+                }
+
                 capturedAny = true;
             }
 
@@ -4309,6 +4699,7 @@ void CMtaShaderBridge::BeginFrame()
     m_pImpl->ClearQueuedDraws();
     ++m_pImpl->frameCounter;
     ++g_validationEpoch;
+    m_pImpl->itemChainCache.clear();
 
     // Sampled on a frame interval: the span caches hold nothing during their first frames, so an early record would report the fill cost.
     constexpr unsigned int kProofReportIntervalFrames = 600;
@@ -4325,23 +4716,44 @@ void CMtaShaderBridge::BeginFrame()
         g_spanProofsReused = 0;
     }
 
-    // Drop the D3D9->DX11 mirrors that have not been served for a while. kTextureIdleFrames counts frames rather than
-    // wall time. kMaxPrunedPerFrame bounds releases per frame, and kPruneIntervalFrames bounds the scan itself.
-    constexpr unsigned int kTextureIdleFrames   = 180;
-    constexpr unsigned int kMaxPrunedPerFrame   = 32;
-    constexpr unsigned int kPruneIntervalFrames = 60;
+    // Same interval as the proofs, cleared on every 1 whether or not it printed, so a quiet interval cannot hand on totals.
+    if ( m_pImpl->frameCounter % kProofReportIntervalFrames == 0 )
+    {
+        if ( g_pDebug != nullptr &&
+             ( g_bridgeCost.captures != 0 || g_bridgeCost.mirrorUploads != 0 || g_bridgeCost.replayedDraws != 0 ) )
+        {
+            // Built inside a guard: this runs on the frame path and a report is never worth an escaping failure.
+            try
+            {
+                std::ostringstream text;
+                text << "MTA cost over " << kProofReportIntervalFrames << " frames: captures=" << g_bridgeCost.captures
+                     << " stateBlockApplies=" << g_bridgeCost.stateBlockApplies
+                     << " replayedDraws=" << g_bridgeCost.replayedDraws
+                     << " mirrorUploads=" << g_bridgeCost.mirrorUploads
+                     << " mirrorBytes=" << g_bridgeCost.mirrorBytes << " mirrorMs=" << g_bridgeCost.mirrorMs;
+                g_pDebug->printRecord( text.str() );
+            }
+            catch ( ... )
+            {
+            }
+        }
+        g_bridgeCost = SBridgeCost{};
+    }
+
+    // Drop mirrors unserved for a while. The window is a duration in ms so it measures the same at any frame rate.
     if ( m_pImpl->frameCounter % kPruneIntervalFrames != 0 )
         return;
 
+    const ULONGLONG nowMs = GetTickCount64();
     size_t prunedThisFrame = 0;
     for ( auto it = m_pImpl->texCache.begin(); it != m_pImpl->texCache.end() && prunedThisFrame < kMaxPrunedPerFrame; )
     {
-        if ( m_pImpl->frameCounter - it->second.lastUsedFrame > kTextureIdleFrames )
-        {
+        if ( nowMs - it->second.lastUsedMs > kTextureIdleMs )        {
             ++prunedThisFrame;
             ReleaseCom( it->second.srv11 );
             ReleaseCom( it->second.tex11 );
             ReleaseCom( it->second.sysSurf9 );
+            ReleaseCom( it->second.shared9Surf );
             // The entry's reference on its own key, given back at the same point the entry is dropped.
             it->first->Release();
             it = m_pImpl->texCache.erase( it );
@@ -4503,8 +4915,13 @@ bool CMtaShaderBridge::QueueIndexedMeshDraw( RwRaster*                      pOri
     baseGeo.indexed = true;
     if ( vertexFormat == EMtaVertexFormat::Skin && pSkinBoneMatrices64x4x3 != nullptr )
     {
+        // Copied once for every pass of this draw: the passes share the base offset, so a bone set outlives exactly them.
+        const size_t boneBase = m_pImpl->skinBoneArena.size();
+        m_pImpl->skinBoneArena.resize( boneBase + kSkinBoneCount );
+        std::memcpy( m_pImpl->skinBoneArena.data() + boneBase, pSkinBoneMatrices64x4x3,
+                     kSkinBoneCount * sizeof( RwMatrix4x3 ) );
         baseGeo.hasSkinBones = true;
-        std::memcpy( baseGeo.skinBones, pSkinBoneMatrices64x4x3, sizeof( baseGeo.skinBones ) );
+        baseGeo.boneOffset = static_cast<uint32_t>( boneBase );
     }
 
     bool anyQueued = false;
@@ -4564,13 +4981,15 @@ bool CMtaShaderBridge::QueueIm3DDraw( RwRaster*                      pOriginalRa
     baseGeo.vertexCount = vertexCount;
     baseGeo.indexCount = indexCount;
     baseGeo.indexed = ( pIndices != nullptr && indexCount > 0 );
-    baseGeo.inlineVertices.resize( static_cast<size_t>( vertexCount ) * sizeof( RwIm3DVertex ) );
-    std::memcpy( baseGeo.inlineVertices.data(), pVertices, baseGeo.inlineVertices.size() );
+    auto inlineGeo = std::make_shared<SInlineGeometry>();
+    inlineGeo->vertices.resize( static_cast<size_t>( vertexCount ) * sizeof( RwIm3DVertex ) );
+    std::memcpy( inlineGeo->vertices.data(), pVertices, inlineGeo->vertices.size() );
     if ( baseGeo.indexed )
     {
-        baseGeo.inlineIndices.resize( indexCount );
-        std::memcpy( baseGeo.inlineIndices.data(), pIndices, static_cast<size_t>( indexCount ) * sizeof( uint16_t ) );
+        inlineGeo->indices.resize( indexCount );
+        std::memcpy( inlineGeo->indices.data(), pIndices, static_cast<size_t>( indexCount ) * sizeof( uint16_t ) );
     }
+    baseGeo.inlineGeometry = inlineGeo;
 
     const RwRGBA white{ 255, 255, 255, 255 };
     bool anyQueued = false;
@@ -4752,8 +5171,14 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
     ctx->HSSetShader( nullptr, nullptr, 0 );
     ctx->DSSetShader( nullptr, nullptr, 0 );
     ctx->GSSetShader( nullptr, nullptr, 0 );
+    // The 4 pipeline bindings are tracked, not re-issued, because consecutive draws in 1 pass usually share them.
+    ID3D11InputLayout* boundLayout = nullptr;
+    D3D11_PRIMITIVE_TOPOLOGY boundTopology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    ID3D11VertexShader* boundVS = nullptr;
+    ID3D11PixelShader* boundPS = nullptr;
     for ( const auto& draw : m_pImpl->queuedDraws )
     {
+        ++g_bridgeCost.replayedDraws;
         if ( draw.dx11VS == nullptr || draw.dx11IL == nullptr || draw.dx11PS == nullptr )
         {
             m_pImpl->ReportReplayIssue( ReplayIssueNoShaders, "a queued draw has no translated shader or input layout" );
@@ -4781,131 +5206,144 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
             continue;
         }
 
-        // Upload VS & PS constant buffers into slot 13.
+        // Slot 13 takes both constant buffers, from this draw's ring slot rather than 1 buffer every draw renames.
+        const size_t ringSlot = m_pImpl->replayRingCursor;
+        m_pImpl->replayRingCursor = ( m_pImpl->replayRingCursor + 1u ) % kReplayRingDepth;
+
+        // Read from the frame arena by the recorded slot; a slot outside it means the record outlived the queue, so refuse.
+        if ( draw.vsConstOffset >= m_pImpl->vsConstArena.size() ||
+             draw.psConstOffset >= m_pImpl->psConstArena.size() )
+        {
+            m_pImpl->ReportReplayIssue( ReplayIssueConstantData,
+                                        "a queued draw's constant block is not in the frame arena" );
+            continue;
+        }
+        const MtaVSConstantsCB& vsConsts = m_pImpl->vsConstArena[draw.vsConstOffset];
+        const MtaPSConstantsCB& psConsts = m_pImpl->psConstArena[draw.psConstOffset];
+
         D3D11_MAPPED_SUBRESOURCE mapRes{};
-        if ( FAILED( ctx->Map( m_pImpl->vsCB11, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapRes ) ) )
+        if ( FAILED( ctx->Map( m_pImpl->vsCB11[ringSlot], 0, D3D11_MAP_WRITE_DISCARD, 0, &mapRes ) ) )
         {
             m_pImpl->ReportReplayIssue( ReplayIssueConstantData, "the vertex constant buffer could not be written" );
             continue;
         }
-        std::memcpy( mapRes.pData, &draw.vsCB, sizeof( draw.vsCB ) );
-        ctx->Unmap( m_pImpl->vsCB11, 0 );
+        std::memcpy( mapRes.pData, &vsConsts, sizeof( vsConsts ) );
+        ctx->Unmap( m_pImpl->vsCB11[ringSlot], 0 );
 
-        if ( FAILED( ctx->Map( m_pImpl->psCB11, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapRes ) ) )
+        if ( FAILED( ctx->Map( m_pImpl->psCB11[ringSlot], 0, D3D11_MAP_WRITE_DISCARD, 0, &mapRes ) ) )
         {
             m_pImpl->ReportReplayIssue( ReplayIssueConstantData, "the pixel constant buffer could not be written" );
             continue;
         }
-        std::memcpy( mapRes.pData, &draw.psCB, sizeof( draw.psCB ) );
-        ctx->Unmap( m_pImpl->psCB11, 0 );
+        std::memcpy( mapRes.pData, &psConsts, sizeof( psConsts ) );
+        ctx->Unmap( m_pImpl->psCB11[ringSlot], 0 );
 
-        ctx->VSSetConstantBuffers( 13, 1, &m_pImpl->vsCB11 );
-        ctx->PSSetConstantBuffers( 13, 1, &m_pImpl->psCB11 );
+        ctx->VSSetConstantBuffers( 13, 1, &m_pImpl->vsCB11[ringSlot] );
+        ctx->PSSetConstantBuffers( 13, 1, &m_pImpl->psCB11[ringSlot] );
 
         if ( draw.hasSkinBones )
         {
-            if ( FAILED( ctx->Map( m_pImpl->skinCB11, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapRes ) ) )
+            // Containment by subtraction: boneOffset is 32-bit, so offset + count would wrap and pass the test.
+            const size_t boneBase = static_cast<size_t>( draw.boneOffset );
+            if ( boneBase > m_pImpl->skinBoneArena.size() ||
+                 m_pImpl->skinBoneArena.size() - boneBase < kSkinBoneCount )
+            {
+                // The record outlived the arena it names, so refuse instead of skinning from another draw's bones.
+                m_pImpl->ReportReplayIssue( ReplayIssueSkinBones,
+                                            "a skinned draw names a bone set that is no longer in the frame arena" );
+                continue;
+            }
+            const RwMatrix4x3* bones = m_pImpl->skinBoneArena.data() + boneBase;
+            if ( FAILED( ctx->Map( m_pImpl->skinCB11[ringSlot], 0, D3D11_MAP_WRITE_DISCARD, 0, &mapRes ) ) )
             {
                 m_pImpl->ReportReplayIssue( ReplayIssueConstantData, "the skin matrix buffer could not be written" );
                 continue;
             }
             auto* dstSkin = static_cast<PerSkinMatrixBuffer*>( mapRes.pData );
-            std::memcpy( dstSkin->mSkinToWorldMatrices, draw.skinBones, sizeof( draw.skinBones ) );
-            // The replay carries one frame of bone matrices and no history, so the previous set is filled from the same
-            // frame and anything derived from the difference reads zero motion. That is chosen over guessing a previous
-            // frame: a velocity that never happened reprojects the surface with a motion it did not make, while zero
-            // velocity leaves it where it is. The cost is that fast skeletal motion does not smear on the replayed
-            // draw, and closing that gap means capturing bone matrices per draw at queue time and keeping the previous
-            // capture, which this record does not do.
-            std::memcpy( dstSkin->mSkinToWorldMatricesPrev, draw.skinBones, sizeof( draw.skinBones ) );
-            ctx->Unmap( m_pImpl->skinCB11, 0 );
-            ctx->VSSetConstantBuffers( 3, 1, &m_pImpl->skinCB11 );
+            std::memcpy( dstSkin->mSkinToWorldMatrices, bones, kSkinBoneCount * sizeof( RwMatrix4x3 ) );
+            // Bones for a frame only, no history: a difference reads zero motion, which beats a guessed previous frame.
+            std::memcpy( dstSkin->mSkinToWorldMatricesPrev, bones, kSkinBoneCount * sizeof( RwMatrix4x3 ) );
+            ctx->Unmap( m_pImpl->skinCB11[ringSlot], 0 );
+            ctx->VSSetConstantBuffers( 3, 1, &m_pImpl->skinCB11[ringSlot] );
         }
 
         // Bind geometry buffers.
-        if ( !draw.inlineVertices.empty() )
+        if ( draw.inlineGeometry != nullptr && !draw.inlineGeometry->vertices.empty() )
         {
-            if ( m_pImpl->im3dDynVBCap < draw.vertexCount )
+            if ( m_pImpl->im3dDynVBCap[ringSlot] < draw.vertexCount )
             {
-                ReleaseCom( m_pImpl->im3dDynVB );
-                m_pImpl->im3dDynVBCap = (std::max)( draw.vertexCount, 256u );
+                ReleaseCom( m_pImpl->im3dDynVB[ringSlot] );
+                m_pImpl->im3dDynVBCap[ringSlot] = (std::max)( draw.vertexCount, 256u );
                 D3D11_BUFFER_DESC bd{};
-                bd.ByteWidth = m_pImpl->im3dDynVBCap * sizeof( RwIm3DVertex );
+                bd.ByteWidth = m_pImpl->im3dDynVBCap[ringSlot] * sizeof( RwIm3DVertex );
                 bd.Usage = D3D11_USAGE_DYNAMIC;
                 bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
                 bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-                if ( FAILED( dev->CreateBuffer( &bd, nullptr, &m_pImpl->im3dDynVB ) ) )
+                if ( FAILED( dev->CreateBuffer( &bd, nullptr, &m_pImpl->im3dDynVB[ringSlot] ) ) )
                 {
-                    m_pImpl->im3dDynVBCap = 0;
+                    m_pImpl->im3dDynVBCap[ringSlot] = 0;
                     m_pImpl->ReportReplayIssue( ReplayIssueVertexData, "the replay vertex buffer could not be created" );
                     continue;
                 }
             }
-            if ( FAILED( ctx->Map( m_pImpl->im3dDynVB, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapRes ) ) )
+            if ( FAILED( ctx->Map( m_pImpl->im3dDynVB[ringSlot], 0, D3D11_MAP_WRITE_DISCARD, 0, &mapRes ) ) )
             {
                 m_pImpl->ReportReplayIssue( ReplayIssueVertexData, "the replay vertex buffer could not be written" );
                 continue;
             }
-            std::memcpy( mapRes.pData, draw.inlineVertices.data(), draw.inlineVertices.size() );
-            ctx->Unmap( m_pImpl->im3dDynVB, 0 );
+            std::memcpy( mapRes.pData, draw.inlineGeometry->vertices.data(), draw.inlineGeometry->vertices.size() );
+            ctx->Unmap( m_pImpl->im3dDynVB[ringSlot], 0 );
             UINT stride = sizeof( RwIm3DVertex );
             UINT offset = 0;
-            ctx->IASetVertexBuffers( 0, 1, &m_pImpl->im3dDynVB, &stride, &offset );
+            ctx->IASetVertexBuffers( 0, 1, &m_pImpl->im3dDynVB[ringSlot], &stride, &offset );
 
             if ( draw.indexed )
             {
-                if ( m_pImpl->im3dDynIBCap < draw.indexCount )
+                if ( m_pImpl->im3dDynIBCap[ringSlot] < draw.indexCount )
                 {
-                    ReleaseCom( m_pImpl->im3dDynIB );
-                    m_pImpl->im3dDynIBCap = (std::max)( draw.indexCount, 512u );
+                    ReleaseCom( m_pImpl->im3dDynIB[ringSlot] );
+                    m_pImpl->im3dDynIBCap[ringSlot] = (std::max)( draw.indexCount, 512u );
                     D3D11_BUFFER_DESC bd{};
-                    bd.ByteWidth = m_pImpl->im3dDynIBCap * sizeof( uint16_t );
+                    bd.ByteWidth = m_pImpl->im3dDynIBCap[ringSlot] * sizeof( uint16_t );
                     bd.Usage = D3D11_USAGE_DYNAMIC;
                     bd.BindFlags = D3D11_BIND_INDEX_BUFFER;
                     bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-                    if ( FAILED( dev->CreateBuffer( &bd, nullptr, &m_pImpl->im3dDynIB ) ) )
+                    if ( FAILED( dev->CreateBuffer( &bd, nullptr, &m_pImpl->im3dDynIB[ringSlot] ) ) )
                     {
-                        m_pImpl->im3dDynIBCap = 0;
+                        m_pImpl->im3dDynIBCap[ringSlot] = 0;
                         m_pImpl->ReportReplayIssue( ReplayIssueIndexData, "the replay index buffer could not be created" );
                         continue;
                     }
                 }
-                if ( FAILED( ctx->Map( m_pImpl->im3dDynIB, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapRes ) ) )
+                if ( FAILED( ctx->Map( m_pImpl->im3dDynIB[ringSlot], 0, D3D11_MAP_WRITE_DISCARD, 0, &mapRes ) ) )
                 {
                     m_pImpl->ReportReplayIssue( ReplayIssueIndexData, "the replay index buffer could not be written" );
                     continue;
                 }
-                std::memcpy( mapRes.pData, draw.inlineIndices.data(), draw.inlineIndices.size() * sizeof( uint16_t ) );
-                ctx->Unmap( m_pImpl->im3dDynIB, 0 );
-                ctx->IASetIndexBuffer( m_pImpl->im3dDynIB, DXGI_FORMAT_R16_UINT, 0 );
+                std::memcpy( mapRes.pData, draw.inlineGeometry->indices.data(), draw.inlineGeometry->indices.size() * sizeof( uint16_t ) );
+                ctx->Unmap( m_pImpl->im3dDynIB[ringSlot], 0 );
+                ctx->IASetIndexBuffer( m_pImpl->im3dDynIB[ringSlot], DXGI_FORMAT_R16_UINT, 0 );
             }
         }
         else
         {
             ctx->IASetVertexBuffers( 0, 1, &draw.vb, &draw.vbStride, &draw.vbOffset );
-            // Sixteen-bit indices, taken from the buffer the caller handed over rather than from the record: every
-            // index buffer this engine builds for these pipelines is 16-bit, which the inline path proves by the way it
-            // copies inlineIndices, and the indexed path has no per-draw width to carry. A 32-bit buffer reaching here
-            // would be read at half stride, so the assumption is stated where a caller changing it would meet it.
+            // Indices come from the caller's buffer, and these pipelines build only 16-bit ones, so a wider buffer misreads.
             ctx->IASetIndexBuffer( draw.ib, DXGI_FORMAT_R16_UINT, 0 );
         }
 
         // Resolved before anything is bound so a state that failed to create costs one draw instead of leaving the
         // pipeline half-bound with a default state that does not match reversed-Z.
         // A draw that tests the geometry-pass depth without writing it lands exactly on its own surface here, so it is
-        // nudged one reversed-Z unit closer than the depth it is tested against rather than flickering against it. Only
-        // a bias of zero is landing on the surface: any other value is content that already asked to sit at a specific
-        // offset, and overwriting it would discard that request rather than refine it.
+        // nudged one reversed-Z unit closer rather than flickering. Both bias terms must be zero to land on the surface.
         RasterStateKey replayRasterKey = draw.rasterKey;
-        if ( draw.depthKey.depthEnable && !draw.depthKey.zWrite && replayRasterKey.depthBias == 0 )
+        if ( draw.depthKey.depthEnable && !draw.depthKey.zWrite && replayRasterKey.depthBias == 0 &&
+             replayRasterKey.slopeBias == 0.0f )
         {
             replayRasterKey.depthBias = 1;
             if ( !m_pImpl->depthNudgeRecorded && g_pDebug != nullptr )
             {
-                // The nudge changes where every such draw lands, so it is recorded once with the values it acts on.
-                // A draw whose captured bias was not zero never reaches this record, because the gate above nudges
-                // only a zero bias, so what this names is the bias the nudge replaced rather than a contrast with one
-                // the content set.
+                // Recorded once with the values it acts on, because the nudge moves where every such draw lands.
                 m_pImpl->depthNudgeRecorded = true;
                 // Built inside a guard because this runs between the capture and the restore: an escaping failure would skip the restore.
                 try
@@ -4965,22 +5403,37 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
             continue;
         }
 
-        ctx->IASetInputLayout( draw.dx11IL );
-        ctx->IASetPrimitiveTopology( draw.topology );
-        ctx->VSSetShader( draw.dx11VS, nullptr, 0 );
-        ctx->PSSetShader( draw.dx11PS, nullptr, 0 );
+        if ( boundLayout != draw.dx11IL )
+        {
+            ctx->IASetInputLayout( draw.dx11IL );
+            boundLayout = draw.dx11IL;
+        }
+        if ( boundTopology != draw.topology )
+        {
+            ctx->IASetPrimitiveTopology( draw.topology );
+            boundTopology = draw.topology;
+        }
+        if ( boundVS != draw.dx11VS )
+        {
+            ctx->VSSetShader( draw.dx11VS, nullptr, 0 );
+            boundVS = draw.dx11VS;
+        }
+        if ( boundPS != draw.dx11PS )
+        {
+            ctx->PSSetShader( draw.dx11PS, nullptr, 0 );
+            boundPS = draw.dx11PS;
+        }
 
         ID3D11ShaderResourceView* srvs[8]{};
         for ( int s = 0; s < 8; ++s )
             srvs[s] = draw.usesDepthBuffer[s] ? stdDepthSRV : draw.srvs[s];
         ctx->PSSetShaderResources( 0, 8, srvs );
         ctx->PSSetSamplers( 0, 8, sams );
+        // The 8 slots go to the vertex stage too: an empty slot would blacken a translated vertex shader that samples t0.
         ctx->VSSetShaderResources( 0, 8, srvs );
         ctx->VSSetSamplers( 0, 8, sams );
 
-        // The blend factor is a per-draw bind argument in Direct3D 11, so it is derived from the captured colour in the
-        // same channel order the shader constants use. A draw whose blend does not reference it still passes the
-        // captured colour; the state simply ignores it.
+        // Per-draw bind argument in Direct3D 11, derived from the captured colour in the order the constants use.
         const float drawBlendFactor[4] =
         {
             ( ( draw.blendFactor >> 16 ) & 0xFF ) / 255.0f,
@@ -4989,11 +5442,7 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
             ( ( draw.blendFactor >> 24 ) & 0xFF ) / 255.0f
         };
 
-        // The sample mask is the other per-draw bind argument. Both interfaces index samples one bit each, so the low
-        // byte is passed as the content wrote it rather than translated. Re-deriving a single bit from "was anything
-        // set" would write a sample the content masked out, which is the one direction a draw must not move: a zero
-        // mask means the draw writes no sample and stays zero here. The replay target holds one sample, so bit 0 is
-        // the only bit a draw can act on, which makes the pass-through exact rather than approximate.
+        // Both interfaces index 1 bit per sample, so the low byte passes through: a zero mask must stay zero.
         const UINT drawSampleMask = static_cast<UINT>( draw.sampleMask & 0xFF );
         ctx->OMSetBlendState( blendState, drawBlendFactor, drawSampleMask );
         ctx->OMSetDepthStencilState( depthState, draw.stencilRef );

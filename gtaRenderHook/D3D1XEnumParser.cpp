@@ -158,8 +158,9 @@ RwTextureFilterMode CD3D1XEnumParser::ConvertTextureFilterMode( D3D11_FILTER mod
     switch ( mode )
     {
     case D3D11_FILTER_MIN_MAG_MIP_POINT: 		return rwFILTERMIPNEAREST;
-    case D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT:	return rwFILTERMIPLINEAR;
-    case D3D11_FILTER_MIN_MAG_POINT_MIP_LINEAR:	return rwFILTERLINEARMIPNEAREST;
+    // Several filters collapse onto the linear mode below, so a save and restore keeps linear filtering but not the exact mode.
+    case D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT:	return rwFILTERLINEARMIPNEAREST;
+    case D3D11_FILTER_MIN_MAG_POINT_MIP_LINEAR:	return rwFILTERMIPLINEAR;
     case D3D11_FILTER_MIN_MAG_MIP_LINEAR:		return rwFILTERLINEARMIPLINEAR;
     default:									return rwFILTERLINEARMIPLINEAR;
     }

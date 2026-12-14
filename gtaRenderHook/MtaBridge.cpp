@@ -1384,6 +1384,20 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
 
     IDirect3DDevice9* pSceneDev9 = ( pRawDevice9 != nullptr && pRawDevice9 != m_pDevice9 ) ? pRawDevice9 : m_pDevice9;
 
+    // The 22 states below are left as they are, so later draws inherit them; a state block hands them back, and a refusal is not fatal.
+    IDirect3DStateBlock9* pSavedPresentState9 = nullptr;
+    if ( FAILED( m_pDevice9->CreateStateBlock( D3DSBT_ALL, &pSavedPresentState9 ) ) )
+        ReleaseInterface( pSavedPresentState9 );
+    auto restorePresentState = [&pSavedPresentState9]()
+    {
+        if ( pSavedPresentState9 != nullptr )
+        {
+            pSavedPresentState9->Apply();
+            pSavedPresentState9->Release();
+            pSavedPresentState9 = nullptr;
+        }
+    };
+
     // Whole back buffer in screen space, or a leftover viewport clips the quad. Sized from the live target, not the record.
     D3DVIEWPORT9 viewport{};
     viewport.Width = liveTargetWidth;
@@ -1408,6 +1422,7 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
         if ( IsDeviceUnavailable( hrCooperative ) )
         {
             m_bDeviceLost = true;
+            restorePresentState();
             return EMtaCompositeOutcome::Failed;
         }
 
@@ -1421,10 +1436,12 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
         if ( IsDeviceUnavailable( hrNoScenePresent ) )
         {
             m_bDeviceLost = true;
+            restorePresentState();
             return EMtaCompositeOutcome::Failed;
         }
         // A present that failed for any other reason leaves the frame to the caller, which is what the bool this replaced
         // said with false: the caller then presents through the chain rather than leaving the window without a frame.
+        restorePresentState();
         return SUCCEEDED( hrNoScenePresent ) ? EMtaCompositeOutcome::PresentedWithoutScene
                                              : EMtaCompositeOutcome::Failed;
     }
@@ -1495,6 +1512,7 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
                       static_cast<unsigned long>( hrCooperativeClear ) );
             g_pDebug->printError( line );
         }
+        restorePresentState();
         return EMtaCompositeOutcome::Failed;
     }
 
@@ -1576,6 +1594,7 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
     if ( IsDeviceUnavailable( hrPresent ) )
     {
         m_bDeviceLost = true;
+        restorePresentState();
         return EMtaCompositeOutcome::Failed;
     }
 
@@ -1595,8 +1614,10 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
                       static_cast<unsigned long>( hrPresent ) );
             g_pDebug->printError( line );
         }
+        restorePresentState();
         return EMtaCompositeOutcome::Failed;
     }
+    restorePresentState();
     return bSceneDrawn ? EMtaCompositeOutcome::Presented : EMtaCompositeOutcome::PresentedWithoutScene;
 }
 
@@ -1645,6 +1666,7 @@ void CMtaBridge::ReleaseTargets()
     // Released here too: recovery skips the depth group's release. The depth format record stays to gate its rebuild.
     ReleaseInterface( m_pDepthUploadTex9 );
     m_bDepthUploadDynamic = false;
+    m_bDepthShared11 = false;
     m_TextureFormat = D3DFMT_UNKNOWN;
     m_bSwizzle = false;
     // Cleared with the share, so the frame branch never answers for a texture that no longer exists.
@@ -1661,6 +1683,7 @@ void CMtaBridge::ReleaseDepthTargets()
     ReleaseInterface( m_pDepthStaging11 );
     ReleaseInterface( m_pDepthUploadTex9 );
     m_bDepthUploadDynamic = false;
+    m_bDepthShared11 = false;
     m_DepthUploadFormat9 = D3DFMT_UNKNOWN;
 }
 
@@ -1674,6 +1697,17 @@ void CMtaBridge::ClearResolvedRuntime()
     m_pfnEntityRenderPost = nullptr;
     m_multiBase = 0;
     m_multiSize = 0;
+    // The module cache goes with its spans: the probe fails first on a module that unloaded, forcing a fresh lookup.
+    m_hMultiModule = nullptr;
+    m_hCoreModule = nullptr;
+    m_hGameModule = nullptr;
+    m_hClientModule = nullptr;
+    m_bModulesCached = false;
+    m_coreBase = 0;
+    m_coreSize = 0;
+    m_clientBase = 0;
+    m_clientSize = 0;
+    m_pResolvedHandlerSlot = nullptr;
     m_bEntityRenderHookPresent = false;
     m_pCore = nullptr;
     m_pGame = nullptr;
@@ -1759,20 +1793,41 @@ bool CMtaBridge::ResolveMtaRuntime()
         return false;
     }
 
-    HMODULE hMulti = GetMtaModule( "multiplayer_sa.dll", "multiplayer_sa_d.dll" );
-    HMODULE hCore = GetMtaModule( "core.dll", "core_d.dll" );
-    HMODULE hGame = GetMtaModule( "game_sa.dll", "game_sa_d.dll" );
-    HMODULE hClient = GetMtaModule( "client.dll", "client_d.dll" );
+    // The 4 lookups and both spans hold while the modules stay loaded, and the probe above notices when they dont.
+    if ( !m_bModulesCached )
+    {
+        m_hMultiModule = GetMtaModule( "multiplayer_sa.dll", "multiplayer_sa_d.dll" );
+        m_hCoreModule = GetMtaModule( "core.dll", "core_d.dll" );
+        m_hGameModule = GetMtaModule( "game_sa.dll", "game_sa_d.dll" );
+        m_hClientModule = GetMtaModule( "client.dll", "client_d.dll" );
+        m_bModulesCached = true;
+    }
+    HMODULE hMulti = m_hMultiModule;
+    HMODULE hCore = m_hCoreModule;
+    HMODULE hGame = m_hGameModule;
+    HMODULE hClient = m_hClientModule;
 
     uintptr_t multiBase = 0, coreBase = 0, gameBase = 0, clientBase = 0;
     size_t multiSize = 0, coreSize = 0, gameSize = 0, clientSize = 0;
-    if ( !GetModuleSpan( hMulti, multiBase, multiSize ) || !GetModuleSpan( hCore, coreBase, coreSize ) )
+    if ( m_multiBase == 0 )
     {
-        ClearResolvedRuntime();
-        return false;
+        uintptr_t derivedMultiBase = 0, derivedCoreBase = 0;
+        size_t derivedMultiSize = 0, derivedCoreSize = 0;
+        if ( !GetModuleSpan( hMulti, derivedMultiBase, derivedMultiSize ) ||
+             !GetModuleSpan( hCore, derivedCoreBase, derivedCoreSize ) )
+        {
+            ClearResolvedRuntime();
+            return false;
+        }
+        m_multiBase = derivedMultiBase;
+        m_multiSize = derivedMultiSize;
+        m_coreBase = derivedCoreBase;
+        m_coreSize = derivedCoreSize;
     }
-    m_multiBase = multiBase;
-    m_multiSize = multiSize;
+    multiBase = m_multiBase;
+    multiSize = m_multiSize;
+    coreBase = m_coreBase;
+    coreSize = m_coreSize;
 
     // Presence only: hook present means the pre is alpha-override only, absent means it is the only notification.
     {
@@ -2003,16 +2058,25 @@ bool CMtaBridge::ResolveMtaRuntime()
     }
 
     // Resolve CCore safely from client.dll's registered handler stub when a session is active.
-    if ( !GetModuleSpan( hClient, clientBase, clientSize ) )
+    if ( m_clientBase == 0 )
     {
-        m_pCore = nullptr;
-        m_pGame = nullptr;
-        m_pGraphics = nullptr;
-        m_pRenderItemMgr = nullptr;
-        m_pRenderWare = nullptr;
-        m_bRuntimeHooksChecked = true;
-        return false;
+        uintptr_t derivedClientBase = 0;
+        size_t derivedClientSize = 0;
+        if ( !GetModuleSpan( hClient, derivedClientBase, derivedClientSize ) )
+        {
+            m_pCore = nullptr;
+            m_pGame = nullptr;
+            m_pGraphics = nullptr;
+            m_pRenderItemMgr = nullptr;
+            m_pRenderWare = nullptr;
+            m_bRuntimeHooksChecked = true;
+            return false;
+        }
+        m_clientBase = derivedClientBase;
+        m_clientSize = derivedClientSize;
     }
+    clientBase = m_clientBase;
+    clientSize = m_clientSize;
 
     auto readHandlerFn = [clientBase, clientSize]( TMtaVoidHandler* ppHandler ) -> uintptr_t
     {
@@ -2024,11 +2088,23 @@ bool CMtaBridge::ResolveMtaRuntime()
         return fn;
     };
 
-    uintptr_t handlerFn = readHandlerFn( m_ppPreHudHandler );
-    if ( handlerFn == 0 )
-        handlerFn = readHandlerFn( m_ppPostColorFilterHandler );
-    if ( handlerFn == 0 )
-        handlerFn = readHandlerFn( m_ppPreFxHandler );
+    // Kept as the slot, not the handler: the session clears handlers, and a cleared slot stops the harvest. A zero is never cached.
+    uintptr_t handlerFn = 0;
+    if ( m_pResolvedHandlerSlot != nullptr )
+        handlerFn = readHandlerFn( static_cast<TMtaVoidHandler*>( m_pResolvedHandlerSlot ) );
+    else
+    {
+        TMtaVoidHandler* candidates[3] = { m_ppPreHudHandler, m_ppPostColorFilterHandler, m_ppPreFxHandler };
+        for ( int i = 0; i < 3; ++i )
+        {
+            handlerFn = readHandlerFn( candidates[i] );
+            if ( handlerFn != 0 )
+            {
+                m_pResolvedHandlerSlot = candidates[i];
+                break;
+            }
+        }
+    }
 
     if ( handlerFn == 0 )
     {
@@ -2279,10 +2355,10 @@ void CMtaBridge::InvokePreDrawWorld()
     // Ensure MainSceneState.TransformState captured inside PreDrawWorld gets current view/proj.
     RestoreMainD3D9Transforms();
 
-    HMODULE hClient = GetMtaModule( "client.dll", "client_d.dll" );
-    uintptr_t clientBase = 0;
-    size_t clientSize = 0;
-    if ( m_ppPreRenderSkyHandler != nullptr && GetModuleSpan( hClient, clientBase, clientSize ) &&
+    // The span is the resolve's own rather than a second walk of client.dll's headers, so a zero here means it refused.
+    const uintptr_t clientBase = m_clientBase;
+    const size_t clientSize = m_clientSize;
+    if ( m_ppPreRenderSkyHandler != nullptr && clientBase != 0 &&
          IsReadableMemory( reinterpret_cast<uintptr_t>( m_ppPreRenderSkyHandler ), sizeof( void* ) ) )
     {
         TMtaVoidHandler fn = *m_ppPreRenderSkyHandler;
@@ -2400,6 +2476,7 @@ bool CMtaBridge::CreateDepthUploadTargets()
         ReleaseInterface( m_pDepthUploadPS9 );
         ReleaseInterface( m_pDepthUploadTex9 );
         m_bDepthUploadDynamic = false;
+        m_bDepthShared11 = false;
         CComPtr<ID3DBlob> ps11Blob;
         if ( FAILED( D3DCompile( g_szDepthConvertHLSL, std::strlen( g_szDepthConvertHLSL ), "MtaDepthPS11", nullptr, nullptr,
                                  useR32F ? "PS_R32F" : "PS_RGBA8", "ps_4_0", 0, 0, &ps11Blob, nullptr ) ) || !ps11Blob )
@@ -2471,6 +2548,7 @@ bool CMtaBridge::CreateDepthUploadTargets()
             ReleaseInterface( m_pDepthStaging11 );
             ReleaseInterface( m_pDepthUploadTex9 );
             m_bDepthUploadDynamic = false;
+            m_bDepthShared11 = false;
         }
     }
 
@@ -2488,8 +2566,23 @@ bool CMtaBridge::CreateDepthUploadTargets()
         // The guard above tests only the texture, so a group left standing on a failed view create is not retried until
         // the size or format next changes, and the depth pass runs against a target it cannot bind in the meantime.
         // Every failure here releases the whole group, which is what lets the next call build it again.
+        // The 9 side wants this as a texture, so it is asked for as shareable first; a refusal drops the flag and rebuilds.
+        td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+        bool bShareable = SUCCEEDED( m_pDevice->CreateTexture2D( &td, nullptr, &m_pDepthConvertRT11 ) ) &&
+                          m_pDepthConvertRT11 != nullptr;
+        bool bTargetCreated = bShareable;
+        if ( !bTargetCreated )
+        {
+            ReleaseInterface( m_pDepthConvertRT11 );
+            td.MiscFlags = 0;
+            bTargetCreated = SUCCEEDED( m_pDevice->CreateTexture2D( &td, nullptr, &m_pDepthConvertRT11 ) ) &&
+                             m_pDepthConvertRT11 != nullptr;
+            // The retry carries no flag, so leave it clear: a set flag sends later readers down a route with no handle.
+            bShareable = false;
+        }
+        m_bDepthShared11 = bShareable;
         const bool bTargetsBuilt =
-            SUCCEEDED( m_pDevice->CreateTexture2D( &td, nullptr, &m_pDepthConvertRT11 ) ) &&
+            bTargetCreated &&
             SUCCEEDED( m_pDevice->CreateRenderTargetView( m_pDepthConvertRT11, nullptr, &m_pDepthConvertRTV11 ) ) &&
             SUCCEEDED( m_pDevice->CreateShaderResourceView( m_pDepthConvertRT11, nullptr, &m_pDepthConvertSRV11 ) );
         td.Usage = D3D11_USAGE_STAGING;
@@ -2501,12 +2594,37 @@ bool CMtaBridge::CreateDepthUploadTargets()
             ReleaseInterface( m_pDepthConvertRTV11 );
             ReleaseInterface( m_pDepthConvertRT11 );
             ReleaseInterface( m_pDepthStaging11 );
+            m_bDepthShared11 = false;
             return false;
         }
     }
 
     if ( m_pDepthUploadTex9 == nullptr )
     {
+        // A shareable target lets the 9 side reopen its handle and sample it with no byte crossing the bus; a refusal is final.
+        if ( m_bDepthShared11 )
+        {
+            IDXGIResource* pShareRes = nullptr;
+            HANDLE hShare = nullptr;
+            if ( SUCCEEDED( m_pDepthConvertRT11->QueryInterface( __uuidof( IDXGIResource ),
+                                                                 reinterpret_cast<void**>( &pShareRes ) ) ) &&
+                 pShareRes != nullptr && SUCCEEDED( pShareRes->GetSharedHandle( &hShare ) ) && hShare != nullptr )
+            {
+                // The handle belongs to the target and outlives this call, so only the texture opened into it is released.
+                if ( FAILED( m_pDevice9->CreateTexture( m_uiSourceWidth, m_uiSourceHeight, 1, 0, d3d9Fmt, D3DPOOL_DEFAULT,
+                                                        &m_pDepthUploadTex9, &hShare ) ) )
+                    ReleaseInterface( m_pDepthUploadTex9 );
+            }
+            ReleaseInterface( pShareRes );
+            m_bDepthShared11 = m_pDepthUploadTex9 != nullptr;
+            if ( m_bDepthShared11 )
+            {
+                m_bDepthUploadDynamic = false;
+                m_DepthUploadFormat9 = d3d9Fmt;
+                return true;
+            }
+        }
+
         // Every byte is overwritten under the lock, so a dynamic target can discard rather than keep a managed copy.
         const bool bDynamicCarried = m_pD3D9 != nullptr &&
                                      SUCCEEDED( m_pD3D9->CheckDeviceFormat( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
@@ -2642,6 +2760,10 @@ bool CMtaBridge::UploadStdZDepthToD3D9Texture()
     if ( m_pContext == nullptr || m_pDepthStaging11 == nullptr || m_pDepthConvertRT11 == nullptr ||
          m_pDepthUploadTex9 == nullptr )
         return false;
+
+    // A shared texture already carries the conversion, so there is nothing to copy and the lock below must not run.
+    if ( m_bDepthShared11 )
+        return true;
 
     m_pContext->CopyResource( m_pDepthStaging11, m_pDepthConvertRT11 );
     D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -3005,10 +3127,10 @@ bool CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
     if ( !ResolveMtaRuntime() )
         return false;
 
-    HMODULE hClient = GetMtaModule( "client.dll", "client_d.dll" );
-    uintptr_t clientBase = 0;
-    size_t clientSize = 0;
-    if ( !GetModuleSpan( hClient, clientBase, clientSize ) )
+    // The span is the resolve's own again; a zero means it produced no client span, which the passes below need.
+    const uintptr_t clientBase = m_clientBase;
+    const size_t clientSize = m_clientSize;
+    if ( clientBase == 0 )
         return false;
 
     auto getValidHandler = [clientBase, clientSize]( TMtaVoidHandler* ppSlot ) -> TMtaVoidHandler
@@ -3185,13 +3307,9 @@ bool CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
     m_pDevice9->SetTexture( 0, nullptr );
 
     // Optional depth upload: non-fatal if skipped so color PreFX and PreHUD passes still run.
-    // The standard-Z conversion has two consumers. The shader side reads its resource view straight off the GPU, and a
-    // D3D9 depth surface reads the staging copy. Only the second consumer needs a D3D9 surface, so the conversion runs
-    // here unconditionally and the gate stays on the copy and the upload it was written for. Gating the conversion
-    // instead would leave every shader that samples standard-Z depth without a resource view on the frames where no
-    // D3D9 depth surface exists, which is most of them.
-    const bool bStdZConverted = pDepthBuffer != nullptr && UpdateStdZDepthSRV( pDepthBuffer );
+    // The shader side reads its view through the replay and the D3D9 depth surface below, so 2 consumers gate on 1 test.
     const bool bD3D9DepthWanted = m_pSavedSceneDepthTex9 != nullptr && ( pActiveDSV9 != nullptr || m_pDefaultDSV9 != nullptr );
+    const bool bStdZConverted = bD3D9DepthWanted && pDepthBuffer != nullptr && UpdateStdZDepthSRV( pDepthBuffer );
     if ( !bD3D9DepthWanted )
     {
         // No depth surface on this frame, so nothing was attempted and the conversion result says nothing about whether
@@ -3274,7 +3392,7 @@ bool CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
         RestoreMainD3D9Transforms();
     };
 
-    // Restore scene DSV + backbuffer defaults and unjittered standard-Z matrices before invoking MTA passes.
+    // Unconditional: restore the scene depth, backbuffer defaults and unjittered matrices before the MTA passes, ahead of PreFX.
     restoreCleanPassDefaults();
     m_pDevice9->SetDepthStencilSurface( pActiveDSV9 );
 
@@ -3300,13 +3418,15 @@ bool CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
         }
     };
 
-    restoreBetweenPasses();
+    if ( fnPostCF != nullptr )
+        restoreBetweenPasses();
     NoteFlightStage( EFlightStage::InGamePassPostColorFilter );
     if ( fnPostCF != nullptr )
         fnPostCF();
     NoteFlightStage( EFlightStage::InGamePassPostColorFilterReturned );
 
-    restoreBetweenPasses();
+    if ( fnPreHud != nullptr )
+        restoreBetweenPasses();
     NoteFlightStage( EFlightStage::InGamePassPreHud );
     if ( fnPreHud != nullptr )
         fnPreHud();
@@ -3317,10 +3437,7 @@ bool CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
     m_pDevice9->SetDepthStencilSurface( pActiveDSV9 );
     const HRESULT hrEndScene = m_pDevice9->EndScene();
 
-    // The copy back is unconditional here because the all-null return above already refused the case where no pass is
-    // installed, so at least one pass drew into this surface after the DX11 blit and its output exists nowhere else.
-    const bool readbackOk = ( SUCCEEDED( hrBlit ) && SUCCEEDED( hrEndScene ) ) ? ReadbackD3D9BackBufferToDX11( pBackBuffer9 ) : false;
-
+    // The restores go back before the copy, so that CPU work overlaps the GPU drain instead of adding to the stall.
     applySavedState( pSavedState9 );
     if ( pPrevRT9 != nullptr )
     {
@@ -3328,6 +3445,10 @@ bool CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
         pPrevRT9->Release();
     }
     m_pDevice9->SetDepthStencilSurface( pActiveDSV9 );
+
+    // Unconditional: the all-null return above already refused the case where no pass is installed.
+    const bool readbackOk = ( SUCCEEDED( hrBlit ) && SUCCEEDED( hrEndScene ) ) ? ReadbackD3D9BackBufferToDX11( pBackBuffer9 ) : false;
+
     ReleaseInterface( pActiveDSV9 );
     ReleaseInterface( pBackBuffer9 );
     ReleaseInterface( m_pBackBuffer );

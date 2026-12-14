@@ -1852,6 +1852,16 @@ inline bool AttemptReclaimCodeSite( SHeldCodeSite &site, UINT_PTR ullOtherTarget
     return true;
 }
 
+// Signalled when the frame sweep finds a site not holding what this plugin wrote, so the watch thread sweeps at once. Null until then.
+inline std::atomic<HANDLE> g_hSiteWatchWake{ nullptr };
+
+inline void SignalSiteWatchChange()
+{
+    const HANDLE hWake = g_hSiteWatchWake.load( std::memory_order_acquire );
+    if ( hWake != nullptr )
+        SetEvent( hWake );
+}
+
 // A site that stopped holding this plugin's branch is taken back within the budget; after that it is contested.
 inline void RevalidateHeldCodeSites()
 {
@@ -1864,6 +1874,7 @@ inline void RevalidateHeldCodeSites()
         const ECodeSiteState eState = ClassifyHeldCodeSite( site, ullTarget );
         if ( eState == ECodeSiteState::HoldsOurBranch )
             continue;
+        SignalSiteWatchChange();
         if ( eState == ECodeSiteState::HoldsOtherBranch && AttemptReclaimCodeSite( site, ullTarget ) )
             continue;
         unsigned long ulOutcome = 0;
@@ -1947,6 +1958,8 @@ inline void RevalidateExclusiveSlots()
                 ReportPatchFailure( slot.m_pName, reinterpret_cast<void *>( slot.m_ullSite ), szNote );
                 slot.m_ulInstructionReported |= ulInstructionOutcome;  // set either way: this channel returns nothing
             }
+            // Outside the report dedupe, which the watch file carries: a state that stands is signalled on every frame.
+            SignalSiteWatchChange();
             continue;
         }
         if ( slot.m_eKind == ESiteKind::AtLeastOurValue )
@@ -1969,11 +1982,13 @@ inline void RevalidateExclusiveSlots()
                                         "line does not mean the site is lost for the run" );
                     slot.m_bUnreadableReported = true;  // set either way: this channel returns nothing
                 }
+                SignalSiteWatchChange();
                 continue;
             }
             if ( iCurrent >= slot.m_iFloor )
                 continue;
             ++slot.m_ulDisplacements;
+            SignalSiteWatchChange();
             SWriteRefusal limitRefusal;
             const EWriteResult limitResult =
                 PatchHeldSite( slot.m_pName, slot.m_ullSite, &slot.m_iFloor, sizeof( slot.m_iFloor ), limitRefusal );
@@ -2031,11 +2046,13 @@ inline void RevalidateExclusiveSlots()
                                     "line does not mean the site is lost for the run" );
                 slot.m_bUnreadableReported = true;  // set either way: this channel returns nothing
             }
+            SignalSiteWatchChange();
             continue;
         }
         if ( ullCurrent == slot.m_ullOurValue )
             continue;
         ++slot.m_ulDisplacements;
+        SignalSiteWatchChange();
         // The write happens before the line describing it, because that line says what became of it: a note built first
         // would promise a write this attempt may have been refused.
         SWriteRefusal heldRefusal;
@@ -2170,9 +2187,14 @@ inline void RevalidateOwnedSites()
     SRevalidateSlot sequence;
     if ( !sequence.Acquire() )
         return;
+    // Present and the idle hook both call this once per frame, so the tick collapses the 2 calls; the routine only reports.
+    static DWORD s_ulLastSweepTick = 0;
+    const DWORD ulSweepTick = GetTickCount();
+    if ( ulSweepTick == s_ulLastSweepTick )
+        return;
+    s_ulLastSweepTick = ulSweepTick;
     // Started here rather than from the loader, because a thread created under the loader lock is the shape we avoid
-    // everywhere else. The first frame is early enough: the watch only has something to say once the tables are filling,
-    // and that happens before any frame.
+    // everywhere else. The first frame is early enough: the tables fill before any frame.
     StartSiteWatchThread();
     DeliverLatchedPatchNote();
     ReportSiteAuditOnce();
@@ -2357,8 +2379,9 @@ inline void ReportSiteAuditOnce()
 // runs and a displaced code hook is never named. This pass only reads the two tables, so it cant contend for a site: the
 // reporting is what has to survive. A state is written only after two passes see it, because a site being put back right
 // now reads as taken for a moment. Nothing here uses the logger, which the frame thread owns.
+// The frame sweep signals a displacement, so this interval is only the backstop for a site it no longer reaches.
 constexpr const char *SITE_WATCH_FILE_NAME = "gtaRenderHook_sitewatch.log";
-constexpr DWORD SITE_WATCH_INTERVAL_MS = 500;
+constexpr DWORD SITE_WATCH_INTERVAL_MS = 4000;
 constexpr size_t SITE_WATCH_LINE_LENGTH = 320;
 constexpr unsigned long SITE_WATCH_STATE_BITS = 5;
 constexpr unsigned long MAX_SITE_WATCH_ROWS = MAX_EXCLUSIVE_SLOTS + MAX_HELD_CODE_SITES;
@@ -2591,44 +2614,45 @@ inline DWORD WINAPI SiteWatchThreadProc( void * )
 {
     for ( ;; )
     {
-        // An event rather than a sleep, so the stop below wakes this at once instead of after the interval, and a frame-rate
-        // host pays nothing: the thread is either waiting or reading, never spinning.
         const HANDLE hStop = g_hSiteWatchStopEvent.load( std::memory_order_acquire );
         if ( hStop == nullptr )
             return 0;
-        switch ( WaitForSingleObject( hStop, SITE_WATCH_INTERVAL_MS ) )
+        const HANDLE hWake = g_hSiteWatchWake.load( std::memory_order_acquire );
+        const HANDLE hWait[2] = { hStop, hWake };
+        const DWORD ulWaited = WaitForMultipleObjects( hWake != nullptr ? 2UL : 1UL, hWait, FALSE, SITE_WATCH_INTERVAL_MS );
+        if ( ulWaited == WAIT_OBJECT_0 )
+            return 0;
+        if ( ulWaited == WAIT_TIMEOUT || ulWaited == WAIT_OBJECT_0 + 1 )
         {
-        case WAIT_OBJECT_0:
-            return 0;
-        case WAIT_TIMEOUT:
-            break;
-        default:
-            // A wait that didnt wait returns at once, so carrying on would turn this into a loop reading every site as fast
-            // as the processor allows, on a thread whose purpose is to cost the host nothing. The thread ends instead, and
-            // the file is told, because a watch that stopped must be distinguishable from a run where nothing was taken.
-            AppendSiteWatchLine( "Site watch: stopped waiting on its own event, so no site is watched from this thread "
-                                 "for the rest of the run" );
-            g_bSiteWatchStop.store( true, std::memory_order_release );
-            return 0;
+            if ( g_bSiteWatchStop.load( std::memory_order_acquire ) )
+                return 0;
+            // Twice: a state is written only once 2 passes have seen it stand, so the second rules out a transient.
+            SiteWatchPass();
+            SiteWatchPass();
+            continue;
         }
-        if ( g_bSiteWatchStop.load( std::memory_order_acquire ) )
-            return 0;
-        SiteWatchPass();
+        // A wait that didnt wait returns at once, so carrying on would read every site as fast as the processor allows.
+        AppendSiteWatchLine( "Site watch: stopped waiting on its own event, so no site is watched from this thread "
+                             "for the rest of the run" );
+        g_bSiteWatchStop.store( true, std::memory_order_release );
+        return 0;
     }
 }
 
-// Called from the guarded frame sequence. Created lazily and once, because a thread created inside the loader is the shape
-// we avoid everywhere else; a host that never reaches a frame path never gets one, and that is the one limit of this
-// channel that is recorded rather than closed.
+// Called from the guarded frame sequence. Created lazily and once, so a host that never reaches a frame path never gets one.
 inline void StartSiteWatchThread()
 {
     if ( g_bSiteWatchStop.load( std::memory_order_acquire ) )
         return;
+    // Both creations can fail, and each clears the started flag so the next frame retries; the budget bounds that to a trickle.
+    constexpr unsigned long SITE_WATCH_CREATION_ATTEMPT_LIMIT = 8;
+    static std::atomic<unsigned long> s_ulCreationFailures{ 0 };
+    if ( s_ulCreationFailures.load( std::memory_order_acquire ) >= SITE_WATCH_CREATION_ATTEMPT_LIMIT )
+        return;
     bool bExpectedStarted = false;
     if ( !g_bSiteWatchStarted.compare_exchange_strong( bExpectedStarted, true, std::memory_order_acq_rel ) )
         return;
-    // Both failures below clear the started flag again, because a watch that never started is the one state this channel
-    // cant report through its own file: the file is what didnt get written. One bit and one bounded budget per state.
+    // Both failures below clear the started flag again: a watch that never started cant report through its own file.
     constexpr unsigned long SITE_WATCH_START_REPORT_ATTEMPTS = 8;
     static std::atomic<unsigned long> s_ulStartFailureReported{ 0 };
     static std::atomic<unsigned long> s_ulStartEventAttempts{ 0 };
@@ -2637,29 +2661,48 @@ inline void StartSiteWatchThread()
     if ( hStop == nullptr )
     {
         g_bSiteWatchStarted.store( false, std::memory_order_release );
+        s_ulCreationFailures.fetch_add( 1, std::memory_order_acq_rel );
         const unsigned long ulEventFailure = 1UL << 0;
         if ( ( s_ulStartFailureReported.load( std::memory_order_acquire ) & ulEventFailure ) == 0 &&
              s_ulStartEventAttempts.fetch_add( 1, std::memory_order_acq_rel ) < SITE_WATCH_START_REPORT_ATTEMPTS &&
              ReportPatchNote( "Site watch",
                               "could not create the event its thread waits on, so no site is watched from another "
-                              "thread and the site watch file stays empty; every later frame tries again" ) )
+                              "thread and the site watch file stays empty; it is retried until the attempt budget is "
+                              "spent, then not for the rest of the run" ) )
             s_ulStartFailureReported.fetch_or( ulEventFailure, std::memory_order_acq_rel );
         return;
     }
     g_hSiteWatchStopEvent.store( hStop, std::memory_order_release );
+    // Auto reset, so 1 signal is 1 sweep pair. A failed creation leaves it null and the thread waits on the interval.
+    g_hSiteWatchWake.store( CreateEventA( nullptr, FALSE, FALSE, nullptr ), std::memory_order_release );
+    if ( g_hSiteWatchWake.load( std::memory_order_acquire ) == nullptr )
+    {
+        static std::atomic<bool> s_bWakeFailureReported{ false };
+        if ( !s_bWakeFailureReported.load( std::memory_order_acquire ) &&
+             ReportPatchNote( "Site watch",
+                              "could not create the event its thread wakes on, so the site watch reads on its interval "
+                              "rather than when a site moves; what it records is unchanged, only how soon" ) )
+            s_bWakeFailureReported.store( true, std::memory_order_release );
+    }
     const HANDLE hThread = CreateThread( nullptr, 0, &SiteWatchThreadProc, nullptr, 0, nullptr );
     if ( hThread == nullptr )
     {
         // The event is closed again so the thread procedure's own guard cannot see a handle nothing will signal.
         g_hSiteWatchStopEvent.store( nullptr, std::memory_order_release );
+        // The wake goes with it: signalling a closed handle is worse than signalling a null one.
+        const HANDLE hWake = g_hSiteWatchWake.exchange( nullptr, std::memory_order_acq_rel );
+        if ( hWake != nullptr )
+            CloseHandle( hWake );
         CloseHandle( hStop );
         g_bSiteWatchStarted.store( false, std::memory_order_release );
+        s_ulCreationFailures.fetch_add( 1, std::memory_order_acq_rel );
         const unsigned long ulThreadFailure = 1UL << 1;
         if ( ( s_ulStartFailureReported.load( std::memory_order_acquire ) & ulThreadFailure ) == 0 &&
              s_ulStartThreadAttempts.fetch_add( 1, std::memory_order_acq_rel ) < SITE_WATCH_START_REPORT_ATTEMPTS &&
              ReportPatchNote( "Site watch",
                               "could not create its thread, so no site is watched from another thread and the site "
-                              "watch file stays empty; every later frame tries again" ) )
+                              "watch file stays empty; it is retried until the attempt budget is spent, then not for "
+                              "the rest of the run" ) )
             s_ulStartFailureReported.fetch_or( ulThreadFailure, std::memory_order_acq_rel );
         return;
     }
@@ -2686,8 +2729,7 @@ inline void StopSiteWatchThread()
     const HANDLE hThread = g_hSiteWatchThread.load( std::memory_order_acquire );
     if ( hThread == nullptr )
         return;
-    // A bounded wait, and the handles are left open when it expires: closing an event a running thread waits on is worse
-    // than leaking two handles in a process already tearing down.
+    // Bounded wait. If it expires the handles stay open, since closing an event a live thread waits on is worse.
     if ( WaitForSingleObject( hThread, 5000 ) != WAIT_OBJECT_0 )
         return;
     CloseHandle( hThread );
@@ -2697,4 +2739,8 @@ inline void StopSiteWatchThread()
         CloseHandle( hStop );
         g_hSiteWatchStopEvent.store( nullptr, std::memory_order_release );
     }
+    // Closed only here, since only a joined thread stopped waiting on it, and the frame sweep is already gone.
+    const HANDLE hWake = g_hSiteWatchWake.exchange( nullptr, std::memory_order_acq_rel );
+    if ( hWake != nullptr )
+        CloseHandle( hWake );
 }

@@ -179,6 +179,9 @@ CD3D1XStateManager::~CD3D1XStateManager()
     if ( m_pBlendState_BlendDestOne )			m_pBlendState_BlendDestOne->Release();
     if ( m_pBlendState_AlphaBlend )			m_pBlendState_AlphaBlend->Release();
     if ( m_pBlendState_Default )			m_pBlendState_Default->Release();
+    // The cache holds its own reference per slot, so releasing here never frees a state the pipeline still holds.
+    for ( auto& entry : m_rasterStateCache )
+        if ( entry.pState != nullptr ) entry.pState->Release();
 }
 
 void CD3D1XStateManager::SetCullMode( RwCullMode mode )
@@ -475,8 +478,12 @@ void CD3D1XStateManager::SetTextureAnisotropy( RwInt8 maxAnisotropy )
     if ( maxAnisotropy >= 0 && m_sampDesc.MaxAnisotropy != maxAnisotropy )
     {
         m_sampDesc.MaxAnisotropy = maxAnisotropy;
-        if ( maxAnisotropy > 1 )
-            m_sampDesc.Filter = D3D11_FILTER_ANISOTROPIC;
+        m_bSampDescReqUpdate = true;
+    }
+    // Set on every call, since inside the changed-guard a run of textures sharing a degree kept the previous filter.
+    if ( maxAnisotropy > 1 && m_sampDesc.Filter != D3D11_FILTER_ANISOTROPIC )
+    {
+        m_sampDesc.Filter = D3D11_FILTER_ANISOTROPIC;
         m_bSampDescReqUpdate = true;
     }
 }
@@ -843,7 +850,8 @@ void CD3D1XStateManager::FlushStates()
         // Cleared after the release for the same reason as the depth block above.
         m_pRasterState = nullptr;
 
-        CALL_D3D_API( dev->CreateRasterizerState( &m_rasterDesc, &m_pRasterState ), "Failed to create rasterizer state" );
+        // Answered from the description cache, so toggling one raster field around a draw binds an object already paid for.
+        m_pRasterState = ResolveRasterState( dev, m_rasterDesc );
 
         context->RSSetState( m_pRasterState );
         m_rasterDescOld = m_rasterDesc;
@@ -983,6 +991,51 @@ bool CD3D1XStateManager::IsDepthDescRequiresUpdate()
         m_depthStencilDescOld.DepthWriteMask != m_depthStencilDesc.DepthWriteMask ||
         m_depthStencilDescOld.DepthFunc != m_depthStencilDesc.DepthFunc;
 }
+namespace
+{
+    // The same raster fields CreateRasterizerState reads; equal on all of them means interchangeable objects.
+    bool SameRasterDesc( const D3D11_RASTERIZER_DESC& left, const D3D11_RASTERIZER_DESC& right )
+    {
+        return	left.CullMode == right.CullMode &&
+            left.FillMode == right.FillMode &&
+            left.DepthClipEnable == right.DepthClipEnable &&
+            left.FrontCounterClockwise == right.FrontCounterClockwise &&
+            left.MultisampleEnable == right.MultisampleEnable &&
+            left.ScissorEnable == right.ScissorEnable &&
+            left.AntialiasedLineEnable == right.AntialiasedLineEnable &&
+            left.DepthBias == right.DepthBias &&
+            left.DepthBiasClamp == right.DepthBiasClamp &&
+            left.SlopeScaledDepthBias == right.SlopeScaledDepthBias;
+    }
+}
+
+ID3D11RasterizerState* CD3D1XStateManager::ResolveRasterState( ID3D11Device* dev, const D3D11_RASTERIZER_DESC& desc )
+{
+    for ( size_t i = 0; i < m_rasterStateCacheCount; ++i )
+    {
+        if ( m_rasterStateCache[i].pState != nullptr && SameRasterDesc( m_rasterStateCache[i].desc, desc ) )
+        {
+            m_rasterStateCache[i].pState->AddRef();
+            return m_rasterStateCache[i].pState;
+        }
+    }
+
+    ID3D11RasterizerState* pCreated = nullptr;
+    CALL_D3D_API( dev->CreateRasterizerState( &desc, &pCreated ), "Failed to create rasterizer state" );
+
+    const size_t slot = m_rasterStateCacheCount < kRasterStateCacheCapacity
+        ? m_rasterStateCacheCount++
+        : m_rasterStateCacheNext++ % kRasterStateCacheCapacity;
+    // The previous object is dropped through the cache's own reference, so a state the pipeline still holds stays valid.
+    if ( m_rasterStateCache[slot].pState != nullptr )
+        m_rasterStateCache[slot].pState->Release();
+    m_rasterStateCache[slot].desc = desc;
+    m_rasterStateCache[slot].pState = pCreated;
+    if ( pCreated != nullptr )
+        pCreated->AddRef();
+    return pCreated;
+}
+
 bool CD3D1XStateManager::IsRasterDescRequiresUpdate()
 {
     // Every field the create call reads is compared: the raster flush reads only this test, so a field left out never reaches the GPU.

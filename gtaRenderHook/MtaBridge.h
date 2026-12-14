@@ -213,6 +213,8 @@ private:
     IDirect3DTexture9*        m_pDepthUploadTex9 = nullptr;
     // Pool the depth upload texture was built in. It picks the lock flags, since a managed one rejects a discard lock.
     bool                      m_bDepthUploadDynamic = false;
+    // Set when the upload texture is the target's own memory via a shared handle, so the readback must not lock it.
+    bool                      m_bDepthShared11 = false;
     // Same rule as the depth upload texture: true when made dynamic, the only pool whose lock may discard.
     bool                      m_bFrameTextureDynamic = false;
     IDirect3DSurface9*        m_pReadbackSurf9 = nullptr;
@@ -245,6 +247,19 @@ private:
     size_t                    m_multiSize = 0;
     // Set when the 0x534310 stub resolves; presence only, it chooses whether the non-road pre still has to notify.
     bool                      m_bEntityRenderHookPresent = false;
+
+    // Cached handles and spans: constant while the modules stay loaded, cleared only on a failed presence probe.
+    HMODULE                   m_hMultiModule = nullptr;
+    HMODULE                   m_hCoreModule = nullptr;
+    HMODULE                   m_hGameModule = nullptr;
+    HMODULE                   m_hClientModule = nullptr;
+    bool                      m_bModulesCached = false;
+    uintptr_t                 m_coreBase = 0;
+    size_t                    m_coreSize = 0;
+    uintptr_t                 m_clientBase = 0;
+    size_t                    m_clientSize = 0;
+    // The harvest slot, not the handler in it: the session clears handlers, so it is read again on every resolve.
+    void*                     m_pResolvedHandlerSlot = nullptr;
 
     void*                     m_pCore = nullptr;
     void*                     m_pGame = nullptr;
