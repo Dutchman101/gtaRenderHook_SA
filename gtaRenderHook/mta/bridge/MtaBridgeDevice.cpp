@@ -81,22 +81,27 @@ bool CMtaBridge::CreateD3D9Device()
         SUCCEEDED( m_pD3D9->QueryInterface( __uuidof( IDirect3D9Ex ), reinterpret_cast<void**>( &pFactory9Ex ) ) ) &&
         pFactory9Ex != nullptr;
     const bool bFactoryExtended = bQueried && static_cast<IDirect3D9*>( pFactory9Ex ) == m_pD3D9;
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::FactoryExtended, bFactoryExtended );
     if ( !bFactoryExtended )
         ReleaseInterface( pFactory9Ex );
 
     HRESULT hr = E_FAIL;
     bool bDeviceExtended = false;
     bool bManagedCarried = false;
+    bool bKeptExtendedDevice = false;
     if ( bFactoryExtended )
     {
         IDirect3DDevice9Ex* pDevice9Ex = nullptr;
+        MtaPerf::IncrementRoute( MtaPerf::RouteCounter::CreateDeviceExAttempts );
         hr = pFactory9Ex->CreateDeviceEx( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, m_hWnd, dwBehaviorFlags, &parameters,
                                           nullptr, &pDevice9Ex );
+        MtaPerf::SetDeviceResult( MtaPerf::DeviceResultField::Extended, static_cast<std::int32_t>( hr ) );
         ReleaseInterface( pFactory9Ex );
         if ( SUCCEEDED( hr ) && pDevice9Ex != nullptr )
         {
             m_pDevice9 = pDevice9Ex;
             bDeviceExtended = true;
+            bKeptExtendedDevice = true;
 
             // The game asks for the managed pool, so the capability this device is kept for is measured, not assumed.
             // 4x4 and released at once: the pool is on trial, not the format or the size.
@@ -108,6 +113,7 @@ bool CMtaBridge::CreateD3D9Device()
             if ( !bManagedCarried )
             {
                 // Dropped rather than kept: this device would leave the game's textures uncreated, so the plain create runs.
+                bKeptExtendedDevice = false;
                 ReleaseInterface( m_pDevice9 );
             }
         }
@@ -118,8 +124,14 @@ bool CMtaBridge::CreateD3D9Device()
     }
 
     if ( m_pDevice9 == nullptr )
+    {
+        MtaPerf::IncrementRoute( MtaPerf::RouteCounter::CreateDeviceAttempts );
         hr = m_pD3D9->CreateDevice( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, m_hWnd, dwBehaviorFlags, &parameters,
                                     &m_pDevice9 );
+        MtaPerf::SetDeviceResult( MtaPerf::DeviceResultField::Plain, static_cast<std::int32_t>( hr ) );
+    }
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::DeviceExtended, bKeptExtendedDevice );
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::ManagedProbePassed, bManagedCarried );
 
     if ( FAILED( hr ) || m_pDevice9 == nullptr )
     {
@@ -191,6 +203,9 @@ bool CMtaBridge::CreateTargets()
     // Shared first, because it is the route with no system memory in it. It refuses itself when the device or the format
     // cant carry it, so the readback only runs when sharing is impossible.
     m_bShared = CreateSharedTarget();
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameShared, m_bShared );
+    if ( m_bShared )
+        MtaPerf::IncrementRoute( MtaPerf::RouteCounter::FrameSharedTargetsOpened );
     const bool bCreated = m_bShared ? true : CreateReadbackTarget();
 
     // The two members below are the record of the size the live surface was made at, not a copy of the source size:

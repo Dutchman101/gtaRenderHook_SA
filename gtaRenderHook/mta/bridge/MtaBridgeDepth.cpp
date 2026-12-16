@@ -82,6 +82,7 @@ bool CMtaBridge::CreateDepthUploadTargets()
         ReleaseInterface( m_pDepthUploadTex9 );
         m_bDepthUploadDynamic = false;
         m_bDepthShared11 = false;
+        MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthShared, false );
         CComPtr<ID3DBlob> ps11Blob;
         if ( FAILED( D3DCompile( g_szDepthConvertHLSL, std::strlen( g_szDepthConvertHLSL ), "MtaDepthPS11", nullptr, nullptr,
                                  useR32F ? "PS_R32F" : "PS_RGBA8", "ps_4_0", 0, 0, &ps11Blob, nullptr ) ) || !ps11Blob )
@@ -154,6 +155,7 @@ bool CMtaBridge::CreateDepthUploadTargets()
             ReleaseInterface( m_pDepthUploadTex9 );
             m_bDepthUploadDynamic = false;
             m_bDepthShared11 = false;
+            MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthShared, false );
         }
     }
 
@@ -186,6 +188,7 @@ bool CMtaBridge::CreateDepthUploadTargets()
             bShareable = false;
         }
         m_bDepthShared11 = bShareable;
+        MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthShared, m_bDepthShared11 );
         // Build the staging copy below after the route is known; the shared route reads the surface directly.
         const bool bTargetsBuilt =
             bTargetCreated &&
@@ -197,6 +200,7 @@ bool CMtaBridge::CreateDepthUploadTargets()
             ReleaseInterface( m_pDepthConvertRTV11 );
             ReleaseInterface( m_pDepthConvertRT11 );
             m_bDepthShared11 = false;
+            MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthShared, false );
             return false;
         }
     }
@@ -239,8 +243,10 @@ bool CMtaBridge::CreateDepthUploadTargets()
             }
             ReleaseInterface( pShareRes );
             m_bDepthShared11 = m_pDepthUploadTex9 != nullptr;
+            MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthShared, m_bDepthShared11 );
             if ( m_bDepthShared11 )
             {
+                MtaPerf::IncrementRoute( MtaPerf::RouteCounter::DepthSharedTargetsOpened );
                 m_bDepthUploadDynamic = false;
                 m_DepthUploadFormat9 = d3d9Fmt;
                 // Drop the staging copy when switching to the shared route so it doesnt stay allocated.
@@ -313,6 +319,7 @@ bool CMtaBridge::CreateDepthUploadTargets()
             ReleaseInterface( m_pDepthConvertRT11 );
             m_bDepthUploadDynamic = false;
             m_bDepthShared11 = false;
+            MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthShared, false );
             return false;
         }
     }
@@ -322,6 +329,7 @@ bool CMtaBridge::CreateDepthUploadTargets()
 
 bool CMtaBridge::ConvertStdZDepthToRT11( RwRaster* pDepthBuffer )
 {
+    const MtaPerf::ScopedTimer perfDepthConvert( MtaPerf::TimerMetric::DepthConvertTotal );
     if ( pDepthBuffer == nullptr || m_pContext == nullptr || m_pDevice9 == nullptr )
         return false;
 
@@ -423,12 +431,15 @@ bool CMtaBridge::ConvertStdZDepthToRT11( RwRaster* pDepthBuffer )
 // that is going to receive the result; the shader side reads m_pDepthConvertSRV11 straight off the GPU.
 bool CMtaBridge::UploadStdZDepthToD3D9Texture()
 {
+    const MtaPerf::ScopedTimer perfStdZUpload( MtaPerf::TimerMetric::DepthStdZUploadTotal );
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthShared, m_bDepthShared11 );
     if ( m_pContext == nullptr || m_pDepthConvertRT11 == nullptr || m_pDepthUploadTex9 == nullptr )
         return false;
 
     // Shared path samples the surface directly after Flush, since conversion is only queued on D3D11; readback uses Map.
     if ( m_bDepthShared11 )
     {
+        MtaPerf::Increment( MtaPerf::CounterMetric::DepthSharedFlushes );
         m_pContext->Flush();
         return true;
     }
@@ -488,8 +499,10 @@ bool CMtaBridge::UploadStdZDepthToD3D9Texture()
 // Caller owns the active BeginScene/EndScene bracket so depth uploads never trigger extra DoPreFramePulse/SaveReadableDepthBuffer.
 bool CMtaBridge::UploadDepthToD3D9Surface( IDirect3DSurface9* pTargetDSV )
 {
+    const MtaPerf::ScopedTimer perfDepthUploadSurface( MtaPerf::TimerMetric::DepthUploadSurfaceTotal );
     if ( pTargetDSV == nullptr || m_pDevice9 == nullptr || m_pDepthUploadTex9 == nullptr || m_pDepthUploadPS9 == nullptr )
         return false;
+    MtaPerf::Increment( MtaPerf::CounterMetric::DepthUploadCalls );
 
     D3DSURFACE_DESC dsvDesc{};
     if ( FAILED( pTargetDSV->GetDesc( &dsvDesc ) ) )

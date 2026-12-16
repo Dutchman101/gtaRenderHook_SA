@@ -50,7 +50,9 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
     IDirect3DDevice9* pDev9 = bridge->GetD3D9Device();
     if ( pDev9 == nullptr )
         return false;
+    const MtaPerf::ScopedTimer perfCaptureTotal( MtaPerf::TimerMetric::CaptureTotal );
 
+    MtaPerf::NoteReadabilitySite( MtaPerf::ReadabilitySite::CaptureItem );
     if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pShaderItem ), kShaderItemOffInstance + sizeof( void* ) ) )
         return false;
 
@@ -94,6 +96,9 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
         resolved.pEffectObj = pEffectObj;
         resolved.fMaxDistanceSq = fMaxDistanceSq;
         itemChainCache.emplace( pShaderItem, resolved );
+        MtaPerf::Increment( MtaPerf::CounterMetric::ItemChainInsertions );
+        MtaPerf::RecordMaximum( MtaPerf::CounterMetric::ItemChainMaxEntries,
+                                static_cast<std::uint64_t>( itemChainCache.size() ) );
     }
 
     void *pfnApplyParams = nullptr, *pfnApplyCommon = nullptr, *pfnApplyMapped = nullptr;
@@ -214,59 +219,69 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
     // pass sequence can have written the device (InvalidateCaptureState). The restore below keeps the snapshot and its
     // texture references alive.
     bool foundRefreshRefused = false;
-    if ( !cachedFoundStateValid )
     {
-        ReleaseFoundCaptureState9( cachedFoundState );
-        const SFoundStateTransferResult foundReadResult = ReadFoundCaptureState9( pDev9, cachedFoundState );
-        foundRefreshRefused = foundReadResult.AnyRefused();
-        if ( foundReadResult.renderRefused != 0 )
+        const MtaPerf::ScopedTimer perfFoundRead( MtaPerf::TimerMetric::CaptureFoundRead );
+        if ( !cachedFoundStateValid )
         {
-            ReportRefusalDetail( ReplayIssueFoundRenderRead,
-                                 "a found render state could not be read, so the restore leaves the baseline in that slot",
-                                 foundReadResult.renderRefused, foundReadResult.renderFirst );
+            ReleaseFoundCaptureState9( cachedFoundState );
+            const SFoundStateTransferResult foundReadResult = ReadFoundCaptureState9( pDev9, cachedFoundState );
+            foundRefreshRefused = foundReadResult.AnyRefused();
+            if ( foundReadResult.renderRefused != 0 )
+            {
+                ReportRefusalDetail( ReplayIssueFoundRenderRead,
+                                     "a found render state could not be read, so the restore leaves the baseline in that slot",
+                                     foundReadResult.renderRefused, foundReadResult.renderFirst );
+            }
+            if ( foundReadResult.samplerRefused != 0 )
+            {
+                ReportRefusalDetail( ReplayIssueFoundSamplerRead,
+                                     "a found sampler state could not be read, so the restore leaves the baseline in that slot",
+                                     foundReadResult.samplerRefused, foundReadResult.samplerFirst );
+            }
+            if ( foundReadResult.stageRefused != 0 )
+            {
+                ReportRefusalDetail( ReplayIssueFoundStageRead,
+                                     "a found texture-stage state could not be read, so the restore leaves the baseline in that slot",
+                                     foundReadResult.stageRefused, foundReadResult.stageFirst );
+            }
+            if ( foundReadResult.textureRefused != 0 )
+            {
+                ReportRefusalDetail( ReplayIssueFoundTextureRead,
+                                     "a found stage texture could not be read, so the restore leaves the baseline binding in that stage",
+                                     foundReadResult.textureRefused, foundReadResult.textureFirst );
+            }
+            cachedFoundStateValid = true;
         }
-        if ( foundReadResult.samplerRefused != 0 )
+        else
         {
-            ReportRefusalDetail( ReplayIssueFoundSamplerRead,
-                                 "a found sampler state could not be read, so the restore leaves the baseline in that slot",
-                                 foundReadResult.samplerRefused, foundReadResult.samplerFirst );
+            MtaPerf::NoteRefreshSnapshot();
+            const SFoundStateTransferResult renderRead = ReadFoundCaptureRenderStates9( pDev9, cachedFoundState );
+            if ( renderRead.renderRefused != 0 )
+            {
+                ReportRefusalDetail( ReplayIssueFoundRenderRead,
+                                     "a found render state could not be read, so the restore leaves the baseline in that slot",
+                                     renderRead.renderRefused, renderRead.renderFirst );
+            }
+            const SFoundStateTransferResult textureRead = ReadFoundCaptureTextures9( pDev9, cachedFoundState );
+            if ( textureRead.textureRefused != 0 )
+            {
+                ReportRefusalDetail( ReplayIssueFoundTextureRead,
+                                     "a found stage texture could not be read, so the restore leaves the baseline binding in that stage",
+                                     textureRead.textureRefused, textureRead.textureFirst );
+            }
+            foundRefreshRefused = renderRead.renderRefused != 0 || textureRead.textureRefused != 0;
         }
-        if ( foundReadResult.stageRefused != 0 )
-        {
-            ReportRefusalDetail( ReplayIssueFoundStageRead,
-                                 "a found texture-stage state could not be read, so the restore leaves the baseline in that slot",
-                                 foundReadResult.stageRefused, foundReadResult.stageFirst );
-        }
-        if ( foundReadResult.textureRefused != 0 )
-        {
-            ReportRefusalDetail( ReplayIssueFoundTextureRead,
-                                 "a found stage texture could not be read, so the restore leaves the baseline binding in that stage",
-                                 foundReadResult.textureRefused, foundReadResult.textureFirst );
-        }
-        cachedFoundStateValid = true;
-    }
-    else
-    {
-        const SFoundStateTransferResult renderRead = ReadFoundCaptureRenderStates9( pDev9, cachedFoundState );
-        if ( renderRead.renderRefused != 0 )
-        {
-            ReportRefusalDetail( ReplayIssueFoundRenderRead,
-                                 "a found render state could not be read, so the restore leaves the baseline in that slot",
-                                 renderRead.renderRefused, renderRead.renderFirst );
-        }
-        const SFoundStateTransferResult textureRead = ReadFoundCaptureTextures9( pDev9, cachedFoundState );
-        if ( textureRead.textureRefused != 0 )
-        {
-            ReportRefusalDetail( ReplayIssueFoundTextureRead,
-                                 "a found stage texture could not be read, so the restore leaves the baseline binding in that stage",
-                                 textureRead.textureRefused, textureRead.textureFirst );
-        }
-        foundRefreshRefused = renderRead.renderRefused != 0 || textureRead.textureRefused != 0;
     }
     const SFoundCaptureState9& found = cachedFoundState;
     ++g_bridgeCost.captures;
+    MtaPerf::Increment( MtaPerf::CounterMetric::Captures );
+    MtaPerf::NoteCaptureStage();
     ++g_bridgeCost.baselineWrites;
-    const SBaselineWriteResult baselineWrites = ApplyCleanD3D9CaptureBaseline( pDev9, &found );
+    SBaselineWriteResult baselineWrites;
+    {
+        const MtaPerf::ScopedTimer perfBaseline( MtaPerf::TimerMetric::CaptureBaseline );
+        baselineWrites = ApplyCleanD3D9CaptureBaseline( pDev9, &found );
+    }
     if ( baselineWrites.refused != 0 )
     {
         g_bridgeCost.baselineWriteRefusals += baselineWrites.refused;
@@ -309,7 +324,10 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
     bool ambientChanged = false;
     D3DLIGHT9 savedLight{};
     bool lightChanged = false;
-    EnsureSceneSunLight( pDev9, sunAdded, savedAmbient, ambientChanged, savedLight, lightChanged );
+    {
+        const MtaPerf::ScopedTimer perfSceneOverride( MtaPerf::TimerMetric::CaptureSceneOverride );
+        EnsureSceneSunLight( pDev9, sunAdded, savedAmbient, ambientChanged, savedLight, lightChanged );
+    }
 
     pDev9->SetTransform( D3DTS_WORLD, &d3dWorld );
     if ( viewReadOk )
@@ -432,6 +450,7 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
     // Restore found state, then transforms and material separately; refused writes counted apart from write/restore counts.
     auto restoreCaptureBracket = [&]()
     {
+        const MtaPerf::ScopedTimer perfRestore( MtaPerf::TimerMetric::CaptureRestore );
         ++g_bridgeCost.baselineRestores;
         restoreSceneOverrides();
         // Layer captures override these render states before the effect begins, and the effect's End hands the device
@@ -514,7 +533,10 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
         // A refused read or write leaves the cached snapshot no longer matching the device; drop it so the next
         // capture rebuilds the caller-state snapshot instead of filtering baseline and restore writes against stale data.
         if ( foundRefreshRefused || baselineWrites.refused != 0 || restored.AnyRefused() || textureCleanupRefusals != 0 )
+        {
+            MtaPerf::NoteInvalidation( MtaPerf::InvalidationSite::RefusedCapture );
             InvalidateFoundState();
+        }
     };
 
     MtaCallVoidThisCall( reinterpret_cast<void*>( pfnApplyParams ), pShaderInst );
@@ -638,20 +660,23 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
             cap.psConstOffset = static_cast<uint32_t>( psBase );
 
             // Arena slot is value-initialized, so a refused VS constant read leaves it clear instead of carrying the prior draw.
-            if ( FAILED( pDev9->GetVertexShaderConstantF( 0, &vsCB.vc[0][0], 256 ) ) )
-                ReportReplayIssue( ReplayIssueVSFloatConstantRead,
-                                   "the vertex shader float constants could not be read, so the replay runs with them cleared" );
-            if ( FAILED( pDev9->GetVertexShaderConstantI( 0, &vsCB.vi[0][0], 16 ) ) )
-                ReportReplayIssue( ReplayIssueVSIntConstantRead,
-                                   "the vertex shader integer constants could not be read, so the replay runs with them cleared" );
-            BOOL vbArr[32]{};
-            if ( FAILED( pDev9->GetVertexShaderConstantB( 0, vbArr, 16 ) ) )
-                ReportReplayIssue( ReplayIssueVSBoolConstantRead,
-                                   "the vertex shader boolean constants could not be read, so the replay runs with them taken as false" );
-            uint32_t vbMask = 0;
-            for ( int b = 0; b < 16; ++b )
-                if ( vbArr[b] ) vbMask |= ( 1u << b );
-            vsCB.vbMask[0] = vbMask;
+            {
+                const MtaPerf::ScopedTimer perfVsConst( MtaPerf::TimerMetric::CaptureVsConstants );
+                if ( FAILED( pDev9->GetVertexShaderConstantF( 0, &vsCB.vc[0][0], 256 ) ) )
+                    ReportReplayIssue( ReplayIssueVSFloatConstantRead,
+                                       "the vertex shader float constants could not be read, so the replay runs with them cleared" );
+                if ( FAILED( pDev9->GetVertexShaderConstantI( 0, &vsCB.vi[0][0], 16 ) ) )
+                    ReportReplayIssue( ReplayIssueVSIntConstantRead,
+                                       "the vertex shader integer constants could not be read, so the replay runs with them cleared" );
+                BOOL vbArr[32]{};
+                if ( FAILED( pDev9->GetVertexShaderConstantB( 0, vbArr, 16 ) ) )
+                    ReportReplayIssue( ReplayIssueVSBoolConstantRead,
+                                       "the vertex shader boolean constants could not be read, so the replay runs with them taken as false" );
+                uint32_t vbMask = 0;
+                for ( int b = 0; b < 16; ++b )
+                    if ( vbArr[b] ) vbMask |= ( 1u << b );
+                vsCB.vbMask[0] = vbMask;
+            }
 
             std::memcpy( vsCB.worldMat, &d3dWorld, sizeof( d3dWorld ) );
             std::memcpy( vsCB.viewMat, &d3dView, sizeof( d3dView ) );
@@ -670,6 +695,10 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
                 }
             }
             const bool memoHit = ( memo != nullptr );
+            if ( memoHit )
+                MtaPerf::Increment( MtaPerf::CounterMetric::PassMemoHits );
+            else
+                MtaPerf::Increment( MtaPerf::CounterMetric::PassMemoMisses );
             // Raw values left by this pass, recorded alongside the memoised fields so restore knows what can differ.
             DWORD rawRender[_countof( kCaptureRenderStates )]{};
             DWORD rawStage[_countof( kCaptureStageStates )]{};
@@ -754,38 +783,41 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
             vsCB.ffControl[1] = memoHit ? memo->ffControl1 : ( ( ttff != D3DTTFF_DISABLE ) ? 1.0f : 0.0f );
 
             // On read failure, drop budget to the floor even if retry fails; report if the floor also refuses.
-            const UINT psConstsToRead = (std::min)( psFloatConstCount9, kPsFloatConstBudgetMax );
-            HRESULT hrPsConsts = pDev9->GetPixelShaderConstantF( 0, &psCB.pc[0][0], psConstsToRead );
-            if ( FAILED( hrPsConsts ) )
             {
-                std::memset( &psCB.pc[0][0], 0, sizeof( psCB.pc ) );
-                if ( psConstsToRead > kPsFloatConstBudgetMin )
-                {
-                    const HRESULT hrFloor = pDev9->GetPixelShaderConstantF( 0, &psCB.pc[0][0], kPsFloatConstBudgetMin );
-                    if ( SUCCEEDED( hrFloor ) )
-                        psFloatConstCount9 = kPsFloatConstBudgetMin;
-                    hrPsConsts = hrFloor;
-                }
+                const MtaPerf::ScopedTimer perfPsConst( MtaPerf::TimerMetric::CapturePsConstants );
+                const UINT psConstsToRead = (std::min)( psFloatConstCount9, kPsFloatConstBudgetMax );
+                HRESULT hrPsConsts = pDev9->GetPixelShaderConstantF( 0, &psCB.pc[0][0], psConstsToRead );
                 if ( FAILED( hrPsConsts ) )
                 {
                     std::memset( &psCB.pc[0][0], 0, sizeof( psCB.pc ) );
-                    // Write the floor count on failure so later captures dont keep paying the refused read.
-                    psFloatConstCount9 = kPsFloatConstBudgetMin;
-                    ReportReplayIssue( ReplayIssuePSFloatConstantRead,
-                                       "the pixel shader float constants could not be read, so the replay runs with them cleared" );
+                    if ( psConstsToRead > kPsFloatConstBudgetMin )
+                    {
+                        const HRESULT hrFloor = pDev9->GetPixelShaderConstantF( 0, &psCB.pc[0][0], kPsFloatConstBudgetMin );
+                        if ( SUCCEEDED( hrFloor ) )
+                            psFloatConstCount9 = kPsFloatConstBudgetMin;
+                        hrPsConsts = hrFloor;
+                    }
+                    if ( FAILED( hrPsConsts ) )
+                    {
+                        std::memset( &psCB.pc[0][0], 0, sizeof( psCB.pc ) );
+                        // Write the floor count on failure so later captures dont keep paying the refused read.
+                        psFloatConstCount9 = kPsFloatConstBudgetMin;
+                        ReportReplayIssue( ReplayIssuePSFloatConstantRead,
+                                           "the pixel shader float constants could not be read, so the replay runs with them cleared" );
+                    }
                 }
+                if ( FAILED( pDev9->GetPixelShaderConstantI( 0, &psCB.pi[0][0], 16 ) ) )
+                    ReportReplayIssue( ReplayIssuePSIntConstantRead,
+                                       "the pixel shader integer constants could not be read, so the replay runs with them cleared" );
+                BOOL pbArr[32]{};
+                if ( FAILED( pDev9->GetPixelShaderConstantB( 0, pbArr, 16 ) ) )
+                    ReportReplayIssue( ReplayIssuePSBoolConstantRead,
+                                       "the pixel shader boolean constants could not be read, so the replay runs with them taken as false" );
+                uint32_t pbMask = 0;
+                for ( int b = 0; b < 16; ++b )
+                    if ( pbArr[b] ) pbMask |= ( 1u << b );
+                psCB.pbMask[0] = pbMask;
             }
-            if ( FAILED( pDev9->GetPixelShaderConstantI( 0, &psCB.pi[0][0], 16 ) ) )
-                ReportReplayIssue( ReplayIssuePSIntConstantRead,
-                                   "the pixel shader integer constants could not be read, so the replay runs with them cleared" );
-            BOOL pbArr[32]{};
-            if ( FAILED( pDev9->GetPixelShaderConstantB( 0, pbArr, 16 ) ) )
-                ReportReplayIssue( ReplayIssuePSBoolConstantRead,
-                                   "the pixel shader boolean constants could not be read, so the replay runs with them taken as false" );
-            uint32_t pbMask = 0;
-            for ( int b = 0; b < 16; ++b )
-                if ( pbArr[b] ) pbMask |= ( 1u << b );
-            psCB.pbMask[0] = pbMask;
 
             DWORD dwTFactor = 0xFFFFFFFF;
             readEachDraw( D3DRS_TEXTUREFACTOR, dwTFactor );
@@ -1144,7 +1176,10 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
                 }
                 // Overflow reuses slot 0; the displaced key is recomputed on its next capture.
                 if ( slot == nullptr )
+                {
+                    MtaPerf::Increment( MtaPerf::CounterMetric::PassMemoEvictions );
                     slot = &passStateMemo[0];
+                }
                 slot->effectWrap = pEffectWrap;
                 slot->effectObj = pEffectObj;
                 slot->pass = pass;

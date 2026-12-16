@@ -2,6 +2,7 @@
 
 #include "MtaShaderBridge.h"
 #include "../bridge/MtaBridge.h"
+#include "../profiling/MtaPerf.h"
 #include "CDebug.h"
 #include "D3DRenderer.h"
 #include "RwD3D1XEngine.h"
@@ -119,6 +120,7 @@ inline uint64_t HashBytesFNV1a( const void* pData, size_t size, uint64_t seed = 
 
 inline bool IsReadableMem( uintptr_t addr, size_t size )
 {
+    MtaPerf::Increment( MtaPerf::CounterMetric::ReadabilityChecks );
     if ( addr == 0 || size == 0 || addr + size < addr )
         return false;
     uintptr_t cur = addr;

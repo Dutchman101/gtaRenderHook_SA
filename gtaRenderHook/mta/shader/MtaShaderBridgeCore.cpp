@@ -147,6 +147,7 @@ void CMtaShaderBridge::Impl::ReleaseD3D9OwnedObjects()
     }
     texCache.clear();
     itemChainCache.clear();
+    MtaPerf::NoteInvalidation( MtaPerf::InvalidationSite::Release );
     InvalidateFoundState();
     scissorTargetValid = false;
     scissorTargetFrame = 0;

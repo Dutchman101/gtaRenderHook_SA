@@ -229,6 +229,8 @@ static bool FindEffectWrapCallPair( uintptr_t fnAddr, size_t maxBytes, uintptr_t
 
 bool CMtaBridge::ResolveMtaRuntime()
 {
+    const MtaPerf::ScopedTimer perfResolve( MtaPerf::TimerMetric::RuntimeResolve );
+    MtaPerf::Increment( MtaPerf::CounterMetric::RuntimeResolveCalls );
     if ( !IsMtaRuntimePresent() )
     {
         ClearResolvedRuntime();
@@ -675,7 +677,7 @@ void CMtaBridge::InvokePreDrawWorld()
     m_bDepthConvertedThisFrame = false;
     if ( !m_bActive || m_pDevice9 == nullptr )
         return;
-    const MtaCaptureStateGuard captureStateGuard;
+    const MtaCaptureStateGuard captureStateGuard( MtaPerf::InvalidationSite::GuardPreDrawWorld );
     if ( !ResolveMtaRuntime() )
         return;
 
@@ -761,7 +763,7 @@ bool CMtaBridge::BeginMtaEntityRender( void* pEntity, bool& outEntered )
                                " depth=" + std::to_string( m_iEntityRenderDepth ) );
     }
     {
-        const MtaCaptureStateGuard captureStateGuard;
+        const MtaCaptureStateGuard captureStateGuard( MtaPerf::InvalidationSite::GuardEntityPre );
         return m_pfnEntityRenderPre( pEntity );
     }
 }
@@ -781,7 +783,7 @@ void CMtaBridge::EndMtaEntityRender( void* pEntity )
         return;
     }
     {
-        const MtaCaptureStateGuard captureStateGuard;
+        const MtaCaptureStateGuard captureStateGuard( MtaPerf::InvalidationSite::GuardEntityPost );
         m_pfnEntityRenderPost( pEntity );
     }
 }

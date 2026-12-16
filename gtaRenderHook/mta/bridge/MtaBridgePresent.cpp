@@ -61,6 +61,7 @@ bool CMtaBridge::CanPresentToWindow()
 
 CMtaBridge::EMtaCompositeOutcome CMtaBridge::Composite( bool bVSync )
 {
+    const MtaPerf::ScopedTimer perfCompositeTotal( MtaPerf::TimerMetric::CompositeTotal );
     NoteFlightStage( EFlightStage::BridgeEntry );
 
     // No chain buffer reference is left behind on any path out, since holding one blocks the engine resize.
@@ -69,7 +70,7 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::Composite( bool bVSync )
         ReleaseInterface( m_pBackBuffer );
         return EMtaCompositeOutcome::Failed;
     }
-    const MtaCaptureStateGuard captureStateGuard;
+    const MtaCaptureStateGuard captureStateGuard( MtaPerf::InvalidationSite::GuardComposite );
 
     // The present below is a windowed Direct3D 9 present, and it waits for the window to take the frame. Returning here
     // keeps that call off a window that cannot take one, and leaves the frame to the caller, which asks this same
@@ -153,7 +154,12 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::Composite( bool bVSync )
     NoteFlightStage( EFlightStage::BridgeFrameUpload );
     // The flag tracks what the texture holds: cleared on a discard grant, set only once a whole frame is written, so the
     // gate below falls through only while an old frame is genuinely still there.
-    if ( !UploadBackBufferToTexture9( true ) && !m_bTextureHasFrame )
+    bool bUploadOk = false;
+    {
+        const MtaPerf::ScopedTimer perfUpload( MtaPerf::TimerMetric::CompositeUpload );
+        bUploadOk = UploadBackBufferToTexture9( true );
+    }
+    if ( !bUploadOk && !m_bTextureHasFrame )
     {
         ReleaseInterface( m_pBackBuffer );
         return EMtaCompositeOutcome::Failed;
@@ -291,6 +297,7 @@ bool CMtaBridge::UploadReadback( bool forceOpaqueAlpha )
 
 CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
 {
+    const MtaPerf::ScopedTimer perfDrawAndPresent( MtaPerf::TimerMetric::CompositeDrawAndPresent );
     NoteFlightStage( EFlightStage::BridgeSceneBind );
     // Bound here rather than assumed, since the interface code inside present can leave another target behind.
     IDirect3DSurface9* pBackBuffer = nullptr;
@@ -467,6 +474,7 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
                                 prevTextureFactor, bPrevTextureFactor, prevMinFilter, prevMagFilter, prevMipFilter,
                                 bPrevFilters, prevSrgbTexture, bPrevSrgbTexture, prevSrgbWrite, bPrevSrgbWrite]()
     {
+        const MtaPerf::ScopedTimer perfPresentRestore( MtaPerf::TimerMetric::CompositePresentRestore );
         // Restore slots in the required order; track the 1st refused HRESULT so a failed hand-back is reported.
         HRESULT hrFirstRefused = S_OK;
         auto record = [&hrFirstRefused]( HRESULT hr )
@@ -747,11 +755,14 @@ bool CMtaBridge::UploadBackBufferToTexture9( bool forceOpaqueAlpha )
     {
         // The whole point of the share: the frame moves on the card, so no staging copy, no map and no lock to stall on.
         // Forced alpha belongs to the readback, which rewrites the pixels anyway; this route carries the bytes untouched.
+        MtaPerf::Increment( MtaPerf::CounterMetric::UploadSharedCalls );
         m_pContext->CopyResource( m_pShared, m_pBackBuffer );
+        MtaPerf::Increment( MtaPerf::CounterMetric::UploadSharedFlushes );
         m_pContext->Flush();
         m_bTextureHasFrame = true;
         return true;
     }
 
+    MtaPerf::Increment( MtaPerf::CounterMetric::UploadReadbackCalls );
     return UploadReadback( forceOpaqueAlpha );
 }

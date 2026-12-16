@@ -34,14 +34,17 @@ bool CMtaShaderBridge::Impl::MapD3D9TexFormat( D3DFORMAT fmt9, DXGI_FORMAT& fmt1
 
 ID3D11ShaderResourceView* CMtaShaderBridge::Impl::MirrorD3D9Texture( IDirect3DBaseTexture9* pTex9, IDirect3DDevice9* pDev9 )
 {
+    const MtaPerf::ScopedTimer perfMirrorTotal( MtaPerf::TimerMetric::MirrorTotal );
     if ( pTex9 == nullptr || pDev9 == nullptr || device == nullptr || context == nullptr )
         return nullptr;
 
     // Validate object and full vtable span through UnlockRect before any virtual call; also covers the derived calls.
+    MtaPerf::NoteReadabilitySite( MtaPerf::ReadabilitySite::Mirror );
     if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pTex9 ), sizeof( void* ) ) )
         return nullptr;
     {
         void** const vt = *reinterpret_cast<void***>( pTex9 );
+        MtaPerf::NoteReadabilitySite( MtaPerf::ReadabilitySite::Mirror );
         if ( !IsReadableMem( reinterpret_cast<uintptr_t>( vt ), ( kTexture9SlotUnlockRect + 1 ) * sizeof( void* ) ) )
             return nullptr;
     }
@@ -63,6 +66,7 @@ ID3D11ShaderResourceView* CMtaShaderBridge::Impl::MirrorD3D9Texture( IDirect3DBa
             }
             if ( tokenMatches )
             {
+                MtaPerf::Increment( MtaPerf::CounterMetric::MirrorFastHits );
                 fast.srv11->AddRef();
                 return fast.srv11;
             }
@@ -361,6 +365,8 @@ ID3D11ShaderResourceView* CMtaShaderBridge::Impl::MirrorD3D9Texture( IDirect3DBa
         }
         if ( isDynamic && entry.shared9Surf != nullptr && entry.mipMirror == 1 )
         {
+            const MtaPerf::ScopedTimer perfDynamicShared( MtaPerf::TimerMetric::MirrorDynamicShared );
+            MtaPerf::Increment( MtaPerf::CounterMetric::MirrorDynamicSharedCalls );
             // Mirror and target are 1 surface to the driver, so a GPU copy refreshes it whole, with no readback or upload.
             // Drop the shared surface after a refused copy; keep readback for this entry instead of retrying every frame.
             auto* srcTex = static_cast<IDirect3DTexture9*>( pTex9 );
@@ -381,6 +387,7 @@ ID3D11ShaderResourceView* CMtaShaderBridge::Impl::MirrorD3D9Texture( IDirect3DBa
         }
         if ( isManaged )
         {
+            const MtaPerf::ScopedTimer perfManaged( MtaPerf::TimerMetric::MirrorManaged );
             auto* tex2d = static_cast<IDirect3DTexture9*>( pTex9 );
             D3DLOCKED_RECT locked{};
             HRESULT hrLock = tex2d->LockRect( 0, &locked, nullptr, D3DLOCK_READONLY );
@@ -394,11 +401,13 @@ ID3D11ShaderResourceView* CMtaShaderBridge::Impl::MirrorD3D9Texture( IDirect3DBa
                                                           locked.Pitch, rows, srcRowBytes, band, stride );
                 if ( entry.hasBandHashes && curHash == entry.bandHashes[band] )
                 {
+                    MtaPerf::Increment( MtaPerf::CounterMetric::MirrorManagedHashHits );
                     tex2d->UnlockRect( 0 );
                     entry.lastExaminedFrame = frameCounter;
                     entry.srv11->AddRef();
                     return entry.srv11;
                 }
+                MtaPerf::Increment( MtaPerf::CounterMetric::MirrorManagedHashMisses );
                 recordManagedHashes( static_cast<const unsigned char*>( locked.pBits ), locked.Pitch );
                 uploadLockedSlice( 0, locked );
                 uploadRemainingMips( 0 );
@@ -419,6 +428,8 @@ ID3D11ShaderResourceView* CMtaShaderBridge::Impl::MirrorD3D9Texture( IDirect3DBa
     }
     else
     {
+        const MtaPerf::ScopedTimer perfMirrorCreate( MtaPerf::TimerMetric::MirrorCreate );
+        MtaPerf::Increment( MtaPerf::CounterMetric::MirrorCreateCalls );
         ReleaseCom( entry.srv11 );
         ReleaseCom( entry.tex11 );
         ReleaseCom( entry.sysSurf9 );
@@ -447,6 +458,7 @@ ID3D11ShaderResourceView* CMtaShaderBridge::Impl::MirrorD3D9Texture( IDirect3DBa
 
         if ( shareable && FAILED( device->CreateTexture2D( &td, nullptr, &entry.tex11 ) ) )
         {
+            MtaPerf::IncrementRoute( MtaPerf::RouteCounter::SharedMirrorRefused );
             ReleaseCom( entry.tex11 );
             td.MiscFlags &= ~static_cast<UINT>( D3D11_RESOURCE_MISC_SHARED );
         }
@@ -515,15 +527,25 @@ ID3D11ShaderResourceView* CMtaShaderBridge::Impl::MirrorD3D9Texture( IDirect3DBa
                                                                   desc.Format, D3DPOOL_DEFAULT, &pShared9, &hShare );
                 if ( FAILED( hrMirrorOpen ) || pShared9 == nullptr )
                 {
+                    MtaPerf::IncrementRoute( MtaPerf::RouteCounter::SharedMirrorRefused );
                     ReportReplayIssue( ReplayIssueSharedMirrorOpen,
                                       "the shared-mirror D3D9 texture could not be opened, so this mirror keeps using the readback upload path" );
                 }
                 else if ( FAILED( pShared9->GetSurfaceLevel( 0, &entry.shared9Surf ) ) || entry.shared9Surf == nullptr )
                 {
+                    MtaPerf::IncrementRoute( MtaPerf::RouteCounter::SharedMirrorRefused );
                     ReportReplayIssue( ReplayIssueSharedMirrorLevel,
                                       "the shared-mirror D3D9 level 0 surface could not be obtained, so this mirror keeps using the readback upload path" );
                 }
+                else
+                {
+                    MtaPerf::IncrementRoute( MtaPerf::RouteCounter::SharedMirrorOpened );
+                }
                 ReleaseCom( pShared9 );
+            }
+            else
+            {
+                MtaPerf::IncrementRoute( MtaPerf::RouteCounter::SharedMirrorRefused );
             }
             ReleaseCom( pShareRes );
         }
@@ -548,6 +570,10 @@ ID3D11ShaderResourceView* CMtaShaderBridge::Impl::MirrorD3D9Texture( IDirect3DBa
         }
     }
 
+    const bool dynamicReadback = isDynamic && !( entry.shared9Surf != nullptr && entry.mipMirror == 1 );
+    if ( dynamicReadback )
+        MtaPerf::Increment( MtaPerf::CounterMetric::MirrorDynamicReadbackCalls );
+    const MtaPerf::ScopedTimer perfDynamicReadback( MtaPerf::TimerMetric::MirrorDynamicReadback, dynamicReadback );
     for ( UINT slice = 0; slice < arraySlices; ++slice )
     {
         D3DLOCKED_RECT locked{};

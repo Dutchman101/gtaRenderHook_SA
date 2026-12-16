@@ -151,6 +151,7 @@ SFoundStateTransferResult ReadFoundCaptureRenderStates9( IDirect3DDevice9* pDev9
     SFoundStateTransferResult result;
     if ( pDev9 == nullptr )
         return result;
+    MtaPerf::Add( MtaPerf::CounterMetric::FoundRenderGetCalls, static_cast<std::uint64_t>( _countof( kCaptureRenderStates ) ) );
     found.renderReadOk = 0;
     for ( size_t i = 0; i < _countof( kCaptureRenderStates ); ++i )
     {
@@ -169,6 +170,7 @@ SFoundStateTransferResult ReadFoundCaptureTextures9( IDirect3DDevice9* pDev9, SF
     SFoundStateTransferResult result;
     if ( pDev9 == nullptr )
         return result;
+    MtaPerf::Add( MtaPerf::CounterMetric::FoundTextureGetCalls, static_cast<std::uint64_t>( kCaptureStageCount ) );
     for ( DWORD s = 0; s < kCaptureStageCount; ++s )
     {
         ReleaseCom( found.texture[s] );
@@ -194,6 +196,10 @@ SFoundStateTransferResult ReadFoundCaptureState9( IDirect3DDevice9* pDev9, SFoun
     SFoundStateTransferResult result;
     if ( pDev9 == nullptr )
         return result;
+    MtaPerf::NoteFullSnapshot();
+    MtaPerf::Add( MtaPerf::CounterMetric::FoundStageGetCalls, static_cast<std::uint64_t>( _countof( kCaptureStageStates ) ) );
+    MtaPerf::Add( MtaPerf::CounterMetric::FoundSamplerGetCalls,
+                  static_cast<std::uint64_t>( kCaptureStageCount * _countof( kCaptureSamplerStates ) ) );
 
     result = ReadFoundCaptureRenderStates9( pDev9, found );
     found.stageReadOk = 0;
@@ -264,7 +270,11 @@ SFoundStateTransferResult RestoreFoundCaptureStateDifferences( IDirect3DDevice9*
         const bool rawSame = rawKnown && rawRender[i] == found.renderState[i];
         const bool baselineSame = entry.bBaseline && found.renderState[i] == entry.dwValue;
         if ( rawKnown && rawSame && ( baselineSame || !entry.bBaseline ) )
+        {
+            MtaPerf::Increment( MtaPerf::CounterMetric::RestoreSkippedSlots );
             continue;
+        }
+        MtaPerf::Increment( MtaPerf::CounterMetric::RestoreSetCalls );
         const HRESULT hr = pDev9->SetRenderState( static_cast<D3DRENDERSTATETYPE>( entry.dwState ), found.renderState[i] );
         SFoundStateTransferResult::Note( hr, result.renderRefused, result.renderFirst );
     }
@@ -278,7 +288,11 @@ SFoundStateTransferResult RestoreFoundCaptureStateDifferences( IDirect3DDevice9*
         const bool rawSame = rawKnown && rawStage[i] == found.stageState[i];
         const bool baselineSame = entry.bBaseline && found.stageState[i] == entry.dwValue;
         if ( rawKnown && rawSame && ( baselineSame || !entry.bBaseline ) )
+        {
+            MtaPerf::Increment( MtaPerf::CounterMetric::RestoreSkippedSlots );
             continue;
+        }
+        MtaPerf::Increment( MtaPerf::CounterMetric::RestoreSetCalls );
         const HRESULT hr = pDev9->SetTextureStageState(
             0, static_cast<D3DTEXTURESTAGESTATETYPE>( entry.dwState ), found.stageState[i] );
         SFoundStateTransferResult::Note( hr, result.stageRefused, result.stageFirst );
@@ -299,13 +313,18 @@ SFoundStateTransferResult RestoreFoundCaptureStateDifferences( IDirect3DDevice9*
             if ( rawKnown )
             {
                 if ( rawSame && ( baselineSame || !entry.bBaseline ) )
+                {
+                    MtaPerf::Increment( MtaPerf::CounterMetric::RestoreSkippedSlots );
                     continue;
+                }
             }
             else if ( baselineSame && ( stageMask & ( 1u << s ) ) == 0 )
             {
                 // The stage is outside the captured range and baseline equals found: the differential restore leaves the slot alone.
+                MtaPerf::Increment( MtaPerf::CounterMetric::RestoreSkippedSlots );
                 continue;
             }
+            MtaPerf::Increment( MtaPerf::CounterMetric::RestoreSetCalls );
             const HRESULT hr = pDev9->SetSamplerState(
                 s, static_cast<D3DSAMPLERSTATETYPE>( entry.dwState ), found.samplerState[s][i] );
             SFoundStateTransferResult::Note( hr, result.samplerRefused, result.samplerFirst );
@@ -315,6 +334,7 @@ SFoundStateTransferResult RestoreFoundCaptureStateDifferences( IDirect3DDevice9*
     {
         if ( found.textureReadOk[s] && ( textureRestoreMask & ( 1u << s ) ) != 0 )
         {
+            MtaPerf::Increment( MtaPerf::CounterMetric::RestoreSetCalls );
             const HRESULT hr = pDev9->SetTexture( s, found.texture[s] );
             SFoundStateTransferResult::Note( hr, result.textureRefused, result.textureFirst );
         }
@@ -334,6 +354,7 @@ SBaselineWriteResult ApplyCleanD3D9CaptureBaseline( IDirect3DDevice9* pDev9, con
 
     const auto record = [&result]( HRESULT hr )
     {
+        MtaPerf::Increment( MtaPerf::CounterMetric::BaselineSetCalls );
         if ( FAILED( hr ) )
         {
             ++result.refused;
@@ -348,19 +369,27 @@ SBaselineWriteResult ApplyCleanD3D9CaptureBaseline( IDirect3DDevice9* pDev9, con
     {
         const SStateValue& entry = kCaptureStageStates[i];
         if ( pFound != nullptr && ( pFound->stageReadOk & ( 1u << i ) ) != 0 && pFound->stageState[i] == entry.dwValue )
+        {
+            MtaPerf::Increment( MtaPerf::CounterMetric::BaselineSkippedSlots );
             continue;
+        }
         record( pDev9->SetTextureStageState( 0, static_cast<D3DTEXTURESTAGESTATETYPE>( entry.dwState ), entry.dwValue ) );
     }
     for ( DWORD s = 0; s < kCaptureStageCount; ++s )
     {
         if ( pFound == nullptr || !pFound->textureReadOk[s] || pFound->texture[s] != nullptr )
             record( pDev9->SetTexture( s, nullptr ) );
+        else
+            MtaPerf::Increment( MtaPerf::CounterMetric::BaselineSkippedSlots );
         for ( size_t i = 0; i < _countof( kCaptureSamplerStates ); ++i )
         {
             const SStateValue& entry = kCaptureSamplerStates[i];
             if ( pFound != nullptr && ( pFound->samplerReadOk[s] & ( 1u << i ) ) != 0
                  && pFound->samplerState[s][i] == entry.dwValue )
+            {
+                MtaPerf::Increment( MtaPerf::CounterMetric::BaselineSkippedSlots );
                 continue;
+            }
             record( pDev9->SetSamplerState( s, static_cast<D3DSAMPLERSTATETYPE>( entry.dwState ), entry.dwValue ) );
         }
     }
@@ -370,7 +399,10 @@ SBaselineWriteResult ApplyCleanD3D9CaptureBaseline( IDirect3DDevice9* pDev9, con
         if ( !entry.bBaseline )
             continue;
         if ( pFound != nullptr && ( pFound->renderReadOk & ( 1u << i ) ) != 0 && pFound->renderState[i] == entry.dwValue )
+        {
+            MtaPerf::Increment( MtaPerf::CounterMetric::BaselineSkippedSlots );
             continue;
+        }
         record( pDev9->SetRenderState( static_cast<D3DRENDERSTATETYPE>( entry.dwState ), entry.dwValue ) );
     }
     return result;

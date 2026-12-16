@@ -23,6 +23,7 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
     }
     if ( m_pImpl == nullptr || m_pImpl->queuedDraws.empty() )
         return;
+    const MtaPerf::ScopedTimer perfReplayTotal( MtaPerf::TimerMetric::ReplayTotal );
 
     CMtaBridge* bridge = CMtaBridge::GetActiveBridge();
     ID3D11Device* dev = m_pImpl->device;
@@ -55,6 +56,7 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
         return;
     }
 
+    MtaPerf::ScopedTimer perfReplaySetup( MtaPerf::TimerMetric::ReplaySetup );
     // Ensure readable standard-Z depth SRV is ready once if any queued shader uses DEPTHBUFFER.
     bool needsStdDepthSRV = false;
     for ( const auto& draw : m_pImpl->queuedDraws )
@@ -172,6 +174,8 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
     ID3D11RasterizerState* boundRaster = nullptr;
     D3D11_RECT boundScissor{};
     bool boundScissorValid = false;
+    perfReplaySetup.End();
+    MtaPerf::ScopedTimer perfReplayLoop( MtaPerf::TimerMetric::ReplayLoop );
     for ( const auto& draw : m_pImpl->queuedDraws )
     {
         ++g_bridgeCost.replayedDraws;
@@ -219,20 +223,24 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
         const MtaPSConstantsCB& psConsts = m_pImpl->psConstArena[draw.psConstOffset];
 
         D3D11_MAPPED_SUBRESOURCE mapRes{};
+        MtaPerf::Increment( MtaPerf::CounterMetric::ReplayMapCalls );
         if ( FAILED( ctx->Map( m_pImpl->vsCB11[ringSlot], 0, D3D11_MAP_WRITE_DISCARD, 0, &mapRes ) ) )
         {
             m_pImpl->ReportReplayIssue( ReplayIssueConstantData, "the vertex constant buffer could not be written" );
             continue;
         }
         std::memcpy( mapRes.pData, &vsConsts, sizeof( vsConsts ) );
+        MtaPerf::Add( MtaPerf::CounterMetric::ReplayMapBytes, static_cast<std::uint64_t>( sizeof( vsConsts ) ) );
         ctx->Unmap( m_pImpl->vsCB11[ringSlot], 0 );
 
+        MtaPerf::Increment( MtaPerf::CounterMetric::ReplayMapCalls );
         if ( FAILED( ctx->Map( m_pImpl->psCB11[ringSlot], 0, D3D11_MAP_WRITE_DISCARD, 0, &mapRes ) ) )
         {
             m_pImpl->ReportReplayIssue( ReplayIssueConstantData, "the pixel constant buffer could not be written" );
             continue;
         }
         std::memcpy( mapRes.pData, &psConsts, sizeof( psConsts ) );
+        MtaPerf::Add( MtaPerf::CounterMetric::ReplayMapBytes, static_cast<std::uint64_t>( sizeof( psConsts ) ) );
         ctx->Unmap( m_pImpl->psCB11[ringSlot], 0 );
 
         ctx->VSSetConstantBuffers( 13, 1, &m_pImpl->vsCB11[ringSlot] );
@@ -251,6 +259,7 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
                 continue;
             }
             const RwMatrix4x3* bones = m_pImpl->skinBoneArena.data() + boneBase;
+            MtaPerf::Increment( MtaPerf::CounterMetric::ReplayMapCalls );
             if ( FAILED( ctx->Map( m_pImpl->skinCB11[ringSlot], 0, D3D11_MAP_WRITE_DISCARD, 0, &mapRes ) ) )
             {
                 m_pImpl->ReportReplayIssue( ReplayIssueConstantData, "the skin matrix buffer could not be written" );
@@ -260,6 +269,8 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
             std::memcpy( dstSkin->mSkinToWorldMatrices, bones, kSkinBoneCount * sizeof( RwMatrix4x3 ) );
             // Bones for a frame only, no history: a difference reads zero motion, which beats a guessed previous frame.
             std::memcpy( dstSkin->mSkinToWorldMatricesPrev, bones, kSkinBoneCount * sizeof( RwMatrix4x3 ) );
+            MtaPerf::Add( MtaPerf::CounterMetric::ReplayMapBytes,
+                          static_cast<std::uint64_t>( 2u * kSkinBoneCount * sizeof( RwMatrix4x3 ) ) );
             ctx->Unmap( m_pImpl->skinCB11[ringSlot], 0 );
             ctx->VSSetConstantBuffers( 3, 1, &m_pImpl->skinCB11[ringSlot] );
         }
@@ -283,12 +294,15 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
                     continue;
                 }
             }
+            MtaPerf::Increment( MtaPerf::CounterMetric::ReplayMapCalls );
             if ( FAILED( ctx->Map( m_pImpl->im3dDynVB[ringSlot], 0, D3D11_MAP_WRITE_DISCARD, 0, &mapRes ) ) )
             {
                 m_pImpl->ReportReplayIssue( ReplayIssueVertexData, "the replay vertex buffer could not be written" );
                 continue;
             }
             std::memcpy( mapRes.pData, draw.inlineGeometry->vertices.data(), draw.inlineGeometry->vertices.size() );
+            MtaPerf::Add( MtaPerf::CounterMetric::ReplayMapBytes,
+                          static_cast<std::uint64_t>( draw.inlineGeometry->vertices.size() ) );
             ctx->Unmap( m_pImpl->im3dDynVB[ringSlot], 0 );
             UINT stride = sizeof( RwIm3DVertex );
             UINT offset = 0;
@@ -312,12 +326,15 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
                         continue;
                     }
                 }
+                MtaPerf::Increment( MtaPerf::CounterMetric::ReplayMapCalls );
                 if ( FAILED( ctx->Map( m_pImpl->im3dDynIB[ringSlot], 0, D3D11_MAP_WRITE_DISCARD, 0, &mapRes ) ) )
                 {
                     m_pImpl->ReportReplayIssue( ReplayIssueIndexData, "the replay index buffer could not be written" );
                     continue;
                 }
                 std::memcpy( mapRes.pData, draw.inlineGeometry->indices.data(), draw.inlineGeometry->indices.size() * sizeof( uint16_t ) );
+                MtaPerf::Add( MtaPerf::CounterMetric::ReplayMapBytes,
+                              static_cast<std::uint64_t>( draw.inlineGeometry->indices.size() * sizeof( uint16_t ) ) );
                 ctx->Unmap( m_pImpl->im3dDynIB[ringSlot], 0 );
                 ctx->IASetIndexBuffer( m_pImpl->im3dDynIB[ringSlot], DXGI_FORMAT_R16_UINT, 0 );
             }
@@ -519,6 +536,8 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
         else
             ctx->Draw( draw.vertexCount, 0 );
     }
+    perfReplayLoop.End();
+    const MtaPerf::ScopedTimer perfReplayCleanup( MtaPerf::TimerMetric::ReplayCleanup );
 
     ID3D11ShaderResourceView* nullSrvs[8]{};
     ctx->PSSetShaderResources( 0, 8, nullSrvs );

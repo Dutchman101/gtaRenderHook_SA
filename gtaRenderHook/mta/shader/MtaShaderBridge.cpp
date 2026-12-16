@@ -2,6 +2,28 @@
 // it. PVS-Studio Static Code Analyzer for C, C++ and C#: http://www.viva64.com
 #include "stdafx.h"
 #include "MtaShaderBridgeImpl.h"
+#include "../profiling/MtaPerfReport.h"
+
+extern UINT m_uiDeferredStage;
+
+namespace
+{
+    class ShaderBridgeRecordSink final : public MtaPerf::RecordSink
+    {
+    public:
+        bool CanRecord() const noexcept override
+        {
+            return g_pDebug != nullptr;
+        }
+
+        bool Write( const std::string& line ) noexcept override
+        {
+            return MtaShaderBridgeDebugRecord( line.c_str() );
+        }
+    };
+
+    ShaderBridgeRecordSink g_shaderBridgeRecordSink;
+}
 
 // CMtaShaderBridge Public API
 CMtaShaderBridge& CMtaShaderBridge::Instance()
@@ -91,7 +113,10 @@ void CMtaShaderBridge::BeginFrame()
     if ( m_pImpl == nullptr )
         return;
 
+    MtaPerf::OnFrameBoundary( g_shaderBridgeRecordSink );
+
     m_pImpl->ClearQueuedDraws();
+    MtaPerf::NoteInvalidation( MtaPerf::InvalidationSite::BeginFrame );
     m_pImpl->InvalidateFoundState();
     ++m_pImpl->frameCounter;
     ++g_validationEpoch;
@@ -248,6 +273,7 @@ CMtaShaderBridge::ScopedEntityContext::~ScopedEntityContext()
         return;
     }
     // Proved again rather than from the frame cache: this is the last point where an object that went away can be noticed.
+    MtaPerf::NoteReadabilitySite( MtaPerf::ReadabilitySite::EntityContext );
     if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pRW ), sizeof( void* ) ) )
     {
         // The capture could reach this object and the restore cannot, so the replayed draw's entity stays installed
@@ -260,6 +286,7 @@ CMtaShaderBridge::ScopedEntityContext::~ScopedEntityContext()
     }
 
     const uintptr_t* rwVtbl = *reinterpret_cast<const uintptr_t* const*>( pRW );
+    MtaPerf::NoteReadabilitySite( MtaPerf::ReadabilitySite::EntityContext );
     if ( !IsReadableMem( reinterpret_cast<uintptr_t>( rwVtbl ), ( kRwSlotSetClientEntity + 1 ) * sizeof( void* ) ) )
     {
         if ( CMtaShaderBridge::Instance().m_pImpl != nullptr )
@@ -326,6 +353,9 @@ bool CMtaShaderBridge::QueueIndexedMeshDraw( RwRaster*                      pOri
     if ( m_pImpl == nullptr )
         return false;
 
+    MtaPerf::NoteQueueStage( MtaPerf::QueueKind::IndexedMesh, m_uiDeferredStage );
+    MtaPerf::SetCaptureStage( m_uiDeferredStage );
+
     CapturedPassDraw baseGeo{};
     baseGeo.vertexFormat = vertexFormat;
     baseGeo.vb = pVertexBuffer;
@@ -359,16 +389,19 @@ bool CMtaShaderBridge::QueueIndexedMeshDraw( RwRaster*                      pOri
         }
     }
 
-    if ( pLayers->pLayerBegin != nullptr && pLayers->pLayerEnd > pLayers->pLayerBegin &&
-         IsReadableMem( reinterpret_cast<uintptr_t>( pLayers->pLayerBegin ),
-                        static_cast<size_t>( pLayers->pLayerEnd - pLayers->pLayerBegin ) * sizeof( void* ) ) )
+    if ( pLayers->pLayerBegin != nullptr && pLayers->pLayerEnd > pLayers->pLayerBegin )
     {
-        for ( void* const* it = pLayers->pLayerBegin; it < pLayers->pLayerEnd; ++it )
+        MtaPerf::NoteReadabilitySite( MtaPerf::ReadabilitySite::CaptureItem );
+        if ( IsReadableMem( reinterpret_cast<uintptr_t>( pLayers->pLayerBegin ),
+                            static_cast<size_t>( pLayers->pLayerEnd - pLayers->pLayerBegin ) * sizeof( void* ) ) )
         {
-            if ( *it != nullptr &&
-                 m_pImpl->CaptureShaderItemPasses( *it, true, pOriginalRaster, pWorldMatrix, diffuseColor, baseGeo, pSamplePos ) )
+            for ( void* const* it = pLayers->pLayerBegin; it < pLayers->pLayerEnd; ++it )
             {
-                anyQueued = true;
+                if ( *it != nullptr &&
+                     m_pImpl->CaptureShaderItemPasses( *it, true, pOriginalRaster, pWorldMatrix, diffuseColor, baseGeo, pSamplePos ) )
+                {
+                    anyQueued = true;
+                }
             }
         }
     }
@@ -398,6 +431,9 @@ bool CMtaShaderBridge::QueueIm3DDraw( RwRaster*                      pOriginalRa
     if ( m_pImpl == nullptr )
         return false;
 
+    MtaPerf::NoteQueueStage( MtaPerf::QueueKind::Immediate3D, m_uiDeferredStage );
+    MtaPerf::SetCaptureStage( m_uiDeferredStage );
+
     CapturedPassDraw baseGeo{};
     baseGeo.vertexFormat = EMtaVertexFormat::Im3D;
     baseGeo.topology = topology;
@@ -414,6 +450,10 @@ bool CMtaShaderBridge::QueueIm3DDraw( RwRaster*                      pOriginalRa
         std::memcpy( inlineGeo->indices.data(), pIndices, static_cast<size_t>( indexCount ) * sizeof( uint16_t ) );
     }
     baseGeo.inlineGeometry = inlineGeo;
+    MtaPerf::Increment( MtaPerf::CounterMetric::Im3dGeometryAllocs );
+    MtaPerf::Add( MtaPerf::CounterMetric::Im3dGeometryBytes,
+                  static_cast<std::uint64_t>( inlineGeo->vertices.size() +
+                                              inlineGeo->indices.size() * sizeof( uint16_t ) ) );
 
     const RwRGBA white{ 255, 255, 255, 255 };
     bool anyQueued = false;
@@ -426,16 +466,19 @@ bool CMtaShaderBridge::QueueIm3DDraw( RwRaster*                      pOriginalRa
                 *pOutHasBaseOverride = true;
         }
     }
-    if ( pLayers->pLayerBegin != nullptr && pLayers->pLayerEnd > pLayers->pLayerBegin &&
-         IsReadableMem( reinterpret_cast<uintptr_t>( pLayers->pLayerBegin ),
-                        static_cast<size_t>( pLayers->pLayerEnd - pLayers->pLayerBegin ) * sizeof( void* ) ) )
+    if ( pLayers->pLayerBegin != nullptr && pLayers->pLayerEnd > pLayers->pLayerBegin )
     {
-        for ( void* const* it = pLayers->pLayerBegin; it < pLayers->pLayerEnd; ++it )
+        MtaPerf::NoteReadabilitySite( MtaPerf::ReadabilitySite::CaptureItem );
+        if ( IsReadableMem( reinterpret_cast<uintptr_t>( pLayers->pLayerBegin ),
+                            static_cast<size_t>( pLayers->pLayerEnd - pLayers->pLayerBegin ) * sizeof( void* ) ) )
         {
-            if ( *it != nullptr &&
-                 m_pImpl->CaptureShaderItemPasses( *it, true, pOriginalRaster, pWorldMatrix, white, baseGeo, nullptr ) )
+            for ( void* const* it = pLayers->pLayerBegin; it < pLayers->pLayerEnd; ++it )
             {
-                anyQueued = true;
+                if ( *it != nullptr &&
+                     m_pImpl->CaptureShaderItemPasses( *it, true, pOriginalRaster, pWorldMatrix, white, baseGeo, nullptr ) )
+                {
+                    anyQueued = true;
+                }
             }
         }
     }

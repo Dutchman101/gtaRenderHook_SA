@@ -114,6 +114,8 @@ bool CMtaShaderBridge::Impl::GetOrCompileVS( IDirect3DVertexShader9* pVS9, EMtaV
         vsCache.erase( it );
     }
 
+    MtaPerf::Increment( MtaPerf::CounterMetric::ShaderCompileMisses );
+    const MtaPerf::ScopedTimer perfCompile( MtaPerf::TimerMetric::ShaderCompile );
     std::string hlsl, err;
     // Only the translate is timed, and only while the record is still worth writing, so a call that compiles
     // nothing pays one comparison rather than a clock read on a path taken once per draw.
@@ -336,6 +338,8 @@ bool CMtaShaderBridge::Impl::GetOrCompilePS( IDirect3DPixelShader9* pPS9, ID3D11
         psCache.erase( it );
     }
 
+    MtaPerf::Increment( MtaPerf::CounterMetric::ShaderCompileMisses );
+    const MtaPerf::ScopedTimer perfCompile( MtaPerf::TimerMetric::ShaderCompile );
     std::string hlsl, err;
     // Assembly-parsed colour mask; fixed-function stays 0 and the stored entry adds target 0.
     unsigned parsedColorMask = 0u;

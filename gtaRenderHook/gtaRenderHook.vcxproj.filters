@@ -20,6 +20,9 @@
     <Filter Include="Source\MTA\Shader">
       <UniqueIdentifier>{e4b8a1d7-3c5f-4e9b-8d2a-7f0c6b9e3d42}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Source\MTA\Profiling">
+      <UniqueIdentifier>{f3b9d7a1-6c2e-4a8f-9b1d-5e7c0a2d4f68}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Source\Headers">
       <UniqueIdentifier>{93995380-89BD-4b04-88EB-625FBE52EBFB}</UniqueIdentifier>
       <Extensions>h;hh;hpp;hxx;hm;inl;inc;xsd</Extensions>
@@ -142,6 +145,39 @@
     </ClInclude>
     <ClInclude Include="mta\bridge\MtaBridgeInternal.h">
       <Filter>Source\MTA\Bridge</Filter>
+    </ClInclude>
+    <ClInclude Include="mta\profiling\MtaPerf.h">
+      <Filter>Source\MTA\Profiling</Filter>
+    </ClInclude>
+    <ClInclude Include="mta\profiling\MtaPerfAccumulator.h">
+      <Filter>Source\MTA\Profiling</Filter>
+    </ClInclude>
+    <ClInclude Include="mta\profiling\MtaPerfClock.h">
+      <Filter>Source\MTA\Profiling</Filter>
+    </ClInclude>
+    <ClInclude Include="mta\profiling\MtaPerfIntervalMetrics.h">
+      <Filter>Source\MTA\Profiling</Filter>
+    </ClInclude>
+    <ClInclude Include="mta\profiling\MtaPerfProfiler.h">
+      <Filter>Source\MTA\Profiling</Filter>
+    </ClInclude>
+    <ClInclude Include="mta\profiling\MtaPerfReport.h">
+      <Filter>Source\MTA\Profiling</Filter>
+    </ClInclude>
+    <ClInclude Include="mta\profiling\MtaPerfRouteMetrics.h">
+      <Filter>Source\MTA\Profiling</Filter>
+    </ClInclude>
+    <ClInclude Include="mta\profiling\MtaPerfScope.h">
+      <Filter>Source\MTA\Profiling</Filter>
+    </ClInclude>
+    <ClInclude Include="mta\profiling\MtaPerfSettings.h">
+      <Filter>Source\MTA\Profiling</Filter>
+    </ClInclude>
+    <ClInclude Include="mta\profiling\MtaPerfTypes.h">
+      <Filter>Source\MTA\Profiling</Filter>
+    </ClInclude>
+    <ClInclude Include="mta\MtaPixelPack.h">
+      <Filter>Source\MTA</Filter>
     </ClInclude>
     <ClInclude Include="mta\shader\MtaShaderBridge.h">
       <Filter>Source\MTA\Shader</Filter>
@@ -417,6 +453,27 @@
     </ClCompile>
     <ClCompile Include="mta\bridge\MtaBridgePasses.cpp">
       <Filter>Source\MTA\Bridge</Filter>
+    </ClCompile>
+    <ClCompile Include="mta\profiling\MtaPerfAccumulator.cpp">
+      <Filter>Source\MTA\Profiling</Filter>
+    </ClCompile>
+    <ClCompile Include="mta\profiling\MtaPerfClock.cpp">
+      <Filter>Source\MTA\Profiling</Filter>
+    </ClCompile>
+    <ClCompile Include="mta\profiling\MtaPerfIntervalMetrics.cpp">
+      <Filter>Source\MTA\Profiling</Filter>
+    </ClCompile>
+    <ClCompile Include="mta\profiling\MtaPerfProfiler.cpp">
+      <Filter>Source\MTA\Profiling</Filter>
+    </ClCompile>
+    <ClCompile Include="mta\profiling\MtaPerfReport.cpp">
+      <Filter>Source\MTA\Profiling</Filter>
+    </ClCompile>
+    <ClCompile Include="mta\profiling\MtaPerfRouteMetrics.cpp">
+      <Filter>Source\MTA\Profiling</Filter>
+    </ClCompile>
+    <ClCompile Include="mta\profiling\MtaPerfSettings.cpp">
+      <Filter>Source\MTA\Profiling</Filter>
     </ClCompile>
     <ClCompile Include="mta\shader\MtaShaderBridge.cpp">
       <Filter>Source\MTA\Shader</Filter>

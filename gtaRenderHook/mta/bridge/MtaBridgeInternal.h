@@ -14,6 +14,7 @@
 #include "D3D1XDepthStencilTexture.h"
 #include "D3D1XStateManager.h"
 #include "D3D1XShader.h"
+#include "../profiling/MtaPerf.h"
 
 inline CMtaBridge* g_pActiveMtaBridge = nullptr;
 
@@ -21,10 +22,21 @@ inline CMtaBridge* g_pActiveMtaBridge = nullptr;
 // caller state is dropped on entry and on every exit path.
 struct MtaCaptureStateGuard
 {
-    MtaCaptureStateGuard() { CMtaShaderBridge::Instance().InvalidateCaptureState(); }
-    ~MtaCaptureStateGuard() { CMtaShaderBridge::Instance().InvalidateCaptureState(); }
+    explicit MtaCaptureStateGuard( MtaPerf::InvalidationSite site = MtaPerf::InvalidationSite::Other ) : m_site( site )
+    {
+        MtaPerf::NoteInvalidation( m_site );
+        CMtaShaderBridge::Instance().InvalidateCaptureState();
+    }
+    ~MtaCaptureStateGuard()
+    {
+        MtaPerf::NoteInvalidation( m_site );
+        CMtaShaderBridge::Instance().InvalidateCaptureState();
+    }
     MtaCaptureStateGuard( const MtaCaptureStateGuard& ) = delete;
     MtaCaptureStateGuard& operator=( const MtaCaptureStateGuard& ) = delete;
+
+private:
+    MtaPerf::InvalidationSite m_site;
 };
 
 // Pre transformed screen vertex: position in pixels, rhw at one.
@@ -93,6 +105,7 @@ inline bool IsDeviceUnavailable( HRESULT hr )
 
 inline bool IsReadableMemory( uintptr_t addr, size_t size )
 {
+    MtaPerf::Increment( MtaPerf::CounterMetric::ReadabilityChecks );
     if ( addr == 0 || size == 0 || addr + size < addr )
         return false;
 
