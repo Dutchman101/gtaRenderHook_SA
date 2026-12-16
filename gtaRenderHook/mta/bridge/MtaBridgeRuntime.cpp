@@ -675,6 +675,7 @@ void CMtaBridge::InvokePreDrawWorld()
     m_bDepthConvertedThisFrame = false;
     if ( !m_bActive || m_pDevice9 == nullptr )
         return;
+    const MtaCaptureStateGuard captureStateGuard;
     if ( !ResolveMtaRuntime() )
         return;
 
@@ -759,7 +760,10 @@ bool CMtaBridge::BeginMtaEntityRender( void* pEntity, bool& outEntered )
                                std::to_string( reinterpret_cast<uintptr_t>( pEntity ) ) +
                                " depth=" + std::to_string( m_iEntityRenderDepth ) );
     }
-    return m_pfnEntityRenderPre( pEntity );
+    {
+        const MtaCaptureStateGuard captureStateGuard;
+        return m_pfnEntityRenderPre( pEntity );
+    }
 }
 
 void CMtaBridge::EndMtaEntityRender( void* pEntity )
@@ -776,7 +780,10 @@ void CMtaBridge::EndMtaEntityRender( void* pEntity )
     {
         return;
     }
-    m_pfnEntityRenderPost( pEntity );
+    {
+        const MtaCaptureStateGuard captureStateGuard;
+        m_pfnEntityRenderPost( pEntity );
+    }
 }
 
 void CMtaBridge::GetResolvedShaderCalls( void** ppfnApplyParams, void** ppfnApplyCommon, void** ppfnApplyMapped,

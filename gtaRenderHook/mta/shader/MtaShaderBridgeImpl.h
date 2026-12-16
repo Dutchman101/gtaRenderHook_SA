@@ -75,8 +75,21 @@ struct CMtaShaderBridge::Impl
         uint32_t     ffStage1[4]{};
         // ffControl.x is per draw (the mesh's vertex format), so only the texture-transform flag is memoised.
         float        ffControl1 = 0.0f;
+        // Raw device values the pass leaves behind, kept so restore writes back only entries that can differ.
+        DWORD        rawRenderState[_countof( kCaptureRenderStates )]{};
+        DWORD        rawStageState[_countof( kCaptureStageStates )]{};
+        DWORD        rawSamplerState[kCaptureStageCount][_countof( kCaptureSamplerStates )]{};
+        uint32_t     rawRenderOk = 0;
+        uint32_t     rawStageOk = 0;
+        uint32_t     rawSamplerOk[kCaptureStageCount]{};
     };
     PassStateMemo passStateMemo[kPassStateMemoSlots];
+
+    // Caller render states and bound textures are re-read every capture because they change per draw; stage and sampler
+    // state stays cached until external code or the bridge's own D3D9 pass sequence can have written the device.
+    SFoundCaptureState9 cachedFoundState{};
+    bool cachedFoundStateValid = false;
+    void InvalidateFoundState();
 
     // Stands in for every slot whose capture failed, so 1 unusable texture doesnt lose the draw and its other 7 bindings.
     ID3D11SamplerState* defaultSampler11 = nullptr;
@@ -134,9 +147,9 @@ struct CMtaShaderBridge::Impl
     bool EnsureD3D9CaptureHelpers( IDirect3DDevice9* pDev9 );
 
     bool GetOrCompileVS( IDirect3DVertexShader9* pVS9, EMtaVertexFormat fmt,
-                         ID3D11VertexShader*& outVS, ID3D11InputLayout*& outIL );
+                         ID3D11VertexShader*& outVS, ID3D11InputLayout*& outIL, uint32_t* outSamplerMask );
 
-    bool GetOrCompilePS( IDirect3DPixelShader9* pPS9, ID3D11PixelShader*& outPS );
+    bool GetOrCompilePS( IDirect3DPixelShader9* pPS9, ID3D11PixelShader*& outPS, uint32_t* outColorMask, uint32_t* outSamplerMask );
 
     static bool MapD3D9TexFormat( D3DFORMAT fmt9, DXGI_FORMAT& fmt11Out, bool& forceOpaqueAlpha, bool& isCompressed, bool& expandLuminance, uint32_t& blockBytes );
 

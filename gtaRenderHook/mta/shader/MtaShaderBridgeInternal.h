@@ -427,6 +427,8 @@ struct CachedVSEntry
     ID3D11VertexShader* vs = nullptr;
     ID3D11InputLayout*  il = nullptr;
     bool                transient = false;
+    // One bit per texture sampler stage the translated shader declares or uses; fixed-function paths keep bit 0.
+    unsigned            samplerMask = 1u;
 };
 
 struct CachedPSEntry
@@ -436,10 +438,9 @@ struct CachedPSEntry
     // One bit per SV_Target slot the shader declares; the default names the single-target case until the compiled
     // shader is asked.
     unsigned           writesColorMask = 1u;
+    // One bit per texture sampler stage the translated shader declares or uses; fixed-function paths keep bit 0.
+    unsigned           samplerMask = 1u;
 };
-
-// Index over psCache, keyed by the shader object. A miss lets a multi-target draw run, so a mask is published once and never replaced.
-inline std::unordered_map<ID3D11PixelShader*, unsigned> g_psColorMasks;
 
 // Each regime is a pair: how much of the texture 1 hash covers, and how many record slots it occupies. Switching regime re-uploads everything.
 constexpr uint32_t kManagedBandsAll      = 1u;

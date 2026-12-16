@@ -3,6 +3,39 @@
 #include "stdafx.h"
 #include "MtaShaderBridgeImpl.h"
 
+namespace
+{
+    int CaptureRenderStateIndex( D3DRENDERSTATETYPE state )
+    {
+        for ( size_t i = 0; i < _countof( kCaptureRenderStates ); ++i )
+        {
+            if ( kCaptureRenderStates[i].dwState == static_cast<DWORD>( state ) )
+                return static_cast<int>( i );
+        }
+        return -1;
+    }
+
+    int CaptureStageStateIndex( D3DTEXTURESTAGESTATETYPE state )
+    {
+        for ( size_t i = 0; i < _countof( kCaptureStageStates ); ++i )
+        {
+            if ( kCaptureStageStates[i].dwState == static_cast<DWORD>( state ) )
+                return static_cast<int>( i );
+        }
+        return -1;
+    }
+
+    int CaptureSamplerStateIndex( D3DSAMPLERSTATETYPE state )
+    {
+        for ( size_t i = 0; i < _countof( kCaptureSamplerStates ); ++i )
+        {
+            if ( kCaptureSamplerStates[i].dwState == static_cast<DWORD>( state ) )
+                return static_cast<int>( i );
+        }
+        return -1;
+    }
+}
+
 bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool isLayer,
                               RwRaster* pOriginalRaster,
                               const RwMatrix* pWorldMatrix,
@@ -176,36 +209,64 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
     if ( !EnsureD3D9CaptureHelpers( pDev9 ) )
         return false;
 
-    // Save caller state before baseline writes; write clean baseline directly instead of a state block.
-    SFoundCaptureState9 found;
-    const SFoundStateTransferResult foundReadResult = ReadFoundCaptureState9( pDev9, found );
-    if ( foundReadResult.renderRefused != 0 )
+    // Caller state is cached for the capture session; render states and bound textures change between draws so they are
+    // re-read every capture, while stage and sampler state is refreshed when external code or the bridge's own D3D9
+    // pass sequence can have written the device (InvalidateCaptureState). The restore below keeps the snapshot and its
+    // texture references alive.
+    bool foundRefreshRefused = false;
+    if ( !cachedFoundStateValid )
     {
-        ReportRefusalDetail( ReplayIssueFoundRenderRead,
-                             "a found render state could not be read, so the restore leaves the baseline in that slot",
-                             foundReadResult.renderRefused, foundReadResult.renderFirst );
+        ReleaseFoundCaptureState9( cachedFoundState );
+        const SFoundStateTransferResult foundReadResult = ReadFoundCaptureState9( pDev9, cachedFoundState );
+        foundRefreshRefused = foundReadResult.AnyRefused();
+        if ( foundReadResult.renderRefused != 0 )
+        {
+            ReportRefusalDetail( ReplayIssueFoundRenderRead,
+                                 "a found render state could not be read, so the restore leaves the baseline in that slot",
+                                 foundReadResult.renderRefused, foundReadResult.renderFirst );
+        }
+        if ( foundReadResult.samplerRefused != 0 )
+        {
+            ReportRefusalDetail( ReplayIssueFoundSamplerRead,
+                                 "a found sampler state could not be read, so the restore leaves the baseline in that slot",
+                                 foundReadResult.samplerRefused, foundReadResult.samplerFirst );
+        }
+        if ( foundReadResult.stageRefused != 0 )
+        {
+            ReportRefusalDetail( ReplayIssueFoundStageRead,
+                                 "a found texture-stage state could not be read, so the restore leaves the baseline in that slot",
+                                 foundReadResult.stageRefused, foundReadResult.stageFirst );
+        }
+        if ( foundReadResult.textureRefused != 0 )
+        {
+            ReportRefusalDetail( ReplayIssueFoundTextureRead,
+                                 "a found stage texture could not be read, so the restore leaves the baseline binding in that stage",
+                                 foundReadResult.textureRefused, foundReadResult.textureFirst );
+        }
+        cachedFoundStateValid = true;
     }
-    if ( foundReadResult.samplerRefused != 0 )
+    else
     {
-        ReportRefusalDetail( ReplayIssueFoundSamplerRead,
-                             "a found sampler state could not be read, so the restore leaves the baseline in that slot",
-                             foundReadResult.samplerRefused, foundReadResult.samplerFirst );
+        const SFoundStateTransferResult renderRead = ReadFoundCaptureRenderStates9( pDev9, cachedFoundState );
+        if ( renderRead.renderRefused != 0 )
+        {
+            ReportRefusalDetail( ReplayIssueFoundRenderRead,
+                                 "a found render state could not be read, so the restore leaves the baseline in that slot",
+                                 renderRead.renderRefused, renderRead.renderFirst );
+        }
+        const SFoundStateTransferResult textureRead = ReadFoundCaptureTextures9( pDev9, cachedFoundState );
+        if ( textureRead.textureRefused != 0 )
+        {
+            ReportRefusalDetail( ReplayIssueFoundTextureRead,
+                                 "a found stage texture could not be read, so the restore leaves the baseline binding in that stage",
+                                 textureRead.textureRefused, textureRead.textureFirst );
+        }
+        foundRefreshRefused = renderRead.renderRefused != 0 || textureRead.textureRefused != 0;
     }
-    if ( foundReadResult.stageRefused != 0 )
-    {
-        ReportRefusalDetail( ReplayIssueFoundStageRead,
-                             "a found texture-stage state could not be read, so the restore leaves the baseline in that slot",
-                             foundReadResult.stageRefused, foundReadResult.stageFirst );
-    }
-    if ( foundReadResult.textureRefused != 0 )
-    {
-        ReportRefusalDetail( ReplayIssueFoundTextureRead,
-                             "a found stage texture could not be read, so the restore leaves the baseline binding in that stage",
-                             foundReadResult.textureRefused, foundReadResult.textureFirst );
-    }
+    const SFoundCaptureState9& found = cachedFoundState;
     ++g_bridgeCost.captures;
     ++g_bridgeCost.baselineWrites;
-    const SBaselineWriteResult baselineWrites = ApplyCleanD3D9CaptureBaseline( pDev9 );
+    const SBaselineWriteResult baselineWrites = ApplyCleanD3D9CaptureBaseline( pDev9, &found );
     if ( baselineWrites.refused != 0 )
     {
         g_bridgeCost.baselineWriteRefusals += baselineWrites.refused;
@@ -336,12 +397,72 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
         }
     };
 
+    // Last captured raw values across the passes; restore writes back only entries whose final state can differ.
+    DWORD capturedRawRender[_countof( kCaptureRenderStates )]{};
+    DWORD capturedRawStage[_countof( kCaptureStageStates )]{};
+    DWORD capturedRawSampler[kCaptureStageCount][_countof( kCaptureSamplerStates )]{};
+    uint32_t capturedRawRenderOk = 0;
+    uint32_t capturedRawStageOk = 0;
+    uint32_t capturedRawSamplerOk[kCaptureStageCount]{};
+    // The capture clears every stage texture to null before restoring, so only non-null found bindings differ; a
+    // refused clear widens the restore to every known stage binding.
+    uint32_t textureRestoreMask = 0;
+    for ( DWORD s = 0; s < kCaptureStageCount; ++s )
+    {
+        if ( found.textureReadOk[s] && found.texture[s] != nullptr )
+            textureRestoreMask |= ( 1u << s );
+    }
+    uint32_t capturedStageMask = 0;
+    uint32_t textureCleanupRefusals = 0;
+    HRESULT textureCleanupFirstRefused = S_OK;
+    const auto clearStageTextures = [&]()
+    {
+        for ( DWORD s = 0; s < kCaptureStageCount; ++s )
+        {
+            const HRESULT hr = pDev9->SetTexture( s, nullptr );
+            if ( FAILED( hr ) )
+            {
+                ++textureCleanupRefusals;
+                if ( SUCCEEDED( textureCleanupFirstRefused ) )
+                    textureCleanupFirstRefused = hr;
+            }
+        }
+    };
+
     // Restore found state, then transforms and material separately; refused writes counted apart from write/restore counts.
     auto restoreCaptureBracket = [&]()
     {
         ++g_bridgeCost.baselineRestores;
         restoreSceneOverrides();
-        const SFoundStateTransferResult restored = RestoreFoundCaptureState9( pDev9, found );
+        // Layer captures override these render states before the effect begins, and the effect's End hands the device
+        // back at that overridden Begin state. A during-pass read equal to found cannot prove those slots end at found,
+        // so their raw-ok bits are dropped and the restore writes found unconditionally.
+        uint32_t restoreRawRenderOk = capturedRawRenderOk;
+        if ( isLayer )
+        {
+            static const D3DRENDERSTATETYPE kLayerOverriddenStates[] = {
+                D3DRS_SLOPESCALEDEPTHBIAS, D3DRS_DEPTHBIAS, D3DRS_ALPHABLENDENABLE, D3DRS_SRCBLEND, D3DRS_DESTBLEND,
+                D3DRS_ALPHATESTENABLE, D3DRS_ALPHAREF, D3DRS_ALPHAFUNC, D3DRS_ZWRITEENABLE, D3DRS_ZFUNC
+            };
+            for ( D3DRENDERSTATETYPE state : kLayerOverriddenStates )
+            {
+                const int idx = CaptureRenderStateIndex( state );
+                if ( idx >= 0 )
+                    restoreRawRenderOk &= ~( 1u << idx );
+            }
+        }
+        uint32_t restoreTextureMask = textureRestoreMask;
+        if ( textureCleanupRefusals != 0 )
+        {
+            for ( DWORD s = 0; s < kCaptureStageCount; ++s )
+            {
+                if ( found.textureReadOk[s] )
+                    restoreTextureMask |= ( 1u << s );
+            }
+        }
+        const SFoundStateTransferResult restored = RestoreFoundCaptureStateDifferences(
+            pDev9, found, capturedRawRender, restoreRawRenderOk, capturedRawStage, capturedRawStageOk,
+            &capturedRawSampler[0][0], capturedRawSamplerOk, capturedStageMask, restoreTextureMask );
         if ( restored.renderRefused != 0 )
         {
             g_bridgeCost.baselineRestoreRefusals += restored.renderRefused;
@@ -370,6 +491,13 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
                                  "a found stage texture could not be written back, so that stage keeps the capture binding",
                                  restored.textureRefused, restored.textureFirst );
         }
+        if ( textureCleanupRefusals != 0 )
+        {
+            g_bridgeCost.baselineRestoreRefusals += textureCleanupRefusals;
+            ReportRefusalDetail( ReplayIssueFoundTextureRestore,
+                                 "a stage texture could not be cleared while handing the capture back, so the restore retries every known stage binding",
+                                 textureCleanupRefusals, textureCleanupFirstRefused );
+        }
         if ( bMaterialCaptured )
         {
             const HRESULT hrMaterial = pDev9->SetMaterial( &savedMaterial9 );
@@ -383,6 +511,10 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
         }
         if ( FAILED( bridge->RestoreMainD3D9Transforms( pDev9 ) ) )
             ++g_bridgeCost.baselineRestoreRefusals;
+        // A refused read or write leaves the cached snapshot no longer matching the device; drop it so the next
+        // capture rebuilds the caller-state snapshot instead of filtering baseline and restore writes against stale data.
+        if ( foundRefreshRefused || baselineWrites.refused != 0 || restored.AnyRefused() || textureCleanupRefusals != 0 )
+            InvalidateFoundState();
     };
 
     MtaCallVoidThisCall( reinterpret_cast<void*>( pfnApplyParams ), pShaderInst );
@@ -406,10 +538,11 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
     }
     if ( FAILED( hrBegin ) || numPasses == 0 )
     {
-        for ( DWORD s = 0; s < 8; ++s )
-            pDev9->SetTexture( s, nullptr );
+        clearStageTextures();
         pDev9->SetVertexShader( nullptr );
         pDev9->SetPixelShader( nullptr );
+        // ApplyParams/ApplyCommon/ApplyMapped already ran, so every found slot is written back on this error path.
+        capturedStageMask = 0xFFFFFFFFu;
         restoreCaptureBracket();
         return false;
     }
@@ -440,6 +573,12 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
             text << "the effect pass " << pass << " of " << numPasses
                  << " could not be begun, so the passes after it are not captured";
             ReportReplayIssue( ReplayIssuePassBegin, text.str().c_str() );
+            // A partly applied pass leaves the final state unknown, so restore writes every found entry back.
+            capturedRawRenderOk = 0;
+            capturedRawStageOk = 0;
+            for ( DWORD s = 0; s < kCaptureStageCount; ++s )
+                capturedRawSamplerOk[s] = 0;
+            capturedStageMask = 0xFFFFFFFFu;
             break;
         }
 
@@ -455,9 +594,12 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
         ID3D11VertexShader* dx11VS = nullptr;
         ID3D11InputLayout* dx11IL = nullptr;
         ID3D11PixelShader* dx11PS = nullptr;
+        uint32_t psColorMask = 0xFFFFFFFFu;
+        uint32_t psSamplerMask = 0xFFu;
+        uint32_t vsSamplerMask = 0xFFu;
         const bool compiled = shadersRead &&
-                              GetOrCompileVS( pVS9, baseGeometry.vertexFormat, dx11VS, dx11IL ) &&
-                              GetOrCompilePS( pPS9, dx11PS );
+                              GetOrCompileVS( pVS9, baseGeometry.vertexFormat, dx11VS, dx11IL, &vsSamplerMask ) &&
+                              GetOrCompilePS( pPS9, dx11PS, &psColorMask, &psSamplerMask );
 
         if ( compiled )
         {
@@ -469,6 +611,21 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
             cap.dx11VS = dx11VS;
             cap.dx11IL = dx11IL;
             cap.dx11PS = dx11PS;
+            cap.writesColorMask = psColorMask;
+            // Stages 0..stageCount-1 are captured: textures read, mirrored and bound where applicable and sampler
+            // states read; stages at or above stageCount are not. stageCount is the highest stage in the low
+            // kCaptureStageCount bits of the sampler masks plus one; Stage 0 is always kept so the placeholder token
+            // and fixed-function path keep their slot.
+            const uint32_t usedStageMask = ( ( vsSamplerMask | psSamplerMask ) & 0xFFu ) | 1u;
+            uint8_t stageCount = 1;
+            for ( DWORD s = 1; s < kCaptureStageCount; ++s )
+            {
+                if ( ( usedStageMask & ( 1u << s ) ) != 0 )
+                    stageCount = static_cast<uint8_t>( s + 1 );
+            }
+            cap.stageCount = stageCount;
+            // Every stage the loop reads is captured, including unused gap stages below the highest used stage.
+            capturedStageMask |= ( 1u << stageCount ) - 1u;
 
             // Written once per pass at 8,576 B, so they live in the frame arena and the record names a slot, not a copy.
             const size_t vsBase = vsConstArena.size();
@@ -513,8 +670,15 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
                 }
             }
             const bool memoHit = ( memo != nullptr );
+            // Raw values left by this pass, recorded alongside the memoised fields so restore knows what can differ.
+            DWORD rawRender[_countof( kCaptureRenderStates )]{};
+            DWORD rawStage[_countof( kCaptureStageStates )]{};
+            DWORD rawSampler[kCaptureStageCount][_countof( kCaptureSamplerStates )]{};
+            uint32_t rawRenderOk = 0;
+            uint32_t rawStageOk = 0;
+            uint32_t rawSamplerOk[kCaptureStageCount]{};
             // probeRS/probeTSS only write out on a miss; a failed read keeps its default and is reported 1 time.
-            auto probeRS = [this, pDev9, memoHit]( D3DRENDERSTATETYPE state, DWORD* out ) -> bool
+            auto probeRS = [this, pDev9, memoHit, &rawRender, &rawRenderOk]( D3DRENDERSTATETYPE state, DWORD* out ) -> bool
             {
                 if ( memoHit )
                     return false;
@@ -523,9 +687,15 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
                     ReportReplayIssue( ReplayIssueStateRead, "a state read failed, so its capture carries the default" );
                     return false;
                 }
+                const int idx = CaptureRenderStateIndex( state );
+                if ( idx >= 0 )
+                {
+                    rawRender[idx] = *out;
+                    rawRenderOk |= ( 1u << idx );
+                }
                 return true;
             };
-            auto probeTSS = [this, pDev9, memoHit]( DWORD stage, D3DTEXTURESTAGESTATETYPE type, DWORD* out ) -> bool
+            auto probeTSS = [this, pDev9, memoHit, &rawStage, &rawStageOk]( DWORD stage, D3DTEXTURESTAGESTATETYPE type, DWORD* out ) -> bool
             {
                 if ( memoHit )
                     return false;
@@ -534,10 +704,19 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
                     ReportReplayIssue( ReplayIssueStageStateRead, "a texture-stage read failed, so its capture carries the default" );
                     return false;
                 }
+                if ( stage == 0 )
+                {
+                    const int idx = CaptureStageStateIndex( type );
+                    if ( idx >= 0 )
+                    {
+                        rawStage[idx] = *out;
+                        rawStageOk |= ( 1u << idx );
+                    }
+                }
                 return true;
             };
             // Per-draw state reads bypass the pass-state memo.
-            auto readEachDraw = [this, pDev9]( D3DRENDERSTATETYPE state, DWORD& out ) -> bool
+            auto readEachDraw = [this, pDev9, &rawRender, &rawRenderOk]( D3DRENDERSTATETYPE state, DWORD& out ) -> bool
             {
                 DWORD dwScratch = 0;
                 if ( FAILED( pDev9->GetRenderState( state, &dwScratch ) ) )
@@ -547,6 +726,12 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
                     return false;
                 }
                 out = dwScratch;
+                const int idx = CaptureRenderStateIndex( state );
+                if ( idx >= 0 )
+                {
+                    rawRender[idx] = dwScratch;
+                    rawRenderOk |= ( 1u << idx );
+                }
                 return true;
             };
 
@@ -637,7 +822,8 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
             psCB.ffStage1[1] = aA1;
             psCB.ffStage1[2] = aA2;
 
-            // Read textures & samplers 0..7.
+            // Read textures & samplers for stages 0..stageCount-1 (the captured range computed from the low
+            // kCaptureStageCount bits of the sampler masks).
             // Same scratch rule as the render states below: a failed sampler read assigns nothing, so the field
             // keeps its own type's default instead of the value read for the field above it.
             // Known gap: D3DSAMP_SRGBTEXTURE is not read. A stage that asked the content to decode sRGB on sample
@@ -647,7 +833,7 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
             // Closing it takes two changes together: a per stage sRGB flag on SamplerStateKey, and an sRGB format
             // variant per mirror entry so the view the stage binds matches the flag. Reading the state alone
             // would change nothing, because a linear format view ignores the sampler flag in D3D11.
-            auto readSampler = [this, pDev9, memoHit]( DWORD stage, D3DSAMPLERSTATETYPE type, DWORD& out ) -> bool
+            auto readSampler = [this, pDev9, memoHit, &rawSampler, &rawSamplerOk]( DWORD stage, D3DSAMPLERSTATETYPE type, DWORD& out ) -> bool
             {
                 if ( memoHit )
                     return false;
@@ -658,10 +844,19 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
                     return false;
                 }
                 out = dwScratch;
+                if ( stage < kCaptureStageCount )
+                {
+                    const int idx = CaptureSamplerStateIndex( type );
+                    if ( idx >= 0 )
+                    {
+                        rawSampler[stage][idx] = dwScratch;
+                        rawSamplerOk[stage] |= ( 1u << idx );
+                    }
+                }
                 return true;
             };
             bool bStage0Bound = false;
-            for ( DWORD s = 0; s < 8; ++s )
+            for ( DWORD s = 0; s < stageCount; ++s )
             {
                 IDirect3DBaseTexture9* pTex9 = nullptr;
                 if ( FAILED( pDev9->GetTexture( s, &pTex9 ) ) )
@@ -720,7 +915,7 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
             // its destination untouched, so a single shared scratch would hand the next field the value read for
             // the previous one. Every read below goes through this scratch and assigns only on success, so an
             // unreadable field keeps the default its own type initialises it to.
-            auto readState = [this, pDev9, memoHit]( D3DRENDERSTATETYPE state, DWORD& out ) -> bool
+            auto readState = [this, pDev9, memoHit, &rawRender, &rawRenderOk]( D3DRENDERSTATETYPE state, DWORD& out ) -> bool
             {
                 if ( memoHit )
                     return false;
@@ -731,6 +926,12 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
                     return false;
                 }
                 out = dwScratch;
+                const int idx = CaptureRenderStateIndex( state );
+                if ( idx >= 0 )
+                {
+                    rawRender[idx] = dwScratch;
+                    rawRenderOk |= ( 1u << idx );
+                }
                 return true;
             };
             DWORD dwVal = 0;
@@ -903,6 +1104,32 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
                 cap.rasterKey = memo->rasterKey;
                 cap.rasterKey.scissorEnable = scissorEnableThisDraw;
                 cap.stencilRef = memo->stencilRef;
+                std::memcpy( capturedRawRender, memo->rawRenderState, sizeof( capturedRawRender ) );
+                std::memcpy( capturedRawStage, memo->rawStageState, sizeof( capturedRawStage ) );
+                std::memcpy( capturedRawSampler, memo->rawSamplerState, sizeof( capturedRawSampler ) );
+                capturedRawRenderOk = memo->rawRenderOk;
+                capturedRawStageOk = memo->rawStageOk;
+                std::memcpy( capturedRawSamplerOk, memo->rawSamplerOk, sizeof( capturedRawSamplerOk ) );
+                // Per-draw reads ran even on a hit, so their current values replace the memo's older copy.
+                static const D3DRENDERSTATETYPE kPerDrawStates[] = {
+                    D3DRS_TEXTUREFACTOR, D3DRS_BLENDFACTOR, D3DRS_MULTISAMPLEMASK, D3DRS_SCISSORTESTENABLE
+                };
+                for ( D3DRENDERSTATETYPE perDraw : kPerDrawStates )
+                {
+                    const int idx = CaptureRenderStateIndex( perDraw );
+                    if ( idx < 0 )
+                        continue;
+                    const uint32_t bit = 1u << idx;
+                    if ( ( rawRenderOk & bit ) != 0 )
+                    {
+                        capturedRawRender[idx] = rawRender[idx];
+                        capturedRawRenderOk |= bit;
+                    }
+                    else
+                    {
+                        capturedRawRenderOk &= ~bit;
+                    }
+                }
             }
             else
             {
@@ -932,11 +1159,32 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
                 slot->depthKey = cap.depthKey;
                 slot->rasterKey = cap.rasterKey;
                 slot->stencilRef = cap.stencilRef;
+                std::memcpy( slot->rawRenderState, rawRender, sizeof( rawRender ) );
+                std::memcpy( slot->rawStageState, rawStage, sizeof( rawStage ) );
+                std::memcpy( slot->rawSamplerState, rawSampler, sizeof( rawSampler ) );
+                slot->rawRenderOk = rawRenderOk;
+                slot->rawStageOk = rawStageOk;
+                std::memcpy( slot->rawSamplerOk, rawSamplerOk, sizeof( rawSamplerOk ) );
+                std::memcpy( capturedRawRender, rawRender, sizeof( capturedRawRender ) );
+                std::memcpy( capturedRawStage, rawStage, sizeof( capturedRawStage ) );
+                std::memcpy( capturedRawSampler, rawSampler, sizeof( capturedRawSampler ) );
+                capturedRawRenderOk = rawRenderOk;
+                capturedRawStageOk = rawStageOk;
+                std::memcpy( capturedRawSamplerOk, rawSamplerOk, sizeof( capturedRawSamplerOk ) );
                 // Written last so a key is never seen as valid before its fields are in place.
                 slot->valid = true;
             }
 
             capturedAny = true;
+        }
+        else
+        {
+            // A begun pass whose states were not captured leaves the final state unknown; restore everything found.
+            capturedRawRenderOk = 0;
+            capturedRawStageOk = 0;
+            for ( DWORD s = 0; s < kCaptureStageCount; ++s )
+                capturedRawSamplerOk[s] = 0;
+            capturedStageMask = 0xFFFFFFFFu;
         }
 
         ReleaseCom( pVS9 );
@@ -945,8 +1193,7 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
     }
 
     MtaCallEndThisCall( reinterpret_cast<void*>( pfnEffectEnd ), pEffectWrap, true );
-    for ( DWORD s = 0; s < 8; ++s )
-        pDev9->SetTexture( s, nullptr );
+    clearStageTextures();
     pDev9->SetVertexShader( nullptr );
     pDev9->SetPixelShader( nullptr );
     restoreCaptureBracket();

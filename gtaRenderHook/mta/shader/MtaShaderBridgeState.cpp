@@ -146,12 +146,12 @@ namespace
     }
 } // namespace
 
-SFoundStateTransferResult ReadFoundCaptureState9( IDirect3DDevice9* pDev9, SFoundCaptureState9& found )
+SFoundStateTransferResult ReadFoundCaptureRenderStates9( IDirect3DDevice9* pDev9, SFoundCaptureState9& found )
 {
     SFoundStateTransferResult result;
     if ( pDev9 == nullptr )
         return result;
-
+    found.renderReadOk = 0;
     for ( size_t i = 0; i < _countof( kCaptureRenderStates ); ++i )
     {
         const HRESULT hr = pDev9->GetRenderState( static_cast<D3DRENDERSTATETYPE>( kCaptureRenderStates[i].dwState ),
@@ -161,6 +161,44 @@ SFoundStateTransferResult ReadFoundCaptureState9( IDirect3DDevice9* pDev9, SFoun
         else
             SFoundStateTransferResult::Note( hr, result.renderRefused, result.renderFirst );
     }
+    return result;
+}
+
+SFoundStateTransferResult ReadFoundCaptureTextures9( IDirect3DDevice9* pDev9, SFoundCaptureState9& found )
+{
+    SFoundStateTransferResult result;
+    if ( pDev9 == nullptr )
+        return result;
+    for ( DWORD s = 0; s < kCaptureStageCount; ++s )
+    {
+        ReleaseCom( found.texture[s] );
+        found.textureReadOk[s] = false;
+        IDirect3DBaseTexture9* pTexture = nullptr;
+        const HRESULT hr = pDev9->GetTexture( s, &pTexture );
+        if ( SUCCEEDED( hr ) )
+        {
+            found.texture[s] = pTexture;
+            found.textureReadOk[s] = true;
+        }
+        else
+        {
+            ReleaseCom( pTexture );
+            SFoundStateTransferResult::Note( hr, result.textureRefused, result.textureFirst );
+        }
+    }
+    return result;
+}
+
+SFoundStateTransferResult ReadFoundCaptureState9( IDirect3DDevice9* pDev9, SFoundCaptureState9& found )
+{
+    SFoundStateTransferResult result;
+    if ( pDev9 == nullptr )
+        return result;
+
+    result = ReadFoundCaptureRenderStates9( pDev9, found );
+    found.stageReadOk = 0;
+    for ( DWORD s = 0; s < kCaptureStageCount; ++s )
+        found.samplerReadOk[s] = 0;
     for ( size_t i = 0; i < _countof( kCaptureStageStates ); ++i )
     {
         const HRESULT hr = pDev9->GetTextureStageState( 0,
@@ -183,68 +221,16 @@ SFoundStateTransferResult ReadFoundCaptureState9( IDirect3DDevice9* pDev9, SFoun
             else
                 SFoundStateTransferResult::Note( hr, result.samplerRefused, result.samplerFirst );
         }
-        IDirect3DBaseTexture9* pTexture = nullptr;
-        const HRESULT hr = pDev9->GetTexture( s, &pTexture );
-        if ( SUCCEEDED( hr ) )
-        {
-            found.texture[s] = pTexture;
-            found.textureReadOk[s] = true;
-        }
-        else
-        {
-            ReleaseCom( pTexture );
-            SFoundStateTransferResult::Note( hr, result.textureRefused, result.textureFirst );
-        }
     }
+    const SFoundStateTransferResult textures = ReadFoundCaptureTextures9( pDev9, found );
+    result.textureRefused += textures.textureRefused;
+    if ( result.textureFirst == S_OK )
+        result.textureFirst = textures.textureFirst;
     return result;
 }
 
-// Restores slots with read-ok bits, releases texture refs and clears the masks so a 2nd call is a no-op; returns write refusals.
-SFoundStateTransferResult RestoreFoundCaptureState9( IDirect3DDevice9* pDev9, SFoundCaptureState9& found )
+void ReleaseFoundCaptureState9( SFoundCaptureState9& found )
 {
-    SFoundStateTransferResult result;
-    if ( pDev9 != nullptr )
-    {
-        for ( size_t i = 0; i < _countof( kCaptureRenderStates ); ++i )
-        {
-            if ( ( found.renderReadOk & ( 1u << i ) ) != 0 )
-            {
-                const HRESULT hr = pDev9->SetRenderState(
-                    static_cast<D3DRENDERSTATETYPE>( kCaptureRenderStates[i].dwState ), found.renderState[i] );
-                SFoundStateTransferResult::Note( hr, result.renderRefused, result.renderFirst );
-            }
-        }
-        for ( size_t i = 0; i < _countof( kCaptureStageStates ); ++i )
-        {
-            if ( ( found.stageReadOk & ( 1u << i ) ) != 0 )
-            {
-                const HRESULT hr = pDev9->SetTextureStageState(
-                    0, static_cast<D3DTEXTURESTAGESTATETYPE>( kCaptureStageStates[i].dwState ), found.stageState[i] );
-                SFoundStateTransferResult::Note( hr, result.stageRefused, result.stageFirst );
-            }
-        }
-        for ( DWORD s = 0; s < kCaptureStageCount; ++s )
-        {
-            for ( size_t i = 0; i < _countof( kCaptureSamplerStates ); ++i )
-            {
-                if ( ( found.samplerReadOk[s] & ( 1u << i ) ) != 0 )
-                {
-                    const HRESULT hr = pDev9->SetSamplerState(
-                        s, static_cast<D3DSAMPLERSTATETYPE>( kCaptureSamplerStates[i].dwState ),
-                        found.samplerState[s][i] );
-                    SFoundStateTransferResult::Note( hr, result.samplerRefused, result.samplerFirst );
-                }
-            }
-        }
-        for ( DWORD s = 0; s < kCaptureStageCount; ++s )
-        {
-            if ( found.textureReadOk[s] )
-            {
-                const HRESULT hr = pDev9->SetTexture( s, found.texture[s] );
-                SFoundStateTransferResult::Note( hr, result.textureRefused, result.textureFirst );
-            }
-        }
-    }
     found.renderReadOk = 0;
     for ( DWORD s = 0; s < kCaptureStageCount; ++s )
         found.samplerReadOk[s] = 0;
@@ -254,10 +240,89 @@ SFoundStateTransferResult RestoreFoundCaptureState9( IDirect3DDevice9* pDev9, SF
         found.textureReadOk[s] = false;
         ReleaseCom( found.texture[s] );
     }
+}
+
+// Restores entries whose final state is not provably the found value, keeping the snapshot and its texture refs alive.
+SFoundStateTransferResult RestoreFoundCaptureStateDifferences( IDirect3DDevice9* pDev9,
+                                                               const SFoundCaptureState9& found,
+                                                               const DWORD* rawRender, uint32_t rawRenderOk,
+                                                               const DWORD* rawStage, uint32_t rawStageOk,
+                                                               const DWORD* rawSampler, const uint32_t* rawSamplerOk,
+                                                               uint32_t stageMask, uint32_t textureRestoreMask )
+{
+    SFoundStateTransferResult result;
+    if ( pDev9 == nullptr )
+        return result;
+
+    for ( size_t i = 0; i < _countof( kCaptureRenderStates ); ++i )
+    {
+        const uint32_t bit = 1u << i;
+        if ( ( found.renderReadOk & bit ) == 0 )
+            continue;
+        const SStateValue& entry = kCaptureRenderStates[i];
+        const bool rawKnown = rawRender != nullptr && ( rawRenderOk & bit ) != 0;
+        const bool rawSame = rawKnown && rawRender[i] == found.renderState[i];
+        const bool baselineSame = entry.bBaseline && found.renderState[i] == entry.dwValue;
+        if ( rawKnown && rawSame && ( baselineSame || !entry.bBaseline ) )
+            continue;
+        const HRESULT hr = pDev9->SetRenderState( static_cast<D3DRENDERSTATETYPE>( entry.dwState ), found.renderState[i] );
+        SFoundStateTransferResult::Note( hr, result.renderRefused, result.renderFirst );
+    }
+    for ( size_t i = 0; i < _countof( kCaptureStageStates ); ++i )
+    {
+        const uint32_t bit = 1u << i;
+        if ( ( found.stageReadOk & bit ) == 0 )
+            continue;
+        const SStateValue& entry = kCaptureStageStates[i];
+        const bool rawKnown = rawStage != nullptr && ( rawStageOk & bit ) != 0;
+        const bool rawSame = rawKnown && rawStage[i] == found.stageState[i];
+        const bool baselineSame = entry.bBaseline && found.stageState[i] == entry.dwValue;
+        if ( rawKnown && rawSame && ( baselineSame || !entry.bBaseline ) )
+            continue;
+        const HRESULT hr = pDev9->SetTextureStageState(
+            0, static_cast<D3DTEXTURESTAGESTATETYPE>( entry.dwState ), found.stageState[i] );
+        SFoundStateTransferResult::Note( hr, result.stageRefused, result.stageFirst );
+    }
+    for ( DWORD s = 0; s < kCaptureStageCount; ++s )
+    {
+        for ( size_t i = 0; i < _countof( kCaptureSamplerStates ); ++i )
+        {
+            const uint32_t bit = 1u << i;
+            if ( ( found.samplerReadOk[s] & bit ) == 0 )
+                continue;
+            const SStateValue& entry = kCaptureSamplerStates[i];
+            const uint32_t rawOk = rawSamplerOk != nullptr ? rawSamplerOk[s] : 0u;
+            const bool rawKnown = rawSampler != nullptr && ( rawOk & bit ) != 0;
+            const DWORD rawValue = rawKnown ? rawSampler[s * _countof( kCaptureSamplerStates ) + i] : 0;
+            const bool rawSame = rawKnown && rawValue == found.samplerState[s][i];
+            const bool baselineSame = entry.bBaseline && found.samplerState[s][i] == entry.dwValue;
+            if ( rawKnown )
+            {
+                if ( rawSame && ( baselineSame || !entry.bBaseline ) )
+                    continue;
+            }
+            else if ( baselineSame && ( stageMask & ( 1u << s ) ) == 0 )
+            {
+                // The stage is outside the captured range and baseline equals found: the differential restore leaves the slot alone.
+                continue;
+            }
+            const HRESULT hr = pDev9->SetSamplerState(
+                s, static_cast<D3DSAMPLERSTATETYPE>( entry.dwState ), found.samplerState[s][i] );
+            SFoundStateTransferResult::Note( hr, result.samplerRefused, result.samplerFirst );
+        }
+    }
+    for ( DWORD s = 0; s < kCaptureStageCount; ++s )
+    {
+        if ( found.textureReadOk[s] && ( textureRestoreMask & ( 1u << s ) ) != 0 )
+        {
+            const HRESULT hr = pDev9->SetTexture( s, found.texture[s] );
+            SFoundStateTransferResult::Note( hr, result.textureRefused, result.textureFirst );
+        }
+    }
     return result;
 }
 
-SBaselineWriteResult ApplyCleanD3D9CaptureBaseline( IDirect3DDevice9* pDev9 )
+SBaselineWriteResult ApplyCleanD3D9CaptureBaseline( IDirect3DDevice9* pDev9, const SFoundCaptureState9* pFound )
 {
     SBaselineWriteResult result;
     if ( pDev9 == nullptr )
@@ -279,20 +344,45 @@ SBaselineWriteResult ApplyCleanD3D9CaptureBaseline( IDirect3DDevice9* pDev9 )
 
     record( pDev9->SetVertexShader( nullptr ) );
     record( pDev9->SetPixelShader( nullptr ) );
-    for ( const SStateValue& entry : kCaptureStageStates )
+    for ( size_t i = 0; i < _countof( kCaptureStageStates ); ++i )
+    {
+        const SStateValue& entry = kCaptureStageStates[i];
+        if ( pFound != nullptr && ( pFound->stageReadOk & ( 1u << i ) ) != 0 && pFound->stageState[i] == entry.dwValue )
+            continue;
         record( pDev9->SetTextureStageState( 0, static_cast<D3DTEXTURESTAGESTATETYPE>( entry.dwState ), entry.dwValue ) );
+    }
     for ( DWORD s = 0; s < kCaptureStageCount; ++s )
     {
-        record( pDev9->SetTexture( s, nullptr ) );
-        for ( const SStateValue& entry : kCaptureSamplerStates )
+        if ( pFound == nullptr || !pFound->textureReadOk[s] || pFound->texture[s] != nullptr )
+            record( pDev9->SetTexture( s, nullptr ) );
+        for ( size_t i = 0; i < _countof( kCaptureSamplerStates ); ++i )
+        {
+            const SStateValue& entry = kCaptureSamplerStates[i];
+            if ( pFound != nullptr && ( pFound->samplerReadOk[s] & ( 1u << i ) ) != 0
+                 && pFound->samplerState[s][i] == entry.dwValue )
+                continue;
             record( pDev9->SetSamplerState( s, static_cast<D3DSAMPLERSTATETYPE>( entry.dwState ), entry.dwValue ) );
+        }
     }
-    for ( const SStateValue& entry : kCaptureRenderStates )
+    for ( size_t i = 0; i < _countof( kCaptureRenderStates ); ++i )
     {
-        if ( entry.bBaseline )
-            record( pDev9->SetRenderState( static_cast<D3DRENDERSTATETYPE>( entry.dwState ), entry.dwValue ) );
+        const SStateValue& entry = kCaptureRenderStates[i];
+        if ( !entry.bBaseline )
+            continue;
+        if ( pFound != nullptr && ( pFound->renderReadOk & ( 1u << i ) ) != 0 && pFound->renderState[i] == entry.dwValue )
+            continue;
+        record( pDev9->SetRenderState( static_cast<D3DRENDERSTATETYPE>( entry.dwState ), entry.dwValue ) );
     }
     return result;
+}
+
+void CMtaShaderBridge::Impl::InvalidateFoundState()
+{
+    if ( cachedFoundStateValid )
+    {
+        ReleaseFoundCaptureState9( cachedFoundState );
+        cachedFoundStateValid = false;
+    }
 }
 
 ID3D11BlendState* CMtaShaderBridge::Impl::GetBlendState( const BlendStateKey& key )

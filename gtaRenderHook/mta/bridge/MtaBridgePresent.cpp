@@ -2,6 +2,7 @@
 // PVS-Studio Static Code Analyzer for C, C++ and C#: http://www.viva64.com
 #include "stdafx.h"
 #include "MtaBridgeInternal.h"
+#include "../MtaPixelPack.h"
 
 bool CMtaBridge::CanPresentToWindow()
 {
@@ -68,6 +69,7 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::Composite( bool bVSync )
         ReleaseInterface( m_pBackBuffer );
         return EMtaCompositeOutcome::Failed;
     }
+    const MtaCaptureStateGuard captureStateGuard;
 
     // The present below is a windowed Direct3D 9 present, and it waits for the window to take the frame. Returning here
     // keeps that call off a window that cannot take one, and leaves the frame to the caller, which asks this same
@@ -245,28 +247,14 @@ bool CMtaBridge::UploadReadback( bool forceOpaqueAlpha )
 
                 if ( m_bSwizzle )
                 {
-                    for ( unsigned int x = 0; x < m_uiSourceWidth; ++x )
-                    {
-                        const size_t offset = static_cast<size_t>( x ) * 4u;
-                        unsigned int source = 0;
-                        std::memcpy( &source, pSourceRow + offset, sizeof( source ) );
-                        const unsigned int alphaBits = forceOpaqueAlpha ? 0xFF000000u : ( source & 0xFF000000u );
-                        const unsigned int packed = ( source & 0x0000FF00u ) | ( ( source << 16 ) & 0x00FF0000u ) |
-                                                    ( ( source >> 16 ) & 0x000000FFu ) | alphaBits;
-                        std::memcpy( pDestinationRow + offset, &packed, sizeof( packed ) );
-                    }
+                    if ( forceOpaqueAlpha )
+                        MtaPixelPack::SwapRedBlueForceOpaqueRow( pSourceRow, pDestinationRow, m_uiSourceWidth );
+                    else
+                        MtaPixelPack::SwapRedBlueRow( pSourceRow, pDestinationRow, m_uiSourceWidth );
                 }
                 else if ( forceOpaqueAlpha )
                 {
-                    // One 32-bit load, mask and store per pixel: a copy plus a stride of byte stores writes the row twice.
-                    for ( unsigned int x = 0; x < m_uiSourceWidth; ++x )
-                    {
-                        const size_t offset = static_cast<size_t>( x ) * 4u;
-                        unsigned int source = 0;
-                        std::memcpy( &source, pSourceRow + offset, sizeof( source ) );
-                        const unsigned int packed = source | 0xFF000000u;
-                        std::memcpy( pDestinationRow + offset, &packed, sizeof( packed ) );
-                    }
+                    MtaPixelPack::ForceOpaqueAlphaRow( pSourceRow, pDestinationRow, m_uiSourceWidth );
                 }
                 else
                 {

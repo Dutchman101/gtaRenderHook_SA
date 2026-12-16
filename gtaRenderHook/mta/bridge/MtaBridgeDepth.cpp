@@ -2,6 +2,7 @@
 // PVS-Studio Static Code Analyzer for C, C++ and C#: http://www.viva64.com
 #include "stdafx.h"
 #include "MtaBridgeInternal.h"
+#include "../MtaPixelPack.h"
 
 namespace
 {
@@ -470,15 +471,7 @@ bool CMtaBridge::UploadStdZDepthToD3D9Texture()
                 {
                     const unsigned char* sRow = src + static_cast<size_t>( y ) * mapped.RowPitch;
                     unsigned char* dRow = dst + static_cast<size_t>( y ) * locked9.Pitch;
-                    for ( unsigned int x = 0; x < m_uiSourceWidth; ++x )
-                    {
-                        const size_t off = static_cast<size_t>( x ) * 4u;
-                        unsigned int source = 0;
-                        std::memcpy( &source, sRow + off, sizeof( source ) );
-                        const unsigned int packed = ( source & 0x0000FF00u ) | ( ( source << 16 ) & 0x00FF0000u ) |
-                                                    ( ( source >> 16 ) & 0x000000FFu ) | ( source & 0xFF000000u );
-                        std::memcpy( dRow + off, &packed, sizeof( packed ) );
-                    }
+                    MtaPixelPack::SwapRedBlueRow( sRow, dRow, m_uiSourceWidth );
                 }
             }
             ok = true;

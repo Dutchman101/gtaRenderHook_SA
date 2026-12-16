@@ -159,6 +159,19 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
     D3D11_PRIMITIVE_TOPOLOGY boundTopology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
     ID3D11VertexShader* boundVS = nullptr;
     ID3D11PixelShader* boundPS = nullptr;
+    // Resource, sampler and fixed-function state bindings are tracked per slot as well; consecutive draws usually share them.
+    ID3D11ShaderResourceView* boundSrvs[8]{};
+    bool srvSlotBound[8]{};
+    ID3D11SamplerState* boundSams[8]{};
+    bool samSlotBound[8]{};
+    ID3D11BlendState* boundBlend = nullptr;
+    FLOAT boundBlendFactor[4]{};
+    UINT boundSampleMask = 0;
+    ID3D11DepthStencilState* boundDepth = nullptr;
+    UINT boundStencilRef = 0;
+    ID3D11RasterizerState* boundRaster = nullptr;
+    D3D11_RECT boundScissor{};
+    bool boundScissorValid = false;
     for ( const auto& draw : m_pImpl->queuedDraws )
     {
         ++g_bridgeCost.replayedDraws;
@@ -167,20 +180,21 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
             m_pImpl->ReportReplayIssue( ReplayIssueNoShaders, "a queued draw has no translated shader or input layout" );
             continue;
         }
+        const int stageCount = ( draw.stageCount <= 8 ) ? static_cast<int>( draw.stageCount ) : 8;
 
         // Only target 0 is bound for this replay, so a shader built for a multi-target pass has nowhere to put its
         // auxiliary outputs and would overwrite the tonemapped scene with its own fallback colour instead.
         //
-        // A shader with no entry is refused, not passed: the mask is published only where a shader is compiled and stored.
-        auto maskIt = g_psColorMasks.find( draw.dx11PS );
-        if ( maskIt == g_psColorMasks.end() )
+        // The mask travels on the draw record from the compile-time classification; 0xFFFFFFFF means unclassified.
+        const uint32_t colorMask = draw.writesColorMask;
+        if ( colorMask == 0xFFFFFFFFu )
         {
             m_pImpl->ReportReplayIssue( ReplayIssueColorMaskUnclassified,
                                         "a queued draw uses a shader whose colour outputs were never classified" );
             continue;
         }
         // Membership in the admitted set, which holds exactly 1 value; a mask of 0 means the shader declares no colour output.
-        if ( maskIt->second != 1u )
+        if ( colorMask != 1u )
         {
             // One message for both reasons the mask fails: a bit above bit 0 is multi-target, a mask of 0 declares no colour output.
             m_pImpl->ReportReplayIssue( ReplayIssueMultiTarget,
@@ -368,7 +382,7 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
         // read outside the texture, rather than dropping the draw and its geometry with it.
         ID3D11SamplerState* sams[8]{};
         bool samplersReady = true;
-        for ( int s = 0; s < 8; ++s )
+        for ( int s = 0; s < stageCount; ++s )
         {
             sams[s] = m_pImpl->GetSamplerState( draw.samplers[s] );
             if ( sams[s] == nullptr )
@@ -406,13 +420,50 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
         }
 
         ID3D11ShaderResourceView* srvs[8]{};
-        for ( int s = 0; s < 8; ++s )
+        for ( int s = 0; s < stageCount; ++s )
             srvs[s] = draw.usesDepthBuffer[s] ? stdDepthSRV : draw.srvs[s];
-        ctx->PSSetShaderResources( 0, 8, srvs );
-        ctx->PSSetSamplers( 0, 8, sams );
-        // The 8 slots go to the vertex stage too: an empty slot would blacken a translated vertex shader that samples t0.
-        ctx->VSSetShaderResources( 0, 8, srvs );
-        ctx->VSSetSamplers( 0, 8, sams );
+        // Stages 0..stageCount-1 (at most kCaptureStageCount) are considered; a changed range is re-bound as 1 call per stage type.
+        int firstSrv = -1, lastSrv = -1;
+        for ( int s = 0; s < stageCount; ++s )
+        {
+            if ( !srvSlotBound[s] || boundSrvs[s] != srvs[s] )
+            {
+                if ( firstSrv < 0 ) firstSrv = s;
+                lastSrv = s;
+            }
+        }
+        if ( firstSrv >= 0 )
+        {
+            const UINT count = static_cast<UINT>( lastSrv - firstSrv + 1 );
+            ctx->PSSetShaderResources( static_cast<UINT>( firstSrv ), count, &srvs[firstSrv] );
+            ctx->VSSetShaderResources( static_cast<UINT>( firstSrv ), count, &srvs[firstSrv] );
+            for ( int s = firstSrv; s <= lastSrv; ++s )
+            {
+                boundSrvs[s] = srvs[s];
+                srvSlotBound[s] = true;
+            }
+        }
+        // The same slots go to the vertex stage too: an empty slot would blacken a translated vertex shader that samples t0.
+        int firstSam = -1, lastSam = -1;
+        for ( int s = 0; s < stageCount; ++s )
+        {
+            if ( !samSlotBound[s] || boundSams[s] != sams[s] )
+            {
+                if ( firstSam < 0 ) firstSam = s;
+                lastSam = s;
+            }
+        }
+        if ( firstSam >= 0 )
+        {
+            const UINT count = static_cast<UINT>( lastSam - firstSam + 1 );
+            ctx->PSSetSamplers( static_cast<UINT>( firstSam ), count, &sams[firstSam] );
+            ctx->VSSetSamplers( static_cast<UINT>( firstSam ), count, &sams[firstSam] );
+            for ( int s = firstSam; s <= lastSam; ++s )
+            {
+                boundSams[s] = sams[s];
+                samSlotBound[s] = true;
+            }
+        }
 
         // Per-draw bind argument in Direct3D 11, derived from the captured colour in the order the constants use.
         const float drawBlendFactor[4] =
@@ -425,9 +476,26 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
 
         // Both interfaces index 1 bit per sample, so the low byte passes through: a zero mask must stay zero.
         const UINT drawSampleMask = static_cast<UINT>( draw.sampleMask & 0xFF );
-        ctx->OMSetBlendState( blendState, drawBlendFactor, drawSampleMask );
-        ctx->OMSetDepthStencilState( depthState, draw.stencilRef );
-        ctx->RSSetState( rasterState );
+        if ( boundBlend != blendState || boundSampleMask != drawSampleMask ||
+             boundBlendFactor[0] != drawBlendFactor[0] || boundBlendFactor[1] != drawBlendFactor[1] ||
+             boundBlendFactor[2] != drawBlendFactor[2] || boundBlendFactor[3] != drawBlendFactor[3] )
+        {
+            ctx->OMSetBlendState( blendState, drawBlendFactor, drawSampleMask );
+            boundBlend = blendState;
+            std::memcpy( boundBlendFactor, drawBlendFactor, sizeof( boundBlendFactor ) );
+            boundSampleMask = drawSampleMask;
+        }
+        if ( boundDepth != depthState || boundStencilRef != draw.stencilRef )
+        {
+            ctx->OMSetDepthStencilState( depthState, draw.stencilRef );
+            boundDepth = depthState;
+            boundStencilRef = draw.stencilRef;
+        }
+        if ( boundRaster != rasterState )
+        {
+            ctx->RSSetState( rasterState );
+            boundRaster = rasterState;
+        }
         // A scissor rectangle is also a bind argument rather than part of the rasterizer state, and the rectangle the
         // content set is carried over unchanged. No shift is needed because the rectangle is read from the same proxy
         // device and target 0 that the replay writes, and the capture additionally clears the test when that target
@@ -435,7 +503,16 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
         // surface it is about to be replayed onto. A rectangle whose extent could not be established never reaches
         // this bind at all.
         if ( draw.rasterKey.scissorEnable )
-            ctx->RSSetScissorRects( 1, &draw.scissorRect );
+        {
+            const D3D11_RECT& rect = draw.scissorRect;
+            if ( !boundScissorValid || boundScissor.left != rect.left || boundScissor.top != rect.top ||
+                 boundScissor.right != rect.right || boundScissor.bottom != rect.bottom )
+            {
+                ctx->RSSetScissorRects( 1, &draw.scissorRect );
+                boundScissor = rect;
+                boundScissorValid = true;
+            }
+        }
 
         if ( draw.indexed )
             ctx->DrawIndexed( draw.indexCount, draw.startIndex, draw.baseVertex );

@@ -17,6 +17,16 @@
 
 inline CMtaBridge* g_pActiveMtaBridge = nullptr;
 
+// The bridge callbacks and D3D9 passes write device state outside the capture bracket, so the shader bridge's saved
+// caller state is dropped on entry and on every exit path.
+struct MtaCaptureStateGuard
+{
+    MtaCaptureStateGuard() { CMtaShaderBridge::Instance().InvalidateCaptureState(); }
+    ~MtaCaptureStateGuard() { CMtaShaderBridge::Instance().InvalidateCaptureState(); }
+    MtaCaptureStateGuard( const MtaCaptureStateGuard& ) = delete;
+    MtaCaptureStateGuard& operator=( const MtaCaptureStateGuard& ) = delete;
+};
+
 // Pre transformed screen vertex: position in pixels, rhw at one.
 struct SScreenVertex
 {

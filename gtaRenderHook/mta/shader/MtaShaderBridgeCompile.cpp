@@ -36,8 +36,10 @@ uint32_t WritesColorMaskFromReflection( const void* pBytecode, size_t bytecodeSi
 }
 
 bool CMtaShaderBridge::Impl::GetOrCompileVS( IDirect3DVertexShader9* pVS9, EMtaVertexFormat fmt,
-                     ID3D11VertexShader*& outVS, ID3D11InputLayout*& outIL )
+                     ID3D11VertexShader*& outVS, ID3D11InputLayout*& outIL, uint32_t* outSamplerMask )
 {
+    if ( outSamplerMask != nullptr )
+        *outSamplerMask = 0xFFFFu;
     uint64_t key = 0;
     std::vector<unsigned char> bytecode;
     if ( pVS9 != nullptr )
@@ -54,6 +56,8 @@ bool CMtaShaderBridge::Impl::GetOrCompileVS( IDirect3DVertexShader9* pVS9, EMtaV
                 {
                     outVS = cachedIt->second.vs;
                     outIL = cachedIt->second.il;
+                    if ( outVS != nullptr && outIL != nullptr && outSamplerMask != nullptr )
+                        *outSamplerMask = cachedIt->second.samplerMask;
                     return outVS != nullptr && outIL != nullptr;
                 }
                 // Drop transient compile/create failure so a later draw retries readback and compile.
@@ -101,6 +105,8 @@ bool CMtaShaderBridge::Impl::GetOrCompileVS( IDirect3DVertexShader9* pVS9, EMtaV
         {
             outVS = it->second.vs;
             outIL = it->second.il;
+            if ( outVS != nullptr && outIL != nullptr && outSamplerMask != nullptr )
+                *outSamplerMask = it->second.samplerMask;
             return outVS != nullptr && outIL != nullptr;
         }
         ReleaseCom( it->second.vs );
@@ -112,9 +118,11 @@ bool CMtaShaderBridge::Impl::GetOrCompileVS( IDirect3DVertexShader9* pVS9, EMtaV
     // Only the translate is timed, and only while the record is still worth writing, so a call that compiles
     // nothing pays one comparison rather than a clock read on a path taken once per draw.
     const ULONGLONG translateStart = ( frameCounter <= 5 ) ? GetTickCount64() : 0;
+    unsigned parsedSamplerMask = 0u;
     if ( pVS9 == nullptr )
     {
         CMtaShaderBridge::SynthesizeFixedFunctionHLSL( false, static_cast<int>( fmt ), hlsl );
+        parsedSamplerMask = 1u;
     }
     else
     {
@@ -130,7 +138,7 @@ bool CMtaShaderBridge::Impl::GetOrCompileVS( IDirect3DVertexShader9* pVS9, EMtaV
             return false;
         }
         if ( !CMtaShaderBridge::TranslateD3D9AsmToSM4HLSL( static_cast<const char*>( asmBlob->GetBufferPointer() ),
-                                                          false, static_cast<int>( fmt ), hlsl, err ) )
+                                                          false, static_cast<int>( fmt ), hlsl, err, nullptr, &parsedSamplerMask ) )
         {
             try
             {
@@ -243,15 +251,22 @@ bool CMtaShaderBridge::Impl::GetOrCompileVS( IDirect3DVertexShader9* pVS9, EMtaV
         return false;
     }
 
+    entry.samplerMask = parsedSamplerMask & 0xFFFFu;
     vsCache[key] = entry;
     RecordShaderTranslate( "vs", key, translateStart );
     outVS = entry.vs;
     outIL = entry.il;
+    if ( outSamplerMask != nullptr )
+        *outSamplerMask = entry.samplerMask;
     return true;
 }
 
-bool CMtaShaderBridge::Impl::GetOrCompilePS( IDirect3DPixelShader9* pPS9, ID3D11PixelShader*& outPS )
+bool CMtaShaderBridge::Impl::GetOrCompilePS( IDirect3DPixelShader9* pPS9, ID3D11PixelShader*& outPS, uint32_t* outColorMask, uint32_t* outSamplerMask )
 {
+    if ( outColorMask != nullptr )
+        *outColorMask = 0xFFFFFFFFu;
+    if ( outSamplerMask != nullptr )
+        *outSamplerMask = 0xFFu;
     uint64_t key = 0x517CC1B727220A95ULL;
     std::vector<unsigned char> bytecode;
     if ( pPS9 != nullptr )
@@ -265,6 +280,13 @@ bool CMtaShaderBridge::Impl::GetOrCompilePS( IDirect3DPixelShader9* pPS9, ID3D11
                 if ( !cachedIt->second.transient )
                 {
                     outPS = cachedIt->second.ps;
+                    if ( outPS != nullptr )
+                    {
+                        if ( outColorMask != nullptr )
+                            *outColorMask = cachedIt->second.writesColorMask;
+                        if ( outSamplerMask != nullptr )
+                            *outSamplerMask = cachedIt->second.samplerMask;
+                    }
                     return outPS != nullptr;
                 }
                 // Drop transient compile/create failure so a later draw retries bytecode read and compile.
@@ -301,6 +323,13 @@ bool CMtaShaderBridge::Impl::GetOrCompilePS( IDirect3DPixelShader9* pPS9, ID3D11
         if ( !it->second.transient )
         {
             outPS = it->second.ps;
+            if ( outPS != nullptr )
+            {
+                if ( outColorMask != nullptr )
+                    *outColorMask = it->second.writesColorMask;
+                if ( outSamplerMask != nullptr )
+                    *outSamplerMask = it->second.samplerMask;
+            }
             return outPS != nullptr;
         }
         ReleaseCom( it->second.ps );
@@ -308,13 +337,15 @@ bool CMtaShaderBridge::Impl::GetOrCompilePS( IDirect3DPixelShader9* pPS9, ID3D11
     }
 
     std::string hlsl, err;
-    // Assembly-parsed colour mask; fixed-function stays 0 and publication adds target 0.
+    // Assembly-parsed colour mask; fixed-function stays 0 and the stored entry adds target 0.
     unsigned parsedColorMask = 0u;
+    unsigned parsedSamplerMask = 0u;
     // Same gate as the vertex side: the clock read is skipped once the record can no longer be written.
     const ULONGLONG translateStart = ( frameCounter <= 5 ) ? GetTickCount64() : 0;
     if ( pPS9 == nullptr )
     {
         CMtaShaderBridge::SynthesizeFixedFunctionHLSL( true, 0, hlsl );
+        parsedSamplerMask = 1u;
     }
     else
     {
@@ -330,7 +361,7 @@ bool CMtaShaderBridge::Impl::GetOrCompilePS( IDirect3DPixelShader9* pPS9, ID3D11
             return false;
         }
         if ( !CMtaShaderBridge::TranslateD3D9AsmToSM4HLSL( static_cast<const char*>( asmBlob->GetBufferPointer() ),
-                                                          true, 0, hlsl, err, &parsedColorMask ) )
+                                                          true, 0, hlsl, err, &parsedColorMask, &parsedSamplerMask ) )
         {
             try
             {
@@ -387,8 +418,9 @@ bool CMtaShaderBridge::Impl::GetOrCompilePS( IDirect3DPixelShader9* pPS9, ID3D11
         return false;
     }
 
-    // Replica always declares SV_Target0 plus higher parsed bits, so published mask = parse | 1.
+    // Replica always declares SV_Target0 plus higher parsed bits, so the stored mask = parse | 1.
     entry.writesColorMask = parsedColorMask | 1u;
+    entry.samplerMask = parsedSamplerMask & 0xFFFFu;
     // Reflection mismatch means the compiler dropped a target the source fills; UINT32_MAX means unreadable and is skipped.
     const uint32_t reflectedMask = WritesColorMaskFromReflection( dxbc->GetBufferPointer(), dxbc->GetBufferSize() );
     if ( reflectedMask != UINT32_MAX && reflectedMask != entry.writesColorMask )
@@ -408,11 +440,11 @@ bool CMtaShaderBridge::Impl::GetOrCompilePS( IDirect3DPixelShader9* pPS9, ID3D11
         }
     }
     psCache[key] = entry;
-    // Insert-only: an existing key is refused, since a second mask for 1 shader object is how this index loses its meaning.
-    if ( !g_psColorMasks.emplace( entry.ps, entry.writesColorMask ).second )
-        ReportReplayIssue( ReplayIssueColorMaskRepublished,
-                           "a shader object already carried a colour-output mask when this one was published" );
     RecordShaderTranslate( "ps", key, translateStart );
     outPS = entry.ps;
+    if ( outColorMask != nullptr )
+        *outColorMask = entry.writesColorMask;
+    if ( outSamplerMask != nullptr )
+        *outSamplerMask = entry.samplerMask;
     return true;
 }

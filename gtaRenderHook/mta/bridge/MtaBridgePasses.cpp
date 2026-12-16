@@ -2,6 +2,7 @@
 // PVS-Studio Static Code Analyzer for C, C++ and C#: http://www.viva64.com
 #include "stdafx.h"
 #include "MtaBridgeInternal.h"
+#include "../MtaPixelPack.h"
 
 bool CMtaBridge::ReadbackD3D9BackBufferToDX11( IDirect3DSurface9* pBackBuffer9 )
 {
@@ -79,28 +80,9 @@ bool CMtaBridge::ReadbackD3D9BackBufferToDX11( IDirect3DSurface9* pBackBuffer9 )
     {
         unsigned char* dRow = src + static_cast<size_t>( y ) * locked.Pitch;
         if ( bSwapNeeded )
-        {
-            for ( unsigned int x = 0; x < dxDesc.Width; ++x )
-            {
-                const size_t off = static_cast<size_t>( x ) * 4u;
-                unsigned int source = 0;
-                std::memcpy( &source, dRow + off, sizeof( source ) );
-                const unsigned int packed = ( source & 0x0000FF00u ) | ( ( source << 16 ) & 0x00FF0000u ) |
-                                            ( ( source >> 16 ) & 0x000000FFu ) | 0xFF000000u;
-                std::memcpy( dRow + off, &packed, sizeof( packed ) );
-            }
-        }
+            MtaPixelPack::SwapRedBlueForceOpaqueRow( dRow, dRow, dxDesc.Width );
         else
-        {
-            for ( unsigned int x = 0; x < dxDesc.Width; ++x )
-            {
-                const size_t off = static_cast<size_t>( x ) * 4u;
-                unsigned int source = 0;
-                std::memcpy( &source, dRow + off, sizeof( source ) );
-                const unsigned int packed = source | 0xFF000000u;
-                std::memcpy( dRow + off, &packed, sizeof( packed ) );
-            }
-        }
+            MtaPixelPack::ForceOpaqueAlphaRow( dRow, dRow, dxDesc.Width );
     }
     // Uploaded under the lock. Direct3D 11 refuses a write to a bound resource, so the binding is lifted and restored:
     // the state manager caches bindings, so an unbound device stays unbound past the callers re-bind and draws nothing.
@@ -121,6 +103,7 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
     m_bSceneRanThisFrame = false;
     if ( !m_bActive || m_pDevice9 == nullptr || m_pContext == nullptr )
         return;
+    const MtaCaptureStateGuard captureStateGuard;
 
     // Marked here because the bridge's existing markers all sat inside the present path, so a stall in this function
     // charged the frame path for work that had already finished.
@@ -498,6 +481,10 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
         }
     }
 
+    // The depth upload functions above rewrite D3D9 render, sampler and texture state directly; drop any cached caller
+    // snapshot before a later capture can run inside this guarded pass sequence.
+    CMtaShaderBridge::Instance().InvalidateCaptureState();
+
     auto restoreCleanPassDefaults = [this, pBackBuffer9, &fullVp]()
     {
         // Record target, viewport and clean writes; report the 1st failure since each pass starts from this state.
@@ -510,6 +497,9 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
         record( m_pDevice9->SetViewport( &fullVp ) );
         record( ApplyCleanD3D9RenderState9() );
         record( RestoreMainD3D9Transforms() );
+        // The clean pass state rewrites D3D9 render/stage/sampler slots between guarded captures; drop the cached
+        // caller snapshot so the next capture re-reads it instead of serving the pre-pass state.
+        CMtaShaderBridge::Instance().InvalidateCaptureState();
         // Separate flag so a success here cant clear a depth-upload failure still in progress.
         if ( SUCCEEDED( hrFirstRefused ) )
         {

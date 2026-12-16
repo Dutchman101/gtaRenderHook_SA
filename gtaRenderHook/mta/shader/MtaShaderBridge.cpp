@@ -80,12 +80,19 @@ void CMtaShaderBridge::OnD3D9Reset()
     }
 }
 
+void CMtaShaderBridge::InvalidateCaptureState()
+{
+    if ( m_pImpl != nullptr )
+        m_pImpl->InvalidateFoundState();
+}
+
 void CMtaShaderBridge::BeginFrame()
 {
     if ( m_pImpl == nullptr )
         return;
 
     m_pImpl->ClearQueuedDraws();
+    m_pImpl->InvalidateFoundState();
     ++m_pImpl->frameCounter;
     ++g_validationEpoch;
     m_pImpl->itemChainCache.clear();

@@ -45,6 +45,8 @@ public:
     void Shutdown();
     void OnD3D9Reset();
     void BeginFrame();
+    // External code has written the D3D9 device; the next capture re-reads the caller state it saves and restores.
+    void InvalidateCaptureState();
 
     MtaAlphaEntityInfo CaptureCurrentEntity() const;
 
@@ -104,13 +106,15 @@ public:
     void RenderPostTonemapDraws();
 
     // Public static helpers used both at runtime and in standalone translator checks.
-    // outColorMask, when given, receives the assembly parse's colour mask for the published replay.
+    // outColorMask and outSamplerMask, when given, receive the assembly parse's colour mask and sampler mask
+    // (one bit per declared or used sampler stage).
     static bool TranslateD3D9AsmToSM4HLSL( const char*  asmText,
                                             bool         isPixelShader,
                                             int          vertexFormat,
                                             std::string& outHlsl,
                                             std::string& outErr,
-                                            unsigned*    outColorMask = nullptr );
+                                            unsigned*    outColorMask = nullptr,
+                                            unsigned*    outSamplerMask = nullptr );
 
     static bool SynthesizeFixedFunctionHLSL( bool         isPixelShader,
                                              int          vertexFormat,

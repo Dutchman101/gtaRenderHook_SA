@@ -2,6 +2,7 @@
 // it. PVS-Studio Static Code Analyzer for C, C++ and C#: http://www.viva64.com
 #include "stdafx.h"
 #include "MtaShaderBridgeImpl.h"
+#include "../MtaPixelPack.h"
 
 bool CMtaShaderBridge::Impl::MapD3D9TexFormat( D3DFORMAT fmt9, DXGI_FORMAT& fmt11Out, bool& forceOpaqueAlpha, bool& isCompressed, bool& expandLuminance, uint32_t& blockBytes )
 {
@@ -112,7 +113,7 @@ ID3D11ShaderResourceView* CMtaShaderBridge::Impl::MirrorD3D9Texture( IDirect3DBa
     const ULONGLONG mirrorStartMs = GetTickCount64();
 
     // Enforced here, since the frame sweep only knows a frame interval. 1 LRU drop per insert holds the cap; none is in use.
-    if ( texCache.size() >= kMaxMirroredTextures )
+    if ( texCache.size() > kMaxMirroredTextures )
     {
         auto lru = texCache.end();
         auto oldest = texCache.end();
@@ -238,16 +239,19 @@ ID3D11ShaderResourceView* CMtaShaderBridge::Impl::MirrorD3D9Texture( IDirect3DBa
             const unsigned char* uploadPtr = static_cast<const unsigned char*>( locked.pBits );
             UINT uploadPitch = static_cast<UINT>( locked.Pitch );
 
-            if ( forceOpaque && !isCompressed && blockBytes == 4 )
+            // Every branch below reads srcRowBytes per row, so the pitch check runs before any of them.
+            if ( static_cast<UINT>( locked.Pitch ) < srcRowBytes )
+            {
+                uploadPtr = nullptr;
+            }
+            else if ( forceOpaque && !isCompressed && blockBytes == 4 )
             {
                 scratch.resize( static_cast<size_t>( rows ) * rowBytes );
                 for ( UINT y = 0; y < rows; ++y )
                 {
                     const unsigned char* s = uploadPtr + static_cast<size_t>( y ) * locked.Pitch;
                     unsigned char* d = scratch.data() + static_cast<size_t>( y ) * rowBytes;
-                    std::memcpy( d, s, rowBytes );
-                    for ( UINT x = 0; x < desc.Width; ++x )
-                        d[static_cast<size_t>( x ) * 4u + 3] = 0xFF;
+                    MtaPixelPack::ForceOpaqueAlphaRow( s, d, desc.Width );
                 }
                 uploadPtr = scratch.data();
                 uploadPitch = rowBytes;
@@ -272,10 +276,6 @@ ID3D11ShaderResourceView* CMtaShaderBridge::Impl::MirrorD3D9Texture( IDirect3DBa
                 }
                 uploadPtr = scratch.data();
                 uploadPitch = rowBytes;
-            }
-            else if ( static_cast<UINT>( locked.Pitch ) < srcRowBytes )
-            {
-                uploadPtr = nullptr;
             }
 
             if ( uploadPtr != nullptr )

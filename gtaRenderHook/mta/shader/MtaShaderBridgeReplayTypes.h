@@ -126,7 +126,21 @@ struct SFoundStateTransferResult
 };
 
 SFoundStateTransferResult ReadFoundCaptureState9( IDirect3DDevice9* pDev9, SFoundCaptureState9& found );
-SFoundStateTransferResult RestoreFoundCaptureState9( IDirect3DDevice9* pDev9, SFoundCaptureState9& found );
+// Partial re-reads used between captures: render states and bound textures change per draw, so they are refreshed every capture.
+SFoundStateTransferResult ReadFoundCaptureRenderStates9( IDirect3DDevice9* pDev9, SFoundCaptureState9& found );
+SFoundStateTransferResult ReadFoundCaptureTextures9( IDirect3DDevice9* pDev9, SFoundCaptureState9& found );
+void ReleaseFoundCaptureState9( SFoundCaptureState9& found );
+
+// Writes back only entries whose final state is not provably the found value: a captured raw value equal to found
+// skips when the baseline matches found or the state is read-only; an entry whose raw value is absent (failed read
+// or stage outside the captured range) is written back, except a sampler state outside the captured range whose
+// baseline already equals found. stageMask has bit s set for every stage in the captured range.
+SFoundStateTransferResult RestoreFoundCaptureStateDifferences( IDirect3DDevice9* pDev9,
+                                                               const SFoundCaptureState9& found,
+                                                               const DWORD* rawRender, uint32_t rawRenderOk,
+                                                               const DWORD* rawStage, uint32_t rawStageOk,
+                                                               const DWORD* rawSampler, const uint32_t* rawSamplerOk,
+                                                               uint32_t stageMask, uint32_t textureRestoreMask );
 
 // Clean baseline written directly (no D3DSBT_ALL re-upload); only bBaseline rows written, transforms/read-only left alone.
 // Setters still run after refusal, and the refused count is kept with the 1st HRESULT.
@@ -136,7 +150,7 @@ struct SBaselineWriteResult
     uint32_t refused = 0;
 };
 
-SBaselineWriteResult ApplyCleanD3D9CaptureBaseline( IDirect3DDevice9* pDev9 );
+SBaselineWriteResult ApplyCleanD3D9CaptureBaseline( IDirect3DDevice9* pDev9, const SFoundCaptureState9* pFound );
 
 struct CapturedPassDraw
 {
@@ -167,6 +181,11 @@ struct CapturedPassDraw
     ID3D11VertexShader*      dx11VS = nullptr;
     ID3D11InputLayout*       dx11IL = nullptr;
     ID3D11PixelShader*       dx11PS = nullptr;
+    // Copied onto each queued draw from the compile-time classification; 0xFFFFFFFF means the shader was never classified.
+    uint32_t                 writesColorMask = 0xFFFFFFFFu;
+    // Highest stage below kCaptureStageCount named by the translated shaders' sampler masks, plus one; higher mask bits
+    // are ignored, and stages above stageCount are not bound or captured.
+    uint8_t                  stageCount = 8;
 
     ID3D11ShaderResourceView* srvs[8]{};
     bool                      usesDepthBuffer[8]{};
@@ -186,7 +205,7 @@ struct CapturedPassDraw
 };
 
 // A single bit per reason the replay reports a queued draw it could not reproduce. Each reaches the log once per session.
-// All 64 issue bits are assigned; new families need a 2nd mask, and shared bits are noted at their declarations.
+// Bits 0-63 are assigned except bit 20, which stays free; shared bits are noted at their declarations.
 enum EReplayIssue : uint64_t
 {
     ReplayIssueNoShaders = 1u << 0,
@@ -214,27 +233,27 @@ enum EReplayIssue : uint64_t
     ReplayIssueReplayBridgeGone = 1u << 16,
     ReplayIssueReplayDeviceGone = 1u << 17,
     ReplayIssueReplayNoCamera = 1u << 18,
-    // Every reachable shader is classified where it is compiled and stored, so no entry means never classified, not single-target.
+    // Every reachable shader is classified where it is compiled and the mask travels on its draw record; 0xFFFFFFFF
+    // means never classified, not single-target.
     ReplayIssueColorMaskUnclassified = 1u << 19,
-    // Not unclassified: that shader was never classified, this one was classified twice and the index kept the first answer.
-    ReplayIssueColorMaskRepublished = 1u << 20,
+    // Bit 20 is unused after the color-mask publication index was retired.
     // A skinned draw whose bone set is no longer in the frame arena. Never expected, since the queue outlives no frame.
     ReplayIssueSkinBones = 1u << 21,
     // Shared mirror open failures keep the mirror on readback; 2 refusal causes get 2 bits.
     ReplayIssueSharedMirrorOpen = 1u << 22,
     ReplayIssueSharedMirrorLevel = 1u << 23,
-    // Per-draw state read failed; replay still runs with defaults. Also covers vertex-declaration reads (no free bit).
+    // Per-draw state read failed; replay still runs with defaults. Also covers vertex-declaration reads.
     ReplayIssueStateRead = 1u << 24,
     // Capture's baseline write failed after per-device setup, so 1 draw replayed on a partial baseline.
     ReplayIssueCaptureBaselineWrite = 1u << 25,
-    // Read families have separate bits; view/projection share 1 (all 64 used) so the 2 are named but a later failure is silent.
+    // Read families have separate bits; view/projection share 1, so either is named but a later failure is silent.
     ReplayIssueSceneTransformRead = 1u << 26,
     ReplayIssueTextureTransformRead = 1u << 27,
     ReplayIssueSamplerRead = 1u << 28,
     ReplayIssueStageStateRead = 1u << 29,
     ReplayIssueFoundRenderRead = 1u << 30,
     ReplayIssueFoundSamplerRead = 1u << 31,
-    // Reflected replica outputs disagree with the assembly parse, so the published colour mask is wrong.
+    // Reflected replica outputs disagree with the assembly parse, so the stored colour mask is wrong.
     ReplayIssueColorMaskReflectedDisagree = 1ull << 32,
     // Stage-0 probe couldnt read the original binding; capture still uses its token, but the device's own pointer is unknown.
     ReplayIssueStage0ProbeRead = 1ull << 33,
@@ -274,9 +293,9 @@ enum EReplayIssue : uint64_t
 constexpr UINT kPsFloatConstBudgetMax = 224u;
 constexpr UINT kPsFloatConstBudgetMin = 32u;
 
-// Cap on live mirrors: each holds a texture and a system copy, more than the time-based sweep can bound. 1 drops per insert.
+// Cap on live mirrors: an entry can hold a texture, an SRV and optional system/shared copies, more than the time-based sweep can bound. 1 drops per insert.
 constexpr size_t kMaxMirroredTextures = 640u;
-// How long an entry must go unserved before the cap may drop it, so a texture the current frame draws with is never it.
+// Preference: entries unserved longer than this are evicted first; a burst inside this window falls back to the globally oldest entry.
 constexpr unsigned int kMirrorEvictIdleFloorFrames = 4u;
 // Idle window, releases per run and run interval. The window is a duration, so it measures the same at any frame rate.
 constexpr ULONGLONG    kTextureIdleMs        = 3000ull;

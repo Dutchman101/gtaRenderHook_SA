@@ -9,7 +9,8 @@ bool CMtaShaderBridge::TranslateD3D9AsmToSM4HLSL( const char*  asmText,
                                                   int          vertexFormat,
                                                   std::string& outHlsl,
                                                   std::string& outErr,
-                                                  unsigned*    outColorMask )
+                                                  unsigned*    outColorMask,
+                                                  unsigned*    outSamplerMask )
 {
     if ( asmText == nullptr || asmText[0] == '\0' )
     {
@@ -716,5 +717,15 @@ bool CMtaShaderBridge::TranslateD3D9AsmToSM4HLSL( const char*  asmText,
     outHlsl = full.str();
     if ( outColorMask != nullptr )
         *outColorMask = st.writesColorMask;
+    if ( outSamplerMask != nullptr )
+    {
+        unsigned mask = 0u;
+        for ( int s = 0; s < 16; ++s )
+        {
+            if ( st.samplerUsed[s] )
+                mask |= ( 1u << s );
+        }
+        *outSamplerMask = mask;
+    }
     return true;
 }

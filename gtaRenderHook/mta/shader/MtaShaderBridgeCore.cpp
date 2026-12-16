@@ -147,11 +147,13 @@ void CMtaShaderBridge::Impl::ReleaseD3D9OwnedObjects()
     }
     texCache.clear();
     itemChainCache.clear();
+    InvalidateFoundState();
     scissorTargetValid = false;
     scissorTargetFrame = 0;
     // Release unwrapped reference strictly before proxy wrapper so CProxyDirect3DTexture reaches count == 0.
     ReleaseCom( realStage0Token9 );
     ReleaseCom( originalStage0Token9 );
+    ReleaseNormalDeclaration();
     cachedDevice9 = nullptr;
     // Back to the ceiling because the re-awarding caps query can fail, and a failure leaving the floor truncates silently.
     psFloatConstCount9 = kPsFloatConstBudgetMax;
@@ -206,8 +208,6 @@ void CMtaShaderBridge::Impl::ReleaseAll()
     for ( auto& kv : psCache )
         ReleaseCom( kv.second.ps );
     psCache.clear();
-    // Keyed by the shader pointer, so it drops with the shaders: a recompiled shader can take over a released address.
-    g_psColorMasks.clear();
     for ( auto& kv : blendCache ) ReleaseCom( kv.second );
     blendCache.clear();
     for ( auto& kv : depthCache ) ReleaseCom( kv.second );
@@ -367,7 +367,7 @@ bool CMtaShaderBridge::Impl::EnsureD3D9CaptureHelpers( IDirect3DDevice9* pDev9 )
             return false;
         }
 
-        const SBaselineWriteResult baseline = ApplyCleanD3D9CaptureBaseline( pDev9 );
+        const SBaselineWriteResult baseline = ApplyCleanD3D9CaptureBaseline( pDev9, nullptr );
         if ( FAILED( baseline.firstRefused ) )
         {
             // Partial baseline is live, so restore found state before declining; read that result too so a failed restore is named.
