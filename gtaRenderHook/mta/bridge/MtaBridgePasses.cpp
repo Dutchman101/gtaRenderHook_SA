@@ -104,7 +104,8 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
     m_bSceneRanThisFrame = false;
     if ( !m_bActive || m_pDevice9 == nullptr || m_pContext == nullptr )
         return;
-    const MtaPerf::ScopedTimer perfRunPassesTotal( MtaPerf::TimerMetric::RunPassesTotal );
+    const bool perfEnabled = MtaPerf::IsEnabled();
+    const MtaPerf::ScopedTimer perfRunPassesTotal( MtaPerf::TimerMetric::RunPassesTotal, perfEnabled );
     const MtaCaptureStateGuard captureStateGuard( MtaPerf::InvalidationSite::GuardPassSequence );
 
     // Marked here because the bridge's existing markers all sat inside the present path, so a stall in this function
@@ -178,7 +179,7 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
 
     bool bUploadOk = false;
     {
-        const MtaPerf::ScopedTimer perfUpload( MtaPerf::TimerMetric::RunPassesUploadTo9 );
+        const MtaPerf::ScopedTimer perfUpload( MtaPerf::TimerMetric::RunPassesUploadTo9, perfEnabled );
         bUploadOk = UploadBackBufferToTexture9( true );
     }
     if ( !bUploadOk )
@@ -196,6 +197,7 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
     }
 
     // No whole-device block: clean write and depth upload restore their slots; only the 7 blit slots below need save/restore.
+    MtaPerf::ScopedTimer perfStateSave( MtaPerf::TimerMetric::RunPassesStateSave, perfEnabled );
     IDirect3DSurface9* pPrevRT9 = nullptr;
     IDirect3DSurface9* pPrevDSV9 = nullptr;
     IDirect3DSurface9* pActiveDSV9 = nullptr;
@@ -273,6 +275,7 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
     {
         m_bSequenceStateReadFailedReported = false;
     }
+    perfStateSave.End();
     // Report 1 line per streak; clear the flag only when every sequence state write succeeds.
     auto reportSequenceWriteFailure = [this]( HRESULT hrFailed )
     {
@@ -298,7 +301,7 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
     };
     auto restoreSequenceState = [&]( HRESULT& hrOut )
     {
-        const MtaPerf::ScopedTimer perfCleanState( MtaPerf::TimerMetric::RunPassesCleanState );
+        const MtaPerf::ScopedTimer perfCleanState( MtaPerf::TimerMetric::RunPassesCleanState, perfEnabled );
         auto record = [&hrOut]( HRESULT hr )
         {
             if ( FAILED( hr ) && SUCCEEDED( hrOut ) )
@@ -412,7 +415,7 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
     };
     HRESULT hrBlit = E_FAIL;
     {
-        const MtaPerf::ScopedTimer perfSceneBlit( MtaPerf::TimerMetric::RunPassesSceneBlit );
+        const MtaPerf::ScopedTimer perfSceneBlit( MtaPerf::TimerMetric::RunPassesSceneBlit, perfEnabled );
         hrBlit = m_pDevice9->DrawPrimitiveUP( D3DPT_TRIANGLESTRIP, 2, quad, sizeof( SScreenVertex ) );
     }
     recordSequence( m_pDevice9->SetTexture( 0, nullptr ) );
@@ -498,9 +501,9 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
     MtaPerf::NoteInvalidation( MtaPerf::InvalidationSite::ExplicitDepthUpload );
     CMtaShaderBridge::Instance().InvalidateCaptureState();
 
-    auto restoreCleanPassDefaults = [this, pBackBuffer9, &fullVp]()
+    auto restoreCleanPassDefaults = [this, pBackBuffer9, &fullVp, perfEnabled]()
     {
-        const MtaPerf::ScopedTimer perfCleanState( MtaPerf::TimerMetric::RunPassesCleanState );
+        const MtaPerf::ScopedTimer perfCleanState( MtaPerf::TimerMetric::RunPassesCleanState, perfEnabled );
         // Record target, viewport and clean writes; report the 1st failure since each pass starts from this state.
         HRESULT hrFirstRefused = m_pDevice9->SetRenderTarget( 0, pBackBuffer9 );
         auto record = [&hrFirstRefused]( HRESULT hr )
@@ -557,7 +560,7 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
     NoteFlightStage( EFlightStage::InGamePassPreFx );
     if ( fnPreFx != nullptr )
     {
-        const MtaPerf::ScopedTimer perfPreFx( MtaPerf::TimerMetric::RunPassesPreFx );
+        const MtaPerf::ScopedTimer perfPreFx( MtaPerf::TimerMetric::RunPassesPreFx, perfEnabled );
         fnPreFx();
     }
     NoteFlightStage( EFlightStage::InGamePassPreFxReturned );
@@ -581,7 +584,7 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
     NoteFlightStage( EFlightStage::InGamePassPostColorFilter );
     if ( fnPostCF != nullptr )
     {
-        const MtaPerf::ScopedTimer perfPostCF( MtaPerf::TimerMetric::RunPassesPostCf );
+        const MtaPerf::ScopedTimer perfPostCF( MtaPerf::TimerMetric::RunPassesPostCf, perfEnabled );
         fnPostCF();
     }
     NoteFlightStage( EFlightStage::InGamePassPostColorFilterReturned );
@@ -591,12 +594,13 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
     NoteFlightStage( EFlightStage::InGamePassPreHud );
     if ( fnPreHud != nullptr )
     {
-        const MtaPerf::ScopedTimer perfPreHud( MtaPerf::TimerMetric::RunPassesPreHud );
+        const MtaPerf::ScopedTimer perfPreHud( MtaPerf::TimerMetric::RunPassesPreHud, perfEnabled );
         fnPreHud();
     }
     NoteFlightStage( EFlightStage::InGamePassPreHudReturned );
 
     // Always restore after passes; the clean write leaves viewport and other slots to this hand-back.
+    MtaPerf::ScopedTimer perfCleanup( MtaPerf::TimerMetric::RunPassesCleanup, perfEnabled );
     restoreBetweenPasses();
 
     // Best-effort: the callers' surface goes back before EndScene, so no depth change of ours reaches the readback.
@@ -615,6 +619,7 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
     {
         recordSequence( m_pDevice9->SetDepthStencilSurface( pPrevDSV9 ) );
     }
+    perfCleanup.End();
 
     const bool readbackOk = ( SUCCEEDED( hrBlit ) && SUCCEEDED( hrEndScene ) ) ? ReadbackD3D9BackBufferToDX11( pBackBuffer9 ) : false;
     if ( readbackOk )

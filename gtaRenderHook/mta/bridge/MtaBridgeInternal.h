@@ -103,9 +103,10 @@ inline bool IsDeviceUnavailable( HRESULT hr )
     return hr == D3DERR_DEVICELOST || hr == D3DERR_DEVICENOTRESET || hr == D3DERR_DEVICEREMOVED;
 }
 
-inline bool IsReadableMemory( uintptr_t addr, size_t size )
+inline bool IsReadableMemory( uintptr_t addr, size_t size,
+                              MtaPerf::ReadabilitySite site = MtaPerf::ReadabilitySite::Other )
 {
-    MtaPerf::Increment( MtaPerf::CounterMetric::ReadabilityChecks );
+    MtaPerf::NoteReadability( site );
     if ( addr == 0 || size == 0 || addr + size < addr )
         return false;
 

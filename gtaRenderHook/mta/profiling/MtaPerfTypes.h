@@ -18,6 +18,8 @@ namespace MtaPerf
         RunPassesPreHud,
         RunPassesReadback,
         RunPassesCleanState,
+        RunPassesStateSave,
+        RunPassesCleanup,
         CompositeTotal,
         CompositeUpload,
         CompositeDrawAndPresent,
@@ -26,6 +28,11 @@ namespace MtaPerf
         ReplaySetup,
         ReplayLoop,
         ReplayCleanup,
+        ReplayConstantUpload,
+        ReplayGeometryUpload,
+        ReplayBind,
+        ReplayDraw,
+        ReplayStateInvalidation,
         DepthConvertTotal,
         DepthStdZUploadTotal,
         DepthUploadSurfaceTotal,
@@ -37,10 +44,14 @@ namespace MtaPerf
         CaptureVsConstants,
         CapturePsConstants,
         MirrorTotal,
+        MirrorFastHit,
         MirrorDynamicShared,
         MirrorManaged,
+        MirrorManagedHash,
+        MirrorManagedUpload,
         MirrorCreate,
         MirrorDynamicReadback,
+        MirrorUpload,
         ShaderCompile,
         RuntimeResolve,
         Count
@@ -83,6 +94,25 @@ namespace MtaPerf
         ReplayMapBytes,
         ShaderCompileMisses,
         RuntimeResolveCalls,
+        CapturePasses,
+        CaptureLayers,
+        CaptureConstantBytes,
+        CaptureConstantPeakBytes,
+        PassRenderGetCalls,
+        PassStageGetCalls,
+        PassSamplerGetCalls,
+        PassTextureGetCalls,
+        PassTransformGetCalls,
+        ReplayDraws,
+        BaselineShaderSetCalls,
+        BaselineRenderSetCalls,
+        BaselineStageSetCalls,
+        BaselineSamplerSetCalls,
+        BaselineTextureSetCalls,
+        RestoreRenderSetCalls,
+        RestoreStageSetCalls,
+        RestoreSamplerSetCalls,
+        RestoreTextureSetCalls,
         Count
     };
     inline constexpr std::size_t kCounterMetricCount = static_cast<std::size_t>(CounterMetric::Count);
@@ -106,6 +136,9 @@ namespace MtaPerf
         ManagedProbePassed,
         FrameShared,
         DepthShared,
+        FallbackCreate,
+        DepthFormatR32F,
+        DepthUploadDynamic,
         Count
     };
     inline constexpr std::size_t kRouteFlagCount = static_cast<std::size_t>(RouteFlag::Count);
@@ -125,6 +158,19 @@ namespace MtaPerf
         Count
     };
     inline constexpr std::size_t kQueueKindCount = static_cast<std::size_t>(QueueKind::Count);
+
+    enum class CapturePipeline : std::uint8_t
+    {
+        Unknown = 0,
+        Default,
+        Building,
+        BuildingDN,
+        CarFX,
+        Skin,
+        Im3D,
+        Count
+    };
+    inline constexpr std::size_t kCapturePipelineCount = static_cast<std::size_t>(CapturePipeline::Count);
 
     enum class InvalidationSite : std::uint8_t
     {
@@ -148,6 +194,8 @@ namespace MtaPerf
         Mirror = 0,
         CaptureItem,
         EntityContext,
+        ResolveRuntime,
+        Other,
         Count
     };
     inline constexpr std::size_t kReadabilitySiteCount = static_cast<std::size_t>(ReadabilitySite::Count);

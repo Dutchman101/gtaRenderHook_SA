@@ -23,6 +23,7 @@ namespace MtaPerf
         const TimerAccumulator& Timer( TimerMetric metric ) const noexcept;
 
         void SetCaptureStage( std::uint32_t stage ) noexcept;
+        void SetCapturePipeline( CapturePipeline pipeline ) noexcept;
         void NoteCaptureStage() noexcept;
         void NoteQueueStage( QueueKind kind, std::uint32_t stage ) noexcept;
 
@@ -34,6 +35,7 @@ namespace MtaPerf
         std::uint64_t FullSnapshots() const noexcept;
         std::uint64_t RefreshSnapshots() const noexcept;
         const std::array<std::uint64_t, kDeferredStageBuckets>& CapturesByStage() const noexcept;
+        const std::array<std::uint64_t, kCapturePipelineCount>& CapturesByPipeline() const noexcept;
         const std::array<std::uint64_t, kDeferredStageBuckets>& QueueStages( QueueKind kind ) const noexcept;
         const std::array<std::uint64_t, kInvalidationSiteCount>& FullSnapshotsBySite() const noexcept;
         const std::array<std::uint64_t, kInvalidationSiteCount>& InvalidationCounts() const noexcept;
@@ -43,8 +45,10 @@ namespace MtaPerf
         std::array<TimerAccumulator, kTimerMetricCount> timers_{};
         std::array<std::uint64_t, kCounterMetricCount> counters_{};
         std::array<std::uint64_t, kDeferredStageBuckets> capturesByStage_{};
+        std::array<std::uint64_t, kCapturePipelineCount> capturesByPipeline_{};
         std::array<std::array<std::uint64_t, kDeferredStageBuckets>, kQueueKindCount> queueStages_{};
         std::uint32_t currentCaptureStage_ = 0;
+        CapturePipeline currentCapturePipeline_ = CapturePipeline::Unknown;
         std::uint64_t fullSnapshots_ = 0;
         std::uint64_t refreshSnapshots_ = 0;
         std::array<std::uint64_t, kInvalidationSiteCount> fullSnapshotsBySite_{};

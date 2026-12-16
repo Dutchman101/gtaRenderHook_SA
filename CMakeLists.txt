@@ -74,6 +74,7 @@ file(GLOB GTARENDERHOOK_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/gtaRenderHook/mta/bridge/*.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/gtaRenderHook/mta/profiling/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/gtaRenderHook/mta/profiling/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gtaRenderHook/mta/*.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/gtaRenderHook/mta/shader/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/gtaRenderHook/mta/shader/*.h"
 )

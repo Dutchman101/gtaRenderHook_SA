@@ -74,6 +74,7 @@ bool CMtaBridge::CreateDepthUploadTargets()
                                                                  0, D3DRTYPE_TEXTURE, D3DFMT_R32F ) );
     const DXGI_FORMAT rtFmt = useR32F ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
     const D3DFORMAT d3d9Fmt = useR32F ? D3DFMT_R32F : D3DFMT_A8R8G8B8;
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthFormatR32F, useR32F );
 
     if ( m_pDepthConvertPS11 == nullptr || m_DepthUploadFormat9 != d3d9Fmt )
     {
@@ -83,6 +84,7 @@ bool CMtaBridge::CreateDepthUploadTargets()
         m_bDepthUploadDynamic = false;
         m_bDepthShared11 = false;
         MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthShared, false );
+        MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthUploadDynamic, false );
         CComPtr<ID3DBlob> ps11Blob;
         if ( FAILED( D3DCompile( g_szDepthConvertHLSL, std::strlen( g_szDepthConvertHLSL ), "MtaDepthPS11", nullptr, nullptr,
                                  useR32F ? "PS_R32F" : "PS_RGBA8", "ps_4_0", 0, 0, &ps11Blob, nullptr ) ) || !ps11Blob )
@@ -156,6 +158,7 @@ bool CMtaBridge::CreateDepthUploadTargets()
             m_bDepthUploadDynamic = false;
             m_bDepthShared11 = false;
             MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthShared, false );
+            MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthUploadDynamic, false );
         }
     }
 
@@ -248,6 +251,7 @@ bool CMtaBridge::CreateDepthUploadTargets()
             {
                 MtaPerf::IncrementRoute( MtaPerf::RouteCounter::DepthSharedTargetsOpened );
                 m_bDepthUploadDynamic = false;
+                MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthUploadDynamic, false );
                 m_DepthUploadFormat9 = d3d9Fmt;
                 // Drop the staging copy when switching to the shared route so it doesnt stay allocated.
                 ReleaseInterface( m_pDepthStaging11 );
@@ -280,6 +284,7 @@ bool CMtaBridge::CreateDepthUploadTargets()
             }
         }
         m_bDepthUploadDynamic = bDynamic;
+        MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthUploadDynamic, m_bDepthUploadDynamic );
         m_DepthUploadFormat9 = d3d9Fmt;
         // Name the step that stopped the shared route; non-shared targets keep the default wording.
         char routeLine[256];
@@ -320,6 +325,7 @@ bool CMtaBridge::CreateDepthUploadTargets()
             m_bDepthUploadDynamic = false;
             m_bDepthShared11 = false;
             MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthShared, false );
+            MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthUploadDynamic, false );
             return false;
         }
     }
@@ -433,6 +439,7 @@ bool CMtaBridge::UploadStdZDepthToD3D9Texture()
 {
     const MtaPerf::ScopedTimer perfStdZUpload( MtaPerf::TimerMetric::DepthStdZUploadTotal );
     MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthShared, m_bDepthShared11 );
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthUploadDynamic, m_bDepthUploadDynamic );
     if ( m_pContext == nullptr || m_pDepthConvertRT11 == nullptr || m_pDepthUploadTex9 == nullptr )
         return false;
 

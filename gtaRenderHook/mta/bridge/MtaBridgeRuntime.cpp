@@ -10,13 +10,13 @@ namespace
         if ( hMod == nullptr )
             return false;
         const uintptr_t base = reinterpret_cast<uintptr_t>( hMod );
-        if ( !IsReadableMemory( base, sizeof( IMAGE_DOS_HEADER ) ) )
+        if ( !IsReadableMemory( base, sizeof( IMAGE_DOS_HEADER ), MtaPerf::ReadabilitySite::ResolveRuntime ) )
             return false;
         const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>( base );
         if ( dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x4000 )
             return false;
         const uintptr_t ntAddr = base + static_cast<uintptr_t>( dos->e_lfanew );
-        if ( !IsReadableMemory( ntAddr, sizeof( IMAGE_NT_HEADERS32 ) ) )
+        if ( !IsReadableMemory( ntAddr, sizeof( IMAGE_NT_HEADERS32 ), MtaPerf::ReadabilitySite::ResolveRuntime ) )
             return false;
         const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>( ntAddr );
         if ( nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.SizeOfImage == 0 )
@@ -96,7 +96,7 @@ namespace
 
     bool DecodeRelJumpTarget( uintptr_t site, uintptr_t modBase, size_t modSize, uintptr_t& targetOut )
     {
-        if ( !IsReadableMemory( site, 5 ) )
+        if ( !IsReadableMemory( site, 5, MtaPerf::ReadabilitySite::ResolveRuntime ) )
             return false;
         const auto* p = reinterpret_cast<const unsigned char*>( site );
         if ( p[0] != 0xE9 )
@@ -112,7 +112,7 @@ namespace
 
     bool DecodeRelCallTarget( uintptr_t site, uintptr_t modBase, size_t modSize, uintptr_t& targetOut )
     {
-        if ( !IsReadableMemory( site, 5 ) )
+        if ( !IsReadableMemory( site, 5, MtaPerf::ReadabilitySite::ResolveRuntime ) )
             return false;
         const auto* p = reinterpret_cast<const unsigned char*>( site );
         if ( p[0] != 0xE8 )
@@ -181,7 +181,8 @@ static bool FindEffectWrapCallPair( uintptr_t fnAddr, size_t maxBytes, uintptr_t
     outBegin = 0;
     outEnd = 0;
 
-    if ( !IsAddressInSpan( fnAddr, coreBase, coreSize ) || !IsReadableMemory( fnAddr, maxBytes ) )
+    if ( !IsAddressInSpan( fnAddr, coreBase, coreSize ) ||
+         !IsReadableMemory( fnAddr, maxBytes, MtaPerf::ReadabilitySite::ResolveRuntime ) )
         return false;
 
     const auto* code = reinterpret_cast<const unsigned char*>( fnAddr );
@@ -193,7 +194,7 @@ static bool FindEffectWrapCallPair( uintptr_t fnAddr, size_t maxBytes, uintptr_t
         uintptr_t target = 0;
         if ( !DecodeRelCallTarget( fnAddr + i, coreBase, coreSize, target ) || target == outBegin )
             continue;
-        if ( !IsReadableMemory( target, 16 ) )
+        if ( !IsReadableMemory( target, 16, MtaPerf::ReadabilitySite::ResolveRuntime ) )
             continue;
 
         const auto* callee = reinterpret_cast<const unsigned char*>( target );
@@ -231,6 +232,10 @@ bool CMtaBridge::ResolveMtaRuntime()
 {
     const MtaPerf::ScopedTimer perfResolve( MtaPerf::TimerMetric::RuntimeResolve );
     MtaPerf::Increment( MtaPerf::CounterMetric::RuntimeResolveCalls );
+    const auto readResolve = []( uintptr_t address, size_t size ) noexcept -> bool
+    {
+        return IsReadableMemory( address, size, MtaPerf::ReadabilitySite::ResolveRuntime );
+    };
     if ( !IsMtaRuntimePresent() )
     {
         ClearResolvedRuntime();
@@ -281,7 +286,7 @@ bool CMtaBridge::ResolveMtaRuntime()
         uintptr_t entityStub = 0;
         bool bEntityRenderHookPresent = false;
         if ( DecodeRelJumpTarget( GTA_ENTITY_RENDER_HOOK, multiBase, multiSize, entityStub ) &&
-             IsReadableMemory( entityStub, 64 ) )
+             readResolve( entityStub, 64 ) )
         {
             const auto *entityCode = reinterpret_cast<const unsigned char *>( entityStub );
             // Require the non-road stub pair (pushad, push [esp+24h] call), so a foreign jump cant pose as MTA's hook.
@@ -299,10 +304,10 @@ bool CMtaBridge::ResolveMtaRuntime()
     }
 
     // Helper: decode pushad + handler-slot check inside multiplayer_sa naked hook stubs.
-    auto resolveHookHandlerSlot = [multiBase, multiSize]( UINT_PTR gtaAddr ) -> TMtaVoidHandler*
+    auto resolveHookHandlerSlot = [multiBase, multiSize, readResolve]( UINT_PTR gtaAddr ) -> TMtaVoidHandler*
     {
         uintptr_t stub = 0;
-        if ( !DecodeRelJumpTarget( gtaAddr, multiBase, multiSize, stub ) || !IsReadableMemory( stub, 64 ) )
+        if ( !DecodeRelJumpTarget( gtaAddr, multiBase, multiSize, stub ) || !readResolve( stub, 64 ) )
             return nullptr;
         const auto* code = reinterpret_cast<const unsigned char*>( stub );
         for ( size_t i = 0; i + 12 <= 56; ++i )
@@ -314,7 +319,7 @@ bool CMtaBridge::ResolveMtaRuntime()
                 uintptr_t s1 = 0, s2 = 0;
                 std::memcpy( &s1, code + i + 2, sizeof( uint32_t ) );
                 std::memcpy( &s2, code + i + 11, sizeof( uint32_t ) );
-                if ( s1 == s2 && IsAddressInSpan( s1, multiBase, multiSize ) && IsReadableMemory( s1, sizeof( void* ) ) )
+                if ( s1 == s2 && IsAddressInSpan( s1, multiBase, multiSize ) && readResolve( s1, sizeof( void* ) ) )
                     return reinterpret_cast<TMtaVoidHandler*>( s1 );
             }
         }
@@ -324,20 +329,20 @@ bool CMtaBridge::ResolveMtaRuntime()
     if ( m_ppPreRenderSkyHandler == nullptr )
     {
         uintptr_t stub = 0;
-        if ( DecodeRelJumpTarget( GTA_CLOUDS_SKY_HOOK, multiBase, multiSize, stub ) && IsReadableMemory( stub, 16 ) )
+        if ( DecodeRelJumpTarget( GTA_CLOUDS_SKY_HOOK, multiBase, multiSize, stub ) && readResolve( stub, 16 ) )
         {
             const auto* code = reinterpret_cast<const unsigned char*>( stub );
             if ( code[0] == 0x60 )
             {
                 uintptr_t onSky = 0;
-                if ( DecodeRelCallTarget( stub + 1, multiBase, multiSize, onSky ) && IsReadableMemory( onSky, 12 ) )
+                if ( DecodeRelCallTarget( stub + 1, multiBase, multiSize, onSky ) && readResolve( onSky, 12 ) )
                 {
                     const auto* fn = reinterpret_cast<const unsigned char*>( onSky );
                     if ( fn[0] == 0xA1 )
                     {
                         uint32_t slot = 0;
                         std::memcpy( &slot, fn + 1, sizeof( slot ) );
-                        if ( IsAddressInSpan( slot, multiBase, multiSize ) && IsReadableMemory( slot, sizeof( void* ) ) )
+                        if ( IsAddressInSpan( slot, multiBase, multiSize ) && readResolve( slot, sizeof( void* ) ) )
                             m_ppPreRenderSkyHandler = reinterpret_cast<TMtaVoidHandler*>( static_cast<uintptr_t>( slot ) );
                     }
                 }
@@ -355,7 +360,7 @@ bool CMtaBridge::ResolveMtaRuntime()
     if ( m_pfnEntityRenderPre == nullptr || m_pfnEntityRenderPost == nullptr )
     {
         uintptr_t stub = 0;
-        if ( DecodeRelJumpTarget( GTA_RENDER_NONROAD_HOOK, multiBase, multiSize, stub ) && IsReadableMemory( stub, 80 ) )
+        if ( DecodeRelJumpTarget( GTA_RENDER_NONROAD_HOOK, multiBase, multiSize, stub ) && readResolve( stub, 80 ) )
         {
             const auto* code = reinterpret_cast<const unsigned char*>( stub );
             // Both entries are resolved before either is stored, because order in the stub is the only thing that tells
@@ -399,11 +404,11 @@ bool CMtaBridge::ResolveMtaRuntime()
 
     // Resolve internal core DrawIndexedPrimitive shader helpers from device9 vtable[82].
     // Supports both direct 56 53 E8 -> OnDIP and CProxyDirect3DDevice9 -> E8 midFn -> 56 53 E8 -> DrawIndexedPrimitiveShader.
-    if ( m_pfnApplyShaderParams == nullptr && m_pDevice9 != nullptr && IsReadableMemory( reinterpret_cast<uintptr_t>( m_pDevice9 ), sizeof( void* ) ) )
+    if ( m_pfnApplyShaderParams == nullptr && m_pDevice9 != nullptr && readResolve( reinterpret_cast<uintptr_t>( m_pDevice9 ), sizeof( void* ) ) )
     {
-        auto tryResolveFromShaderFn = [this, coreBase, coreSize]( uintptr_t shaderFn ) -> bool
+        auto tryResolveFromShaderFn = [this, coreBase, coreSize, readResolve]( uintptr_t shaderFn ) -> bool
         {
-            if ( !IsAddressInSpan( shaderFn, coreBase, coreSize ) || !IsReadableMemory( shaderFn, 0x380 ) )
+            if ( !IsAddressInSpan( shaderFn, coreBase, coreSize ) || !readResolve( shaderFn, 0x380 ) )
                 return false;
             const auto* dipCode = reinterpret_cast<const unsigned char*>( shaderFn );
             for ( size_t i = 0; i + 22 <= 0x360; ++i )
@@ -417,7 +422,7 @@ bool CMtaBridge::ResolveMtaRuntime()
                          DecodeRelCallTarget( shaderFn + i + 9, coreBase, coreSize, applyCommon ) &&
                          DecodeRelCallTarget( shaderFn + i + 16, coreBase, coreSize, applyMapped ) )
                     {
-                        if ( IsAddressInSpan( applyCommon, coreBase, coreSize ) && IsReadableMemory( applyCommon, 0x48 ) )
+                        if ( IsAddressInSpan( applyCommon, coreBase, coreSize ) && readResolve( applyCommon, 0x48 ) )
                         {
                             const auto* ew = reinterpret_cast<const unsigned char*>( applyCommon );
                             if ( ew[0] == 0x8B && ew[1] == 0x49 && ew[2] == 0x3C && ew[3] == 0xE9 &&
@@ -455,9 +460,9 @@ bool CMtaBridge::ResolveMtaRuntime()
             return false;
         };
 
-        auto scanFunctionForShaderDraw = [coreBase, coreSize, &tryResolveFromShaderFn]( uintptr_t fnAddr, size_t maxBytes ) -> bool
+        auto scanFunctionForShaderDraw = [coreBase, coreSize, &tryResolveFromShaderFn, readResolve]( uintptr_t fnAddr, size_t maxBytes ) -> bool
         {
-            if ( !IsAddressInSpan( fnAddr, coreBase, coreSize ) || !IsReadableMemory( fnAddr, maxBytes ) )
+            if ( !IsAddressInSpan( fnAddr, coreBase, coreSize ) || !readResolve( fnAddr, maxBytes ) )
                 return false;
             const auto* code = reinterpret_cast<const unsigned char*>( fnAddr );
             for ( size_t i = 0; i + 10 <= maxBytes; ++i )
@@ -476,10 +481,10 @@ bool CMtaBridge::ResolveMtaRuntime()
         };
 
         const uintptr_t* devVtbl = *reinterpret_cast<const uintptr_t* const*>( m_pDevice9 );
-        if ( IsReadableMemory( reinterpret_cast<uintptr_t>( devVtbl ), 85 * sizeof( void* ) ) )
+        if ( readResolve( reinterpret_cast<uintptr_t>( devVtbl ), 85 * sizeof( void* ) ) )
         {
             const uintptr_t dipFn = devVtbl[82];
-            if ( IsAddressInSpan( dipFn, coreBase, coreSize ) && IsReadableMemory( dipFn, 0x100 ) )
+            if ( IsAddressInSpan( dipFn, coreBase, coreSize ) && readResolve( dipFn, 0x100 ) )
             {
                 if ( !scanFunctionForShaderDraw( dipFn, 0x100 ) )
                 {
@@ -530,12 +535,12 @@ bool CMtaBridge::ResolveMtaRuntime()
     clientBase = m_clientBase;
     clientSize = m_clientSize;
 
-    auto readHandlerFn = [clientBase, clientSize]( TMtaVoidHandler* ppHandler ) -> uintptr_t
+    auto readHandlerFn = [clientBase, clientSize, readResolve]( TMtaVoidHandler* ppHandler ) -> uintptr_t
     {
-        if ( ppHandler == nullptr || !IsReadableMemory( reinterpret_cast<uintptr_t>( ppHandler ), sizeof( void* ) ) )
+        if ( ppHandler == nullptr || !readResolve( reinterpret_cast<uintptr_t>( ppHandler ), sizeof( void* ) ) )
             return 0;
         const uintptr_t fn = reinterpret_cast<uintptr_t>( *ppHandler );
-        if ( !IsAddressInSpan( fn, clientBase, clientSize ) || !IsReadableMemory( fn, 24 ) )
+        if ( !IsAddressInSpan( fn, clientBase, clientSize ) || !readResolve( fn, 24 ) )
             return 0;
         return fn;
     };
@@ -583,10 +588,10 @@ bool CMtaBridge::ResolveMtaRuntime()
         {
             uint32_t gCoreAddr = 0;
             std::memcpy( &gCoreAddr, stub + 2, sizeof( gCoreAddr ) );
-            if ( IsAddressInSpan( gCoreAddr, clientBase, clientSize ) && IsReadableMemory( gCoreAddr, sizeof( void* ) ) )
+            if ( IsAddressInSpan( gCoreAddr, clientBase, clientSize ) && readResolve( gCoreAddr, sizeof( void* ) ) )
             {
                 void* pCore = *reinterpret_cast<void* const*>( static_cast<uintptr_t>( gCoreAddr ) );
-                if ( IsReadableMemory( reinterpret_cast<uintptr_t>( pCore ), sizeof( void* ) ) )
+                if ( readResolve( reinterpret_cast<uintptr_t>( pCore ), sizeof( void* ) ) )
                 {
                     const uintptr_t* coreVtbl = *reinterpret_cast<const uintptr_t* const*>( pCore );
                     // Each slot below is read out of a foreign vtable and then called, so each is tested for the property
@@ -594,7 +599,7 @@ bool CMtaBridge::ResolveMtaRuntime()
                     // version call is the one slot no result of its own can gate, because it produces the value the gate
                     // would use, so the two tests above are what stand in front of it and the remaining four are called
                     // only after it has answered.
-                    if ( IsReadableMemory( reinterpret_cast<uintptr_t>( coreVtbl ), 10 * sizeof( void* ) ) &&
+                    if ( readResolve( reinterpret_cast<uintptr_t>( coreVtbl ), 10 * sizeof( void* ) ) &&
                          IsAddressInSpan( coreVtbl[0], coreBase, coreSize ) && IsExecutableAddress( coreVtbl[0] ) &&
                          IsAddressInSpan( coreVtbl[3], coreBase, coreSize ) && IsExecutableAddress( coreVtbl[3] ) &&
                          IsAddressInSpan( coreVtbl[4], coreBase, coreSize ) && IsExecutableAddress( coreVtbl[4] ) )
@@ -609,30 +614,30 @@ bool CMtaBridge::ResolveMtaRuntime()
                             void* pRim = nullptr;
                             void* pRw = nullptr;
 
-                            if ( pGraphics != nullptr && IsReadableMemory( reinterpret_cast<uintptr_t>( pGraphics ), sizeof( void* ) ) )
+                            if ( pGraphics != nullptr && readResolve( reinterpret_cast<uintptr_t>( pGraphics ), sizeof( void* ) ) )
                             {
                                 const uintptr_t* gfxVtbl = *reinterpret_cast<const uintptr_t* const*>( pGraphics );
-                                if ( IsReadableMemory( reinterpret_cast<uintptr_t>( gfxVtbl ), 42 * sizeof( void* ) ) &&
+                                if ( readResolve( reinterpret_cast<uintptr_t>( gfxVtbl ), 42 * sizeof( void* ) ) &&
                                      IsAddressInSpan( gfxVtbl[39], coreBase, coreSize ) && IsExecutableAddress( gfxVtbl[39] ) )
                                 {
                                     pRim = reinterpret_cast<TGetPtrFn>( gfxVtbl[39] )( pGraphics );
                                 }
                             }
                             if ( pGame != nullptr && GetModuleSpan( hGame, gameBase, gameSize ) &&
-                                 IsReadableMemory( reinterpret_cast<uintptr_t>( pGame ), sizeof( void* ) ) )
+                                 readResolve( reinterpret_cast<uintptr_t>( pGame ), sizeof( void* ) ) )
                             {
                                 const uintptr_t* gameVtbl = *reinterpret_cast<const uintptr_t* const*>( pGame );
-                                if ( IsReadableMemory( reinterpret_cast<uintptr_t>( gameVtbl ), 32 * sizeof( void* ) ) &&
+                                if ( readResolve( reinterpret_cast<uintptr_t>( gameVtbl ), 32 * sizeof( void* ) ) &&
                                      IsAddressInSpan( gameVtbl[28], gameBase, gameSize ) && IsExecutableAddress( gameVtbl[28] ) )
                                 {
                                     pRw = reinterpret_cast<TGetPtrFn>( gameVtbl[28] )( pGame );
                                 }
                             }
 
-                            if ( pRim != nullptr && IsReadableMemory( reinterpret_cast<uintptr_t>( pRim ), sizeof( void* ) ) )
+                            if ( pRim != nullptr && readResolve( reinterpret_cast<uintptr_t>( pRim ), sizeof( void* ) ) )
                             {
                                 const uintptr_t* rimVtbl = *reinterpret_cast<const uintptr_t* const*>( pRim );
-                                if ( IsReadableMemory( reinterpret_cast<uintptr_t>( rimVtbl ), 32 * sizeof( void* ) ) &&
+                                if ( readResolve( reinterpret_cast<uintptr_t>( rimVtbl ), 32 * sizeof( void* ) ) &&
                                      IsAddressInSpan( rimVtbl[16], coreBase, coreSize ) && IsExecutableAddress( rimVtbl[16] ) )
                                 {
                                     m_pCore = pCore;

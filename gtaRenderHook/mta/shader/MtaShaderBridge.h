@@ -4,6 +4,7 @@
 
 #include <string>
 #include <vector>
+#include "../profiling/MtaPerfTypes.h"
 
 struct ID3D11Device;
 struct ID3D11DeviceContext;
@@ -89,7 +90,8 @@ public:
                                RwRGBA                         diffuseColor,
                                const void*                    pSkinBoneMatrices64x4x3,
                                bool*                          pOutHasBaseOverride,
-                               const RwV3d*                   pSamplePos = nullptr );
+                               const RwV3d*                   pSamplePos = nullptr,
+                               MtaPerf::CapturePipeline       pipeline = MtaPerf::CapturePipeline::Unknown );
 
     // Captures D3D9 shader passes for an immediate-mode 3D batch and queues Post-Tonemap replay.
     bool QueueIm3DDraw( RwRaster*                      pOriginalRaster,
@@ -100,7 +102,8 @@ public:
                         UINT                           indexCount,
                         D3D11_PRIMITIVE_TOPOLOGY       topology,
                         const RwMatrix*                pWorldMatrix,
-                        bool*                          pOutHasBaseOverride );
+                        bool*                          pOutHasBaseOverride,
+                        MtaPerf::CapturePipeline       pipeline = MtaPerf::CapturePipeline::Unknown );
 
     // Replays all queued world/vehicle/ped/object MTA shader passes onto the bound RT + Reversed-Z depth.
     void RenderPostTonemapDraws();

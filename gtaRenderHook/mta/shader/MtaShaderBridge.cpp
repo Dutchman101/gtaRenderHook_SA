@@ -222,7 +222,8 @@ MtaAlphaEntityInfo CMtaShaderBridge::CaptureCurrentEntity() const
         return info;
     void* pRW = bridge->GetRenderWare();
     // Only the fields this call reads are proved, shared by every mesh. The method table isnt part of it - this never calls through it.
-    if ( !IsObjectSpanReadable( pRW, kRwOffTypeMask + sizeof( int ), g_validationEpoch ) )
+    if ( !IsObjectSpanReadable( pRW, kRwOffTypeMask + sizeof( int ), g_validationEpoch,
+                                MtaPerf::ReadabilitySite::EntityContext ) )
         return info;
 
     const uintptr_t base = reinterpret_cast<uintptr_t>( pRW );
@@ -244,7 +245,7 @@ CMtaShaderBridge::ScopedEntityContext::ScopedEntityContext( const MtaAlphaEntity
     // marked itself active after reading only the vtable pointer would claim a previous context it had never read, and
     // the destructor would then write that unread context back over the real one.
     const uintptr_t* rwVtbl = ReadMethodTable( pRW, kRwOffTypeMask + sizeof( int ), kRwSlotSetClientEntity,
-                                               g_validationEpoch );
+                                               g_validationEpoch, MtaPerf::ReadabilitySite::EntityContext );
     if ( rwVtbl == nullptr )
         return;
 
@@ -273,8 +274,8 @@ CMtaShaderBridge::ScopedEntityContext::~ScopedEntityContext()
         return;
     }
     // Proved again rather than from the frame cache: this is the last point where an object that went away can be noticed.
-    MtaPerf::NoteReadabilitySite( MtaPerf::ReadabilitySite::EntityContext );
-    if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pRW ), sizeof( void* ) ) )
+    if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pRW ), sizeof( void* ),
+                         MtaPerf::ReadabilitySite::EntityContext ) )
     {
         // The capture could reach this object and the restore cannot, so the replayed draw's entity stays installed
         // for whatever runs next. That is a content-visible outcome and is reported rather than left to be discovered.
@@ -286,8 +287,8 @@ CMtaShaderBridge::ScopedEntityContext::~ScopedEntityContext()
     }
 
     const uintptr_t* rwVtbl = *reinterpret_cast<const uintptr_t* const*>( pRW );
-    MtaPerf::NoteReadabilitySite( MtaPerf::ReadabilitySite::EntityContext );
-    if ( !IsReadableMem( reinterpret_cast<uintptr_t>( rwVtbl ), ( kRwSlotSetClientEntity + 1 ) * sizeof( void* ) ) )
+    if ( !IsReadableMem( reinterpret_cast<uintptr_t>( rwVtbl ), ( kRwSlotSetClientEntity + 1 ) * sizeof( void* ),
+                         MtaPerf::ReadabilitySite::EntityContext ) )
     {
         if ( CMtaShaderBridge::Instance().m_pImpl != nullptr )
             CMtaShaderBridge::Instance().m_pImpl->ReportReplayIssue(
@@ -338,7 +339,8 @@ bool CMtaShaderBridge::QueueIndexedMeshDraw( RwRaster*                      pOri
                                              RwRGBA                         diffuseColor,
                                              const void*                    pSkinBoneMatrices64x4x3,
                                              bool*                          pOutHasBaseOverride,
-                                             const RwV3d*                   pSamplePos )
+                                             const RwV3d*                   pSamplePos,
+                                             MtaPerf::CapturePipeline       pipeline )
 {
     // True means the replay owns this draw: a base pass was captured, so the native draw would lay the same surface
     // down twice. It is set only by the base branch, so a draw whose layers were captured and whose base was not comes
@@ -353,8 +355,12 @@ bool CMtaShaderBridge::QueueIndexedMeshDraw( RwRaster*                      pOri
     if ( m_pImpl == nullptr )
         return false;
 
-    MtaPerf::NoteQueueStage( MtaPerf::QueueKind::IndexedMesh, m_uiDeferredStage );
-    MtaPerf::SetCaptureStage( m_uiDeferredStage );
+    if ( MtaPerf::IsEnabled() )
+    {
+        MtaPerf::NoteQueueStage( MtaPerf::QueueKind::IndexedMesh, m_uiDeferredStage );
+        MtaPerf::SetCaptureStage( m_uiDeferredStage );
+        MtaPerf::SetCapturePipeline( pipeline );
+    }
 
     CapturedPassDraw baseGeo{};
     baseGeo.vertexFormat = vertexFormat;
@@ -391,9 +397,9 @@ bool CMtaShaderBridge::QueueIndexedMeshDraw( RwRaster*                      pOri
 
     if ( pLayers->pLayerBegin != nullptr && pLayers->pLayerEnd > pLayers->pLayerBegin )
     {
-        MtaPerf::NoteReadabilitySite( MtaPerf::ReadabilitySite::CaptureItem );
         if ( IsReadableMem( reinterpret_cast<uintptr_t>( pLayers->pLayerBegin ),
-                            static_cast<size_t>( pLayers->pLayerEnd - pLayers->pLayerBegin ) * sizeof( void* ) ) )
+                            static_cast<size_t>( pLayers->pLayerEnd - pLayers->pLayerBegin ) * sizeof( void* ),
+                            MtaPerf::ReadabilitySite::CaptureItem ) )
         {
             for ( void* const* it = pLayers->pLayerBegin; it < pLayers->pLayerEnd; ++it )
             {
@@ -417,7 +423,8 @@ bool CMtaShaderBridge::QueueIm3DDraw( RwRaster*                      pOriginalRa
                                       UINT                           indexCount,
                                       D3D11_PRIMITIVE_TOPOLOGY       topology,
                                       const RwMatrix*                pWorldMatrix,
-                                      bool*                          pOutHasBaseOverride )
+                                      bool*                          pOutHasBaseOverride,
+                                      MtaPerf::CapturePipeline       pipeline )
 {
     // Same meaning as the indexed path: true when a base pass was captured, which is what makes the replay own the
     // draw. Layers captured without a base leave it false and the native draw still runs under them.
@@ -431,8 +438,12 @@ bool CMtaShaderBridge::QueueIm3DDraw( RwRaster*                      pOriginalRa
     if ( m_pImpl == nullptr )
         return false;
 
-    MtaPerf::NoteQueueStage( MtaPerf::QueueKind::Immediate3D, m_uiDeferredStage );
-    MtaPerf::SetCaptureStage( m_uiDeferredStage );
+    if ( MtaPerf::IsEnabled() )
+    {
+        MtaPerf::NoteQueueStage( MtaPerf::QueueKind::Immediate3D, m_uiDeferredStage );
+        MtaPerf::SetCaptureStage( m_uiDeferredStage );
+        MtaPerf::SetCapturePipeline( pipeline );
+    }
 
     CapturedPassDraw baseGeo{};
     baseGeo.vertexFormat = EMtaVertexFormat::Im3D;
@@ -468,9 +479,9 @@ bool CMtaShaderBridge::QueueIm3DDraw( RwRaster*                      pOriginalRa
     }
     if ( pLayers->pLayerBegin != nullptr && pLayers->pLayerEnd > pLayers->pLayerBegin )
     {
-        MtaPerf::NoteReadabilitySite( MtaPerf::ReadabilitySite::CaptureItem );
         if ( IsReadableMem( reinterpret_cast<uintptr_t>( pLayers->pLayerBegin ),
-                            static_cast<size_t>( pLayers->pLayerEnd - pLayers->pLayerBegin ) * sizeof( void* ) ) )
+                            static_cast<size_t>( pLayers->pLayerEnd - pLayers->pLayerBegin ) * sizeof( void* ),
+                            MtaPerf::ReadabilitySite::CaptureItem ) )
         {
             for ( void* const* it = pLayers->pLayerBegin; it < pLayers->pLayerEnd; ++it )
             {

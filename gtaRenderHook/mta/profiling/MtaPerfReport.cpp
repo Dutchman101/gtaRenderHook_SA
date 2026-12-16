@@ -24,6 +24,8 @@ namespace
         { MtaPerf::TimerMetric::RunPassesPreHud, "preHud" },
         { MtaPerf::TimerMetric::RunPassesReadback, "readback" },
         { MtaPerf::TimerMetric::RunPassesCleanState, "cleanState" },
+        { MtaPerf::TimerMetric::RunPassesStateSave, "stateSave" },
+        { MtaPerf::TimerMetric::RunPassesCleanup, "cleanup" },
         { MtaPerf::TimerMetric::CompositeTotal, "composite" },
         { MtaPerf::TimerMetric::CompositeUpload, "compUpload" },
         { MtaPerf::TimerMetric::CompositeDrawAndPresent, "drawPresent" },
@@ -32,6 +34,11 @@ namespace
         { MtaPerf::TimerMetric::ReplaySetup, "replaySetup" },
         { MtaPerf::TimerMetric::ReplayLoop, "replayLoop" },
         { MtaPerf::TimerMetric::ReplayCleanup, "replayCleanup" },
+        { MtaPerf::TimerMetric::ReplayConstantUpload, "replayConstUp" },
+        { MtaPerf::TimerMetric::ReplayGeometryUpload, "replayGeoUp" },
+        { MtaPerf::TimerMetric::ReplayBind, "replayBind" },
+        { MtaPerf::TimerMetric::ReplayDraw, "replayDraw" },
+        { MtaPerf::TimerMetric::ReplayStateInvalidation, "replayInvalidate" },
         { MtaPerf::TimerMetric::DepthConvertTotal, "depthConvert" },
         { MtaPerf::TimerMetric::DepthStdZUploadTotal, "depthStdZ" },
         { MtaPerf::TimerMetric::DepthUploadSurfaceTotal, "depthUpload" },
@@ -43,10 +50,14 @@ namespace
         { MtaPerf::TimerMetric::CaptureVsConstants, "capVsConst" },
         { MtaPerf::TimerMetric::CapturePsConstants, "capPsConst" },
         { MtaPerf::TimerMetric::MirrorTotal, "mirror" },
+        { MtaPerf::TimerMetric::MirrorFastHit, "mirrorHit" },
         { MtaPerf::TimerMetric::MirrorDynamicShared, "mirrorDyn" },
         { MtaPerf::TimerMetric::MirrorManaged, "mirrorMgd" },
+        { MtaPerf::TimerMetric::MirrorManagedHash, "mirrorMgdHash" },
+        { MtaPerf::TimerMetric::MirrorManagedUpload, "mirrorMgdUp" },
         { MtaPerf::TimerMetric::MirrorCreate, "mirrorCreate" },
         { MtaPerf::TimerMetric::MirrorDynamicReadback, "mirrorDynRb" },
+        { MtaPerf::TimerMetric::MirrorUpload, "mirrorUp" },
         { MtaPerf::TimerMetric::ShaderCompile, "compile" },
         { MtaPerf::TimerMetric::RuntimeResolve, "resolve" },
     } };
@@ -134,9 +145,12 @@ namespace
         AppendNumberField( line, "createAttempts", route.Counter( MtaPerf::RouteCounter::CreateDeviceAttempts ) );
         line += " createHr=";
         AppendHex32( line, static_cast<std::uint32_t>( route.DeviceResult( MtaPerf::DeviceResultField::Plain ) ) );
+        AppendBoolField( line, "fallbackCreate", route.Flag( MtaPerf::RouteFlag::FallbackCreate ) );
         AppendBoolField( line, "frameShared", route.Flag( MtaPerf::RouteFlag::FrameShared ) );
         AppendNumberField( line, "frameSharedOpened", route.Counter( MtaPerf::RouteCounter::FrameSharedTargetsOpened ) );
         AppendBoolField( line, "depthShared", route.Flag( MtaPerf::RouteFlag::DepthShared ) );
+        AppendBoolField( line, "depthR32F", route.Flag( MtaPerf::RouteFlag::DepthFormatR32F ) );
+        AppendBoolField( line, "depthDyn", route.Flag( MtaPerf::RouteFlag::DepthUploadDynamic ) );
         AppendNumberField( line, "depthSharedOpened", route.Counter( MtaPerf::RouteCounter::DepthSharedTargetsOpened ) );
         line += " sharedMirror=";
         AppendInteger( line, route.Counter( MtaPerf::RouteCounter::SharedMirrorOpened ) );
@@ -153,11 +167,12 @@ namespace
     std::string BuildTimersLine( const MtaPerf::ProfileSnapshot& snapshot )
     {
         std::string line;
-        line.reserve( 1024 );
-        line += "MTA perf timers (calls:totalUs/maxUs):";
+        line.reserve( 1536 );
+        line += "MTA perf timers (calls:totalUs/maxUs/p50Us/p95Us):";
         for ( const TimerDescriptor& descriptor : kTimerDescriptors )
         {
             const MtaPerf::TimerAccumulator& timer = snapshot.interval.Timer( descriptor.metric );
+            const MtaPerf::TimerPercentiles percentiles = timer.Percentiles();
             line.push_back( ' ' );
             AppendText( line, descriptor.name );
             line.push_back( '=' );
@@ -166,6 +181,10 @@ namespace
             AppendInteger( line, timer.Total().count() );
             line.push_back( '/' );
             AppendInteger( line, timer.Max().count() );
+            line.push_back( '/' );
+            AppendInteger( line, percentiles.p50.count() );
+            line.push_back( '/' );
+            AppendInteger( line, percentiles.p95.count() );
         }
         return line;
     }
@@ -177,7 +196,24 @@ namespace
         line.reserve( 1024 );
         line += "MTA perf capture: captures=";
         AppendInteger( line, interval.Counter( MtaPerf::CounterMetric::Captures ) );
+        AppendNumberField( line, "passes", interval.Counter( MtaPerf::CounterMetric::CapturePasses ) );
+        AppendNumberField( line, "layers", interval.Counter( MtaPerf::CounterMetric::CaptureLayers ) );
+        AppendNumberField( line, "constBytes", interval.Counter( MtaPerf::CounterMetric::CaptureConstantBytes ) );
+        AppendNumberField( line, "constAvg",
+                           interval.Counter( MtaPerf::CounterMetric::CapturePasses ) != 0
+                               ? interval.Counter( MtaPerf::CounterMetric::CaptureConstantBytes ) /
+                                     interval.Counter( MtaPerf::CounterMetric::CapturePasses )
+                               : 0 );
+        AppendNumberField( line, "constPeak", interval.Counter( MtaPerf::CounterMetric::CaptureConstantPeakBytes ) );
         AppendStageFields( line, "capStage", interval.CapturesByStage() );
+        line += " capPipe=";
+        const auto& capturePipelines = interval.CapturesByPipeline();
+        for ( std::size_t i = 0; i < capturePipelines.size(); ++i )
+        {
+            if ( i != 0 )
+                line.push_back( ',' );
+            AppendInteger( line, capturePipelines[i] );
+        }
         AppendStageFields( line, "qIdx", interval.QueueStages( MtaPerf::QueueKind::IndexedMesh ) );
         AppendStageFields( line, "qIm3d", interval.QueueStages( MtaPerf::QueueKind::Immediate3D ) );
         line += " fullSnap=";
@@ -196,9 +232,37 @@ namespace
         AppendInteger( line, interval.Counter( MtaPerf::CounterMetric::FoundStageGetCalls ) );
         line.push_back( '+' );
         AppendInteger( line, interval.Counter( MtaPerf::CounterMetric::FoundSamplerGetCalls ) );
+        line += " passGet=";
+        AppendInteger( line, interval.Counter( MtaPerf::CounterMetric::PassRenderGetCalls ) );
+        line.push_back( '+' );
+        AppendInteger( line, interval.Counter( MtaPerf::CounterMetric::PassStageGetCalls ) );
+        line.push_back( '+' );
+        AppendInteger( line, interval.Counter( MtaPerf::CounterMetric::PassSamplerGetCalls ) );
+        line.push_back( '+' );
+        AppendInteger( line, interval.Counter( MtaPerf::CounterMetric::PassTextureGetCalls ) );
+        line.push_back( '+' );
+        AppendInteger( line, interval.Counter( MtaPerf::CounterMetric::PassTransformGetCalls ) );
         AppendNumberField( line, "baseSet", interval.Counter( MtaPerf::CounterMetric::BaselineSetCalls ) );
+        line += " baseSetFamily=";
+        AppendInteger( line, interval.Counter( MtaPerf::CounterMetric::BaselineShaderSetCalls ) );
+        line.push_back( '+' );
+        AppendInteger( line, interval.Counter( MtaPerf::CounterMetric::BaselineRenderSetCalls ) );
+        line.push_back( '+' );
+        AppendInteger( line, interval.Counter( MtaPerf::CounterMetric::BaselineStageSetCalls ) );
+        line.push_back( '+' );
+        AppendInteger( line, interval.Counter( MtaPerf::CounterMetric::BaselineSamplerSetCalls ) );
+        line.push_back( '+' );
+        AppendInteger( line, interval.Counter( MtaPerf::CounterMetric::BaselineTextureSetCalls ) );
         AppendNumberField( line, "baseSkip", interval.Counter( MtaPerf::CounterMetric::BaselineSkippedSlots ) );
         AppendNumberField( line, "restoreSet", interval.Counter( MtaPerf::CounterMetric::RestoreSetCalls ) );
+        line += " restoreSetFamily=";
+        AppendInteger( line, interval.Counter( MtaPerf::CounterMetric::RestoreRenderSetCalls ) );
+        line.push_back( '+' );
+        AppendInteger( line, interval.Counter( MtaPerf::CounterMetric::RestoreStageSetCalls ) );
+        line.push_back( '+' );
+        AppendInteger( line, interval.Counter( MtaPerf::CounterMetric::RestoreSamplerSetCalls ) );
+        line.push_back( '+' );
+        AppendInteger( line, interval.Counter( MtaPerf::CounterMetric::RestoreTextureSetCalls ) );
         AppendNumberField( line, "restoreSkip", interval.Counter( MtaPerf::CounterMetric::RestoreSkippedSlots ) );
         AppendNumberField( line, "mirrorHit", interval.Counter( MtaPerf::CounterMetric::MirrorFastHits ) );
         AppendNumberField( line, "mirrorDyn", interval.Counter( MtaPerf::CounterMetric::MirrorDynamicSharedCalls ) );
@@ -214,6 +278,10 @@ namespace
                            readability[MtaPerf::ToIndex( MtaPerf::ReadabilitySite::CaptureItem )] );
         AppendNumberField( line, "readEntity",
                            readability[MtaPerf::ToIndex( MtaPerf::ReadabilitySite::EntityContext )] );
+        AppendNumberField( line, "readResolve",
+                           readability[MtaPerf::ToIndex( MtaPerf::ReadabilitySite::ResolveRuntime )] );
+        AppendNumberField( line, "readOther",
+                           readability[MtaPerf::ToIndex( MtaPerf::ReadabilitySite::Other )] );
         AppendNumberField( line, "itemChainMax", interval.Counter( MtaPerf::CounterMetric::ItemChainMaxEntries ) );
         AppendNumberField( line, "itemChainIns", interval.Counter( MtaPerf::CounterMetric::ItemChainInsertions ) );
         AppendNumberField( line, "im3dAlloc", interval.Counter( MtaPerf::CounterMetric::Im3dGeometryAllocs ) );
@@ -229,9 +297,13 @@ namespace
         const MtaPerf::IntervalMetrics& interval = snapshot.interval;
         std::string line;
         line.reserve( 256 );
-        line += "MTA perf replay: replayMaps=";
-        AppendInteger( line, interval.Counter( MtaPerf::CounterMetric::ReplayMapCalls ) );
-        AppendNumberField( line, "replayMapBytes", interval.Counter( MtaPerf::CounterMetric::ReplayMapBytes ) );
+        line += "MTA perf replay: replayDraws=";
+        AppendInteger( line, interval.Counter( MtaPerf::CounterMetric::ReplayDraws ) );
+        AppendNumberField( line, "replayMaps", interval.Counter( MtaPerf::CounterMetric::ReplayMapCalls ) );
+        const std::uint64_t replayDraws = interval.Counter( MtaPerf::CounterMetric::ReplayDraws );
+        const std::uint64_t replayMapBytes = interval.Counter( MtaPerf::CounterMetric::ReplayMapBytes );
+        AppendNumberField( line, "replayMapBytes", replayMapBytes );
+        AppendNumberField( line, "replayMapBytesPerDraw", replayDraws != 0 ? replayMapBytes / replayDraws : 0 );
         AppendNumberField( line, "compileMisses", interval.Counter( MtaPerf::CounterMetric::ShaderCompileMisses ) );
         AppendNumberField( line, "resolveCalls", interval.Counter( MtaPerf::CounterMetric::RuntimeResolveCalls ) );
         return line;

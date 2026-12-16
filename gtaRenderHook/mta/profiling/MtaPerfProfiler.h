@@ -33,6 +33,7 @@ namespace MtaPerf
         void EndTimer( TimerMetric metric, HighResolutionClock::TimePoint start ) noexcept;
 
         void SetCaptureStage( std::uint32_t stage ) noexcept;
+        void SetCapturePipeline( CapturePipeline pipeline ) noexcept;
         void NoteCaptureStage() noexcept;
         void NoteQueueStage( QueueKind kind, std::uint32_t stage ) noexcept;
         void NoteInvalidation( InvalidationSite site ) noexcept;
@@ -93,6 +94,12 @@ namespace MtaPerf
             Profiler::Instance().SetCaptureStage( stage );
     }
 
+    inline void SetCapturePipeline( CapturePipeline pipeline ) noexcept
+    {
+        if ( IsEnabled() )
+            Profiler::Instance().SetCapturePipeline( pipeline );
+    }
+
     inline void NoteCaptureStage() noexcept
     {
         if ( IsEnabled() )
@@ -127,5 +134,14 @@ namespace MtaPerf
     {
         if ( IsEnabled() )
             Profiler::Instance().NoteReadabilitySite( site );
+    }
+
+    inline void NoteReadability( ReadabilitySite site ) noexcept
+    {
+        if ( IsEnabled() )
+        {
+            Profiler::Instance().Increment( CounterMetric::ReadabilityChecks );
+            Profiler::Instance().NoteReadabilitySite( site );
+        }
     }
 }

@@ -82,6 +82,7 @@ bool CMtaBridge::CreateD3D9Device()
         pFactory9Ex != nullptr;
     const bool bFactoryExtended = bQueried && static_cast<IDirect3D9*>( pFactory9Ex ) == m_pD3D9;
     MtaPerf::SetFlag( MtaPerf::RouteFlag::FactoryExtended, bFactoryExtended );
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::FallbackCreate, false );
     if ( !bFactoryExtended )
         ReleaseInterface( pFactory9Ex );
 
@@ -129,6 +130,7 @@ bool CMtaBridge::CreateD3D9Device()
         hr = m_pD3D9->CreateDevice( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, m_hWnd, dwBehaviorFlags, &parameters,
                                     &m_pDevice9 );
         MtaPerf::SetDeviceResult( MtaPerf::DeviceResultField::Plain, static_cast<std::int32_t>( hr ) );
+        MtaPerf::SetFlag( MtaPerf::RouteFlag::FallbackCreate, bFactoryExtended );
     }
     MtaPerf::SetFlag( MtaPerf::RouteFlag::DeviceExtended, bKeptExtendedDevice );
     MtaPerf::SetFlag( MtaPerf::RouteFlag::ManagedProbePassed, bManagedCarried );

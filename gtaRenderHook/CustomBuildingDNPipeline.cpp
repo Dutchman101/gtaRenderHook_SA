@@ -284,7 +284,8 @@ void CCustomBuildingDNPipeline::Render( RwResEntry *repEntry, void *object,
                     ( (CD3D1XIndexBuffer *)entryData->header.indexBuffer )->getBuffer(),
                     CD3D1XEnumParser::ConvertPrimTopology( (RwPrimitiveType)entryData->header.primType ),
                     mesh.numIndex, mesh.startIndex, mesh.minVert,
-                    ltm, mesh.material->color, nullptr, &mtaBaseOverride, pSamplePos );
+                    ltm, mesh.material->color, nullptr, &mtaBaseOverride, pSamplePos,
+                    MtaPerf::CapturePipeline::BuildingDN );
             }
         }
         // Suppressing the native draw is only correct in the forward stage, where it and the post-tonemap replay both
@@ -386,7 +387,8 @@ void CCustomBuildingDNPipeline::RenderAlphaList()
                     ( (CD3D1XIndexBuffer *)mesh.entryptr->header.indexBuffer )->getBuffer(),
                     CD3D1XEnumParser::ConvertPrimTopology( (RwPrimitiveType)mesh.entryptr->header.primType ),
                     curmesh.numIndex, curmesh.startIndex, curmesh.minVert,
-                    mesh.worldMatrix, curmesh.material->color, nullptr, &mtaBaseOverride, pSamplePos );
+                    mesh.worldMatrix, curmesh.material->color, nullptr, &mtaBaseOverride, pSamplePos,
+                    MtaPerf::CapturePipeline::BuildingDN );
             }
         }
         if ( mtaBaseOverride )

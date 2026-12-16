@@ -220,7 +220,8 @@ void CD3D1XDefaultPipeline::Render( RwResEntry * repEntry, void * object, RwUInt
                     ( (CD3D1XIndexBuffer*)entryData->header.indexBuffer )->getBuffer(),
                     CD3D1XEnumParser::ConvertPrimTopology( (RwPrimitiveType)entryData->header.primType ),
                     model->numIndex, model->startIndex, model->minVert,
-                    frameLtm.Get(), material->color, nullptr, &mtaBaseOverride, pSamplePos );
+                    frameLtm.Get(), material->color, nullptr, &mtaBaseOverride, pSamplePos,
+                    MtaPerf::CapturePipeline::Default );
             }
         }
         // Suppressing the native draw is only correct in the forward stage, where it and the post-tonemap replay both

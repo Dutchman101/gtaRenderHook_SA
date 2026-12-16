@@ -158,7 +158,8 @@ void CCustomCarFXPipeline::RenderAlphaList()
                     ( (CD3D1XIndexBuffer *)mesh.entryptr->header.indexBuffer )->getBuffer(),
                     CD3D1XEnumParser::ConvertPrimTopology( (RwPrimitiveType)mesh.entryptr->header.primType ),
                     curmesh.numIndex, curmesh.startIndex, curmesh.minVert,
-                    mesh.worldMatrix, MtaDiffuseFromMaterial( curmesh.material->color ), nullptr, &mtaBaseOverride );
+                    mesh.worldMatrix, MtaDiffuseFromMaterial( curmesh.material->color ), nullptr, &mtaBaseOverride,
+                    nullptr, MtaPerf::CapturePipeline::CarFX );
             }
         }
         if ( mtaBaseOverride )
@@ -313,7 +314,8 @@ void CCustomCarFXPipeline::Render( RwResEntry * repEntry, void * object, RwUInt8
                     ( (CD3D1XIndexBuffer*)entryData->header.indexBuffer )->getBuffer(),
                     CD3D1XEnumParser::ConvertPrimTopology( (RwPrimitiveType)entryData->header.primType ),
                     mesh.numIndex, mesh.startIndex, mesh.minVert,
-                    frameLtm.Get(), MtaDiffuseFromMaterial( mesh.material->color ), nullptr, &mtaBaseOverride );
+                    frameLtm.Get(), MtaDiffuseFromMaterial( mesh.material->color ), nullptr, &mtaBaseOverride,
+                    nullptr, MtaPerf::CapturePipeline::CarFX );
             }
         }
         // Suppressing the native draw is only correct in the forward stage, where it and the post-tonemap replay both

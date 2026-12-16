@@ -169,7 +169,7 @@ RwBool CD3D1XIm3DPipeline::SubmitNode()
                     rwD3D9ImmPool->elements, vertexCount,
                     hasIndices ? im3dPoolStash.indices : nullptr, indexCount,
                     CD3D1XEnumParser::ConvertPrimTopology( im3dPoolStash.primType ),
-                    im3dPoolStash.ltm, &mtaBaseOverride );
+                    im3dPoolStash.ltm, &mtaBaseOverride, MtaPerf::CapturePipeline::Im3D );
             }
         }
 

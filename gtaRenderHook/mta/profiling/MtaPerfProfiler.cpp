@@ -56,6 +56,11 @@ namespace MtaPerf
         interval_.SetCaptureStage( stage );
     }
 
+    void Profiler::SetCapturePipeline( CapturePipeline pipeline ) noexcept
+    {
+        interval_.SetCapturePipeline( pipeline );
+    }
+
     void Profiler::NoteCaptureStage() noexcept
     {
         interval_.NoteCaptureStage();

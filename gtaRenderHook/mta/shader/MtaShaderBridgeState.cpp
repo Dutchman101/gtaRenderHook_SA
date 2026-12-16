@@ -259,6 +259,7 @@ SFoundStateTransferResult RestoreFoundCaptureStateDifferences( IDirect3DDevice9*
     SFoundStateTransferResult result;
     if ( pDev9 == nullptr )
         return result;
+    const bool perfEnabled = MtaPerf::IsEnabled();
 
     for ( size_t i = 0; i < _countof( kCaptureRenderStates ); ++i )
     {
@@ -275,6 +276,8 @@ SFoundStateTransferResult RestoreFoundCaptureStateDifferences( IDirect3DDevice9*
             continue;
         }
         MtaPerf::Increment( MtaPerf::CounterMetric::RestoreSetCalls );
+        if ( perfEnabled )
+            MtaPerf::Increment( MtaPerf::CounterMetric::RestoreRenderSetCalls );
         const HRESULT hr = pDev9->SetRenderState( static_cast<D3DRENDERSTATETYPE>( entry.dwState ), found.renderState[i] );
         SFoundStateTransferResult::Note( hr, result.renderRefused, result.renderFirst );
     }
@@ -293,6 +296,8 @@ SFoundStateTransferResult RestoreFoundCaptureStateDifferences( IDirect3DDevice9*
             continue;
         }
         MtaPerf::Increment( MtaPerf::CounterMetric::RestoreSetCalls );
+        if ( perfEnabled )
+            MtaPerf::Increment( MtaPerf::CounterMetric::RestoreStageSetCalls );
         const HRESULT hr = pDev9->SetTextureStageState(
             0, static_cast<D3DTEXTURESTAGESTATETYPE>( entry.dwState ), found.stageState[i] );
         SFoundStateTransferResult::Note( hr, result.stageRefused, result.stageFirst );
@@ -325,6 +330,8 @@ SFoundStateTransferResult RestoreFoundCaptureStateDifferences( IDirect3DDevice9*
                 continue;
             }
             MtaPerf::Increment( MtaPerf::CounterMetric::RestoreSetCalls );
+            if ( perfEnabled )
+                MtaPerf::Increment( MtaPerf::CounterMetric::RestoreSamplerSetCalls );
             const HRESULT hr = pDev9->SetSamplerState(
                 s, static_cast<D3DSAMPLERSTATETYPE>( entry.dwState ), found.samplerState[s][i] );
             SFoundStateTransferResult::Note( hr, result.samplerRefused, result.samplerFirst );
@@ -335,6 +342,8 @@ SFoundStateTransferResult RestoreFoundCaptureStateDifferences( IDirect3DDevice9*
         if ( found.textureReadOk[s] && ( textureRestoreMask & ( 1u << s ) ) != 0 )
         {
             MtaPerf::Increment( MtaPerf::CounterMetric::RestoreSetCalls );
+            if ( perfEnabled )
+                MtaPerf::Increment( MtaPerf::CounterMetric::RestoreTextureSetCalls );
             const HRESULT hr = pDev9->SetTexture( s, found.texture[s] );
             SFoundStateTransferResult::Note( hr, result.textureRefused, result.textureFirst );
         }
@@ -351,6 +360,7 @@ SBaselineWriteResult ApplyCleanD3D9CaptureBaseline( IDirect3DDevice9* pDev9, con
         result.refused = 1;
         return result;
     }
+    const bool perfEnabled = MtaPerf::IsEnabled();
 
     const auto record = [&result]( HRESULT hr )
     {
@@ -364,7 +374,11 @@ SBaselineWriteResult ApplyCleanD3D9CaptureBaseline( IDirect3DDevice9* pDev9, con
     };
 
     record( pDev9->SetVertexShader( nullptr ) );
+    if ( perfEnabled )
+        MtaPerf::Increment( MtaPerf::CounterMetric::BaselineShaderSetCalls );
     record( pDev9->SetPixelShader( nullptr ) );
+    if ( perfEnabled )
+        MtaPerf::Increment( MtaPerf::CounterMetric::BaselineShaderSetCalls );
     for ( size_t i = 0; i < _countof( kCaptureStageStates ); ++i )
     {
         const SStateValue& entry = kCaptureStageStates[i];
@@ -373,12 +387,18 @@ SBaselineWriteResult ApplyCleanD3D9CaptureBaseline( IDirect3DDevice9* pDev9, con
             MtaPerf::Increment( MtaPerf::CounterMetric::BaselineSkippedSlots );
             continue;
         }
+        if ( perfEnabled )
+            MtaPerf::Increment( MtaPerf::CounterMetric::BaselineStageSetCalls );
         record( pDev9->SetTextureStageState( 0, static_cast<D3DTEXTURESTAGESTATETYPE>( entry.dwState ), entry.dwValue ) );
     }
     for ( DWORD s = 0; s < kCaptureStageCount; ++s )
     {
         if ( pFound == nullptr || !pFound->textureReadOk[s] || pFound->texture[s] != nullptr )
+        {
+            if ( perfEnabled )
+                MtaPerf::Increment( MtaPerf::CounterMetric::BaselineTextureSetCalls );
             record( pDev9->SetTexture( s, nullptr ) );
+        }
         else
             MtaPerf::Increment( MtaPerf::CounterMetric::BaselineSkippedSlots );
         for ( size_t i = 0; i < _countof( kCaptureSamplerStates ); ++i )
@@ -390,6 +410,8 @@ SBaselineWriteResult ApplyCleanD3D9CaptureBaseline( IDirect3DDevice9* pDev9, con
                 MtaPerf::Increment( MtaPerf::CounterMetric::BaselineSkippedSlots );
                 continue;
             }
+            if ( perfEnabled )
+                MtaPerf::Increment( MtaPerf::CounterMetric::BaselineSamplerSetCalls );
             record( pDev9->SetSamplerState( s, static_cast<D3DSAMPLERSTATETYPE>( entry.dwState ), entry.dwValue ) );
         }
     }
@@ -403,6 +425,8 @@ SBaselineWriteResult ApplyCleanD3D9CaptureBaseline( IDirect3DDevice9* pDev9, con
             MtaPerf::Increment( MtaPerf::CounterMetric::BaselineSkippedSlots );
             continue;
         }
+        if ( perfEnabled )
+            MtaPerf::Increment( MtaPerf::CounterMetric::BaselineRenderSetCalls );
         record( pDev9->SetRenderState( static_cast<D3DRENDERSTATETYPE>( entry.dwState ), entry.dwValue ) );
     }
     return result;

@@ -50,10 +50,11 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
     IDirect3DDevice9* pDev9 = bridge->GetD3D9Device();
     if ( pDev9 == nullptr )
         return false;
-    const MtaPerf::ScopedTimer perfCaptureTotal( MtaPerf::TimerMetric::CaptureTotal );
+    const bool perfEnabled = MtaPerf::IsEnabled();
+    const MtaPerf::ScopedTimer perfCaptureTotal( MtaPerf::TimerMetric::CaptureTotal, perfEnabled );
 
-    MtaPerf::NoteReadabilitySite( MtaPerf::ReadabilitySite::CaptureItem );
-    if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pShaderItem ), kShaderItemOffInstance + sizeof( void* ) ) )
+    if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pShaderItem ), kShaderItemOffInstance + sizeof( void* ),
+                         MtaPerf::ReadabilitySite::CaptureItem ) )
         return false;
 
     // A lookup per item per frame instead of 4 kernel queried proofs; the cached entry is what the walk would return.
@@ -64,9 +65,12 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
     auto chainIt = itemChainCache.find( pShaderItem );
     // Released effects leave stale pointers readable, so re-prove all 3 spans here (cached proof lasts 1 frame).
     const bool bChainCached = chainIt != itemChainCache.end() &&
-                              IsObjectSpanReadable( chainIt->second.pShaderInst, kShaderInstOffWrap + sizeof( void* ), g_validationEpoch ) &&
-                              IsObjectSpanReadable( chainIt->second.pEffectWrap, kEffectWrapOffEffect + sizeof( void* ), g_validationEpoch ) &&
-                              IsObjectSpanReadable( chainIt->second.pEffectObj, sizeof( void* ), g_validationEpoch );
+                              IsObjectSpanReadable( chainIt->second.pShaderInst, kShaderInstOffWrap + sizeof( void* ), g_validationEpoch,
+                                                    MtaPerf::ReadabilitySite::CaptureItem ) &&
+                              IsObjectSpanReadable( chainIt->second.pEffectWrap, kEffectWrapOffEffect + sizeof( void* ), g_validationEpoch,
+                                                    MtaPerf::ReadabilitySite::CaptureItem ) &&
+                              IsObjectSpanReadable( chainIt->second.pEffectObj, sizeof( void* ), g_validationEpoch,
+                                                    MtaPerf::ReadabilitySite::CaptureItem );
     if ( bChainCached )
     {
         fMaxDistanceSq = chainIt->second.fMaxDistanceSq;
@@ -81,13 +85,16 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
         fMaxDistanceSq = *reinterpret_cast<const float*>( reinterpret_cast<uintptr_t>( pShaderItem ) + kShaderItemOffMaxDistSq );
 
         pShaderInst = *reinterpret_cast<void* const*>( reinterpret_cast<uintptr_t>( pShaderItem ) + kShaderItemOffInstance );
-        if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pShaderInst ), kShaderInstOffWrap + sizeof( void* ) ) )
+        if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pShaderInst ), kShaderInstOffWrap + sizeof( void* ),
+                             MtaPerf::ReadabilitySite::CaptureItem ) )
             return false;
         pEffectWrap = *reinterpret_cast<void* const*>( reinterpret_cast<uintptr_t>( pShaderInst ) + kShaderInstOffWrap );
-        if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pEffectWrap ), kEffectWrapOffEffect + sizeof( void* ) ) )
+        if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pEffectWrap ), kEffectWrapOffEffect + sizeof( void* ),
+                             MtaPerf::ReadabilitySite::CaptureItem ) )
             return false;
         pEffectObj = *reinterpret_cast<void* const*>( reinterpret_cast<uintptr_t>( pEffectWrap ) + kEffectWrapOffEffect );
-        if ( pEffectObj == nullptr || !IsReadableMem( reinterpret_cast<uintptr_t>( pEffectObj ), sizeof( void* ) ) )
+        if ( pEffectObj == nullptr || !IsReadableMem( reinterpret_cast<uintptr_t>( pEffectObj ), sizeof( void* ),
+                                                      MtaPerf::ReadabilitySite::CaptureItem ) )
             return false;
 
         Impl::SItemChain resolved;
@@ -128,20 +135,30 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
     {
         std::memcpy( &d3dView, mainView, sizeof( d3dView ) );
     }
-    else if ( FAILED( pDev9->GetTransform( D3DTS_VIEW, &d3dView ) ) )
+    else
     {
-        d3dView = identityMatrix;
-        viewReadOk = false;
+        if ( perfEnabled )
+            MtaPerf::Increment( MtaPerf::CounterMetric::PassTransformGetCalls );
+        if ( FAILED( pDev9->GetTransform( D3DTS_VIEW, &d3dView ) ) )
+        {
+            d3dView = identityMatrix;
+            viewReadOk = false;
+        }
     }
     bool projReadOk = true;
     if ( mainRevProj != nullptr )
     {
         std::memcpy( &d3dProj, mainRevProj, sizeof( d3dProj ) );
     }
-    else if ( FAILED( pDev9->GetTransform( D3DTS_PROJECTION, &d3dProj ) ) )
+    else
     {
-        d3dProj = identityMatrix;
-        projReadOk = false;
+        if ( perfEnabled )
+            MtaPerf::Increment( MtaPerf::CounterMetric::PassTransformGetCalls );
+        if ( FAILED( pDev9->GetTransform( D3DTS_PROJECTION, &d3dProj ) ) )
+        {
+            d3dProj = identityMatrix;
+            projReadOk = false;
+        }
     }
     const bool transformReadOk = viewReadOk && projReadOk;
     if ( !transformReadOk )
@@ -220,7 +237,7 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
     // texture references alive.
     bool foundRefreshRefused = false;
     {
-        const MtaPerf::ScopedTimer perfFoundRead( MtaPerf::TimerMetric::CaptureFoundRead );
+        const MtaPerf::ScopedTimer perfFoundRead( MtaPerf::TimerMetric::CaptureFoundRead, perfEnabled );
         if ( !cachedFoundStateValid )
         {
             ReleaseFoundCaptureState9( cachedFoundState );
@@ -275,11 +292,13 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
     const SFoundCaptureState9& found = cachedFoundState;
     ++g_bridgeCost.captures;
     MtaPerf::Increment( MtaPerf::CounterMetric::Captures );
+    if ( isLayer && perfEnabled )
+        MtaPerf::Increment( MtaPerf::CounterMetric::CaptureLayers );
     MtaPerf::NoteCaptureStage();
     ++g_bridgeCost.baselineWrites;
     SBaselineWriteResult baselineWrites;
     {
-        const MtaPerf::ScopedTimer perfBaseline( MtaPerf::TimerMetric::CaptureBaseline );
+        const MtaPerf::ScopedTimer perfBaseline( MtaPerf::TimerMetric::CaptureBaseline, perfEnabled );
         baselineWrites = ApplyCleanD3D9CaptureBaseline( pDev9, &found );
     }
     if ( baselineWrites.refused != 0 )
@@ -324,10 +343,8 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
     bool ambientChanged = false;
     D3DLIGHT9 savedLight{};
     bool lightChanged = false;
-    {
-        const MtaPerf::ScopedTimer perfSceneOverride( MtaPerf::TimerMetric::CaptureSceneOverride );
-        EnsureSceneSunLight( pDev9, sunAdded, savedAmbient, ambientChanged, savedLight, lightChanged );
-    }
+    MtaPerf::ScopedTimer perfSceneOverride( MtaPerf::TimerMetric::CaptureSceneOverride, perfEnabled );
+    EnsureSceneSunLight( pDev9, sunAdded, savedAmbient, ambientChanged, savedLight, lightChanged );
 
     pDev9->SetTransform( D3DTS_WORLD, &d3dWorld );
     if ( viewReadOk )
@@ -370,6 +387,7 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
         pDev9->SetRenderState( D3DRS_ZWRITEENABLE, FALSE );
         pDev9->SetRenderState( D3DRS_ZFUNC, D3DCMP_LESSEQUAL );
     }
+    perfSceneOverride.End();
 
     // Restore declaration, light and ambient before passes and from the bracket below; handed-back flag makes 2nd call a no-op.
     bool sceneOverridesHandedBack = false;
@@ -450,7 +468,7 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
     // Restore found state, then transforms and material separately; refused writes counted apart from write/restore counts.
     auto restoreCaptureBracket = [&]()
     {
-        const MtaPerf::ScopedTimer perfRestore( MtaPerf::TimerMetric::CaptureRestore );
+        const MtaPerf::ScopedTimer perfRestore( MtaPerf::TimerMetric::CaptureRestore, perfEnabled );
         ++g_bridgeCost.baselineRestores;
         restoreSceneOverrides();
         // Layer captures override these render states before the effect begins, and the effect's End hands the device
@@ -658,10 +676,17 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
             MtaPSConstantsCB& psCB = psConstArena[psBase];
             cap.vsConstOffset = static_cast<uint32_t>( vsBase );
             cap.psConstOffset = static_cast<uint32_t>( psBase );
+            const std::uint64_t constantBytes = static_cast<std::uint64_t>( sizeof( MtaVSConstantsCB ) + sizeof( MtaPSConstantsCB ) );
+            if ( perfEnabled )
+            {
+                MtaPerf::Increment( MtaPerf::CounterMetric::CapturePasses );
+                MtaPerf::Add( MtaPerf::CounterMetric::CaptureConstantBytes, constantBytes );
+                MtaPerf::RecordMaximum( MtaPerf::CounterMetric::CaptureConstantPeakBytes, constantBytes );
+            }
 
             // Arena slot is value-initialized, so a refused VS constant read leaves it clear instead of carrying the prior draw.
             {
-                const MtaPerf::ScopedTimer perfVsConst( MtaPerf::TimerMetric::CaptureVsConstants );
+                const MtaPerf::ScopedTimer perfVsConst( MtaPerf::TimerMetric::CaptureVsConstants, perfEnabled );
                 if ( FAILED( pDev9->GetVertexShaderConstantF( 0, &vsCB.vc[0][0], 256 ) ) )
                     ReportReplayIssue( ReplayIssueVSFloatConstantRead,
                                        "the vertex shader float constants could not be read, so the replay runs with them cleared" );
@@ -707,10 +732,12 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
             uint32_t rawStageOk = 0;
             uint32_t rawSamplerOk[kCaptureStageCount]{};
             // probeRS/probeTSS only write out on a miss; a failed read keeps its default and is reported 1 time.
-            auto probeRS = [this, pDev9, memoHit, &rawRender, &rawRenderOk]( D3DRENDERSTATETYPE state, DWORD* out ) -> bool
+            auto probeRS = [this, pDev9, memoHit, &rawRender, &rawRenderOk, perfEnabled]( D3DRENDERSTATETYPE state, DWORD* out ) -> bool
             {
                 if ( memoHit )
                     return false;
+                if ( perfEnabled )
+                    MtaPerf::Increment( MtaPerf::CounterMetric::PassRenderGetCalls );
                 if ( FAILED( pDev9->GetRenderState( state, out ) ) )
                 {
                     ReportReplayIssue( ReplayIssueStateRead, "a state read failed, so its capture carries the default" );
@@ -724,10 +751,12 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
                 }
                 return true;
             };
-            auto probeTSS = [this, pDev9, memoHit, &rawStage, &rawStageOk]( DWORD stage, D3DTEXTURESTAGESTATETYPE type, DWORD* out ) -> bool
+            auto probeTSS = [this, pDev9, memoHit, &rawStage, &rawStageOk, perfEnabled]( DWORD stage, D3DTEXTURESTAGESTATETYPE type, DWORD* out ) -> bool
             {
                 if ( memoHit )
                     return false;
+                if ( perfEnabled )
+                    MtaPerf::Increment( MtaPerf::CounterMetric::PassStageGetCalls );
                 if ( FAILED( pDev9->GetTextureStageState( stage, type, out ) ) )
                 {
                     ReportReplayIssue( ReplayIssueStageStateRead, "a texture-stage read failed, so its capture carries the default" );
@@ -745,9 +774,11 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
                 return true;
             };
             // Per-draw state reads bypass the pass-state memo.
-            auto readEachDraw = [this, pDev9, &rawRender, &rawRenderOk]( D3DRENDERSTATETYPE state, DWORD& out ) -> bool
+            auto readEachDraw = [this, pDev9, &rawRender, &rawRenderOk, perfEnabled]( D3DRENDERSTATETYPE state, DWORD& out ) -> bool
             {
                 DWORD dwScratch = 0;
+                if ( perfEnabled )
+                    MtaPerf::Increment( MtaPerf::CounterMetric::PassRenderGetCalls );
                 if ( FAILED( pDev9->GetRenderState( state, &dwScratch ) ) )
                 {
                     // Failed read keeps the default; report 1 time.
@@ -766,6 +797,8 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
 
             // World, view, projection and texture matrices: the producer sets these per draw, so they bypass the memo.
             D3DMATRIX texMat0 = identityMatrix;
+            if ( perfEnabled )
+                MtaPerf::Increment( MtaPerf::CounterMetric::PassTransformGetCalls );
             if ( FAILED( pDev9->GetTransform( D3DTS_TEXTURE0, &texMat0 ) ) )
             {
                 texMat0 = identityMatrix;
@@ -784,7 +817,7 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
 
             // On read failure, drop budget to the floor even if retry fails; report if the floor also refuses.
             {
-                const MtaPerf::ScopedTimer perfPsConst( MtaPerf::TimerMetric::CapturePsConstants );
+                const MtaPerf::ScopedTimer perfPsConst( MtaPerf::TimerMetric::CapturePsConstants, perfEnabled );
                 const UINT psConstsToRead = (std::min)( psFloatConstCount9, kPsFloatConstBudgetMax );
                 HRESULT hrPsConsts = pDev9->GetPixelShaderConstantF( 0, &psCB.pc[0][0], psConstsToRead );
                 if ( FAILED( hrPsConsts ) )
@@ -865,11 +898,13 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
             // Closing it takes two changes together: a per stage sRGB flag on SamplerStateKey, and an sRGB format
             // variant per mirror entry so the view the stage binds matches the flag. Reading the state alone
             // would change nothing, because a linear format view ignores the sampler flag in D3D11.
-            auto readSampler = [this, pDev9, memoHit, &rawSampler, &rawSamplerOk]( DWORD stage, D3DSAMPLERSTATETYPE type, DWORD& out ) -> bool
+            auto readSampler = [this, pDev9, memoHit, &rawSampler, &rawSamplerOk, perfEnabled]( DWORD stage, D3DSAMPLERSTATETYPE type, DWORD& out ) -> bool
             {
                 if ( memoHit )
                     return false;
                 DWORD dwScratch = 0;
+                if ( perfEnabled )
+                    MtaPerf::Increment( MtaPerf::CounterMetric::PassSamplerGetCalls );
                 if ( FAILED( pDev9->GetSamplerState( stage, type, &dwScratch ) ) )
                 {
                     ReportReplayIssue( ReplayIssueSamplerRead, "a sampler read failed, so its capture carries the default" );
@@ -891,6 +926,8 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
             for ( DWORD s = 0; s < stageCount; ++s )
             {
                 IDirect3DBaseTexture9* pTex9 = nullptr;
+                if ( perfEnabled )
+                    MtaPerf::Increment( MtaPerf::CounterMetric::PassTextureGetCalls );
                 if ( FAILED( pDev9->GetTexture( s, &pTex9 ) ) )
                 {
                     ReleaseCom( pTex9 );
@@ -947,11 +984,13 @@ bool CMtaShaderBridge::Impl::CaptureShaderItemPasses( void* pShaderItem, bool is
             // its destination untouched, so a single shared scratch would hand the next field the value read for
             // the previous one. Every read below goes through this scratch and assigns only on success, so an
             // unreadable field keeps the default its own type initialises it to.
-            auto readState = [this, pDev9, memoHit, &rawRender, &rawRenderOk]( D3DRENDERSTATETYPE state, DWORD& out ) -> bool
+            auto readState = [this, pDev9, memoHit, &rawRender, &rawRenderOk, perfEnabled]( D3DRENDERSTATETYPE state, DWORD& out ) -> bool
             {
                 if ( memoHit )
                     return false;
                 DWORD dwScratch = 0;
+                if ( perfEnabled )
+                    MtaPerf::Increment( MtaPerf::CounterMetric::PassRenderGetCalls );
                 if ( FAILED( pDev9->GetRenderState( state, &dwScratch ) ) )
                 {
                     ReportReplayIssue( ReplayIssueStateRead, "a state read failed, so its capture carries the default" );

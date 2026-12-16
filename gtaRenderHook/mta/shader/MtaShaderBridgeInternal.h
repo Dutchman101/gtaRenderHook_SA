@@ -118,9 +118,10 @@ inline uint64_t HashBytesFNV1a( const void* pData, size_t size, uint64_t seed = 
     return h;
 }
 
-inline bool IsReadableMem( uintptr_t addr, size_t size )
+inline bool IsReadableMem( uintptr_t addr, size_t size,
+                           MtaPerf::ReadabilitySite site = MtaPerf::ReadabilitySite::Other )
 {
-    MtaPerf::Increment( MtaPerf::CounterMetric::ReadabilityChecks );
+    MtaPerf::NoteReadability( site );
     if ( addr == 0 || size == 0 || addr + size < addr )
         return false;
     uintptr_t cur = addr;
@@ -201,7 +202,8 @@ inline SValidatedObject& ClaimValidated( const void* pSubject, unsigned int fram
 }
 
 // Proves only the bytes the caller reads. Span is part of the key: the entity capture reads 3 fields, the shader resolve a pointer.
-inline bool IsObjectSpanReadable( const void* pSubject, size_t spanBytes, unsigned int frame )
+inline bool IsObjectSpanReadable( const void* pSubject, size_t spanBytes, unsigned int frame,
+                                  MtaPerf::ReadabilitySite site = MtaPerf::ReadabilitySite::Other )
 {
     const uintptr_t base = reinterpret_cast<uintptr_t>( pSubject );
     if ( base == 0 )
@@ -214,16 +216,17 @@ inline bool IsObjectSpanReadable( const void* pSubject, size_t spanBytes, unsign
     }
     slot.spanBytes = spanBytes;
     ++g_spanProofsTaken;
-    slot.objectSpan = IsReadableMem( base, spanBytes ) ? SValidatedObject::ESpan::Readable
-                                                       : SValidatedObject::ESpan::Unreadable;
+    slot.objectSpan = IsReadableMem( base, spanBytes, site ) ? SValidatedObject::ESpan::Readable
+                                                             : SValidatedObject::ESpan::Unreadable;
     return slot.objectSpan == SValidatedObject::ESpan::Readable;
 }
 
 // Proves the table entries the shader bridge calls. Kept apart from the object span so a caller reading only fields is never refused.
 inline const uintptr_t* ReadMethodTable( const void* pSubject, size_t objectSpanBytes, size_t uiLastSlot,
-                                  unsigned int frame )
+                                         unsigned int frame,
+                                         MtaPerf::ReadabilitySite site = MtaPerf::ReadabilitySite::Other )
 {
-    if ( !IsObjectSpanReadable( pSubject, objectSpanBytes, frame ) )
+    if ( !IsObjectSpanReadable( pSubject, objectSpanBytes, frame, site ) )
         return nullptr;
     SValidatedObject& slot = ClaimValidated( pSubject, frame );
     const size_t tableSpanBytes = ( uiLastSlot + 1 ) * sizeof( void* );
@@ -236,7 +239,7 @@ inline const uintptr_t* ReadMethodTable( const void* pSubject, size_t objectSpan
     ++g_spanProofsTaken;
     slot.pVtbl = nullptr;
     slot.tableSpanBytes = tableSpanBytes;
-    slot.tableSpan = IsReadableMem( reinterpret_cast<uintptr_t>( vtbl ), tableSpanBytes )
+    slot.tableSpan = IsReadableMem( reinterpret_cast<uintptr_t>( vtbl ), tableSpanBytes, site )
                          ? SValidatedObject::ESpan::Readable
                          : SValidatedObject::ESpan::Unreadable;
     if ( slot.tableSpan == SValidatedObject::ESpan::Readable )

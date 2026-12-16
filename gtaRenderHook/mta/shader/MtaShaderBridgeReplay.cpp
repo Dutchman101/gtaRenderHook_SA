@@ -23,7 +23,8 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
     }
     if ( m_pImpl == nullptr || m_pImpl->queuedDraws.empty() )
         return;
-    const MtaPerf::ScopedTimer perfReplayTotal( MtaPerf::TimerMetric::ReplayTotal );
+    const bool perfEnabled = MtaPerf::IsEnabled();
+    const MtaPerf::ScopedTimer perfReplayTotal( MtaPerf::TimerMetric::ReplayTotal, perfEnabled );
 
     CMtaBridge* bridge = CMtaBridge::GetActiveBridge();
     ID3D11Device* dev = m_pImpl->device;
@@ -56,7 +57,7 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
         return;
     }
 
-    MtaPerf::ScopedTimer perfReplaySetup( MtaPerf::TimerMetric::ReplaySetup );
+    MtaPerf::ScopedTimer perfReplaySetup( MtaPerf::TimerMetric::ReplaySetup, perfEnabled );
     // Ensure readable standard-Z depth SRV is ready once if any queued shader uses DEPTHBUFFER.
     bool needsStdDepthSRV = false;
     for ( const auto& draw : m_pImpl->queuedDraws )
@@ -175,7 +176,7 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
     D3D11_RECT boundScissor{};
     bool boundScissorValid = false;
     perfReplaySetup.End();
-    MtaPerf::ScopedTimer perfReplayLoop( MtaPerf::TimerMetric::ReplayLoop );
+    MtaPerf::ScopedTimer perfReplayLoop( MtaPerf::TimerMetric::ReplayLoop, perfEnabled );
     for ( const auto& draw : m_pImpl->queuedDraws )
     {
         ++g_bridgeCost.replayedDraws;
@@ -222,6 +223,7 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
         const MtaVSConstantsCB& vsConsts = m_pImpl->vsConstArena[draw.vsConstOffset];
         const MtaPSConstantsCB& psConsts = m_pImpl->psConstArena[draw.psConstOffset];
 
+        MtaPerf::ScopedTimer perfConstantUpload( MtaPerf::TimerMetric::ReplayConstantUpload, perfEnabled );
         D3D11_MAPPED_SUBRESOURCE mapRes{};
         MtaPerf::Increment( MtaPerf::CounterMetric::ReplayMapCalls );
         if ( FAILED( ctx->Map( m_pImpl->vsCB11[ringSlot], 0, D3D11_MAP_WRITE_DISCARD, 0, &mapRes ) ) )
@@ -274,8 +276,10 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
             ctx->Unmap( m_pImpl->skinCB11[ringSlot], 0 );
             ctx->VSSetConstantBuffers( 3, 1, &m_pImpl->skinCB11[ringSlot] );
         }
+        perfConstantUpload.End();
 
         // Bind geometry buffers.
+        MtaPerf::ScopedTimer perfGeometryUpload( MtaPerf::TimerMetric::ReplayGeometryUpload, perfEnabled );
         if ( draw.inlineGeometry != nullptr && !draw.inlineGeometry->vertices.empty() )
         {
             if ( m_pImpl->im3dDynVBCap[ringSlot] < draw.vertexCount )
@@ -345,7 +349,9 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
             // Indices come from the caller's buffer, and these pipelines build only 16-bit ones, so a wider buffer misreads.
             ctx->IASetIndexBuffer( draw.ib, DXGI_FORMAT_R16_UINT, 0 );
         }
+        perfGeometryUpload.End();
 
+        MtaPerf::ScopedTimer perfBind( MtaPerf::TimerMetric::ReplayBind, perfEnabled );
         // Resolved before anything is bound so a state that failed to create costs one draw instead of leaving the
         // pipeline half-bound with a default state that does not match reversed-Z.
         // A draw that tests the geometry-pass depth without writing it lands exactly on its own surface here, so it is
@@ -531,13 +537,19 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
             }
         }
 
-        if ( draw.indexed )
-            ctx->DrawIndexed( draw.indexCount, draw.startIndex, draw.baseVertex );
-        else
-            ctx->Draw( draw.vertexCount, 0 );
+        perfBind.End();
+        {
+            const MtaPerf::ScopedTimer perfDraw( MtaPerf::TimerMetric::ReplayDraw, perfEnabled );
+            if ( perfEnabled )
+                MtaPerf::Increment( MtaPerf::CounterMetric::ReplayDraws );
+            if ( draw.indexed )
+                ctx->DrawIndexed( draw.indexCount, draw.startIndex, draw.baseVertex );
+            else
+                ctx->Draw( draw.vertexCount, 0 );
+        }
     }
     perfReplayLoop.End();
-    const MtaPerf::ScopedTimer perfReplayCleanup( MtaPerf::TimerMetric::ReplayCleanup );
+    const MtaPerf::ScopedTimer perfReplayCleanup( MtaPerf::TimerMetric::ReplayCleanup, perfEnabled );
 
     ID3D11ShaderResourceView* nullSrvs[8]{};
     ctx->PSSetShaderResources( 0, 8, nullSrvs );
@@ -627,8 +639,11 @@ void CMtaShaderBridge::RenderPostTonemapDraws()
     // are captured and returned instead. The hull, domain and geometry stages go back because those 3 were taken from a pass.
 
     // Synchronize RenderHook state manager & constant buffer caches after custom replay.
-    if ( g_pStateMgr != nullptr )
-        g_pStateMgr->InvalidateStateCache();
-    CD3D1XShader::InvalidateStateCache();
+    {
+        const MtaPerf::ScopedTimer perfInvalidate( MtaPerf::TimerMetric::ReplayStateInvalidation, perfEnabled );
+        if ( g_pStateMgr != nullptr )
+            g_pStateMgr->InvalidateStateCache();
+        CD3D1XShader::InvalidateStateCache();
+    }
     m_pImpl->ClearQueuedDraws();
 }

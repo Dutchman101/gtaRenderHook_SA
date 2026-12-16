@@ -33,6 +33,11 @@ namespace MtaPerf
             start_.reset();
         }
 
+        void Cancel() noexcept
+        {
+            start_.reset();
+        }
+
     private:
         TimerMetric metric_;
         std::optional<HighResolutionClock::TimePoint> start_;

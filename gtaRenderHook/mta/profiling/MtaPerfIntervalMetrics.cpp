@@ -18,9 +18,11 @@ namespace MtaPerf
         timers_.fill( TimerAccumulator{} );
         counters_.fill( 0 );
         capturesByStage_.fill( 0 );
+        capturesByPipeline_.fill( 0 );
         for ( auto& stages : queueStages_ )
             stages.fill( 0 );
         currentCaptureStage_ = 0;
+        currentCapturePipeline_ = CapturePipeline::Unknown;
         fullSnapshots_ = 0;
         refreshSnapshots_ = 0;
         fullSnapshotsBySite_.fill( 0 );
@@ -76,9 +78,17 @@ namespace MtaPerf
         currentCaptureStage_ = stage;
     }
 
+    void IntervalMetrics::SetCapturePipeline( CapturePipeline pipeline ) noexcept
+    {
+        currentCapturePipeline_ = pipeline;
+    }
+
     void IntervalMetrics::NoteCaptureStage() noexcept
     {
         SaturatingIncrement( capturesByStage_[StageBucket( currentCaptureStage_ )] );
+        const auto pipelineIndex = ToIndex( currentCapturePipeline_ );
+        if ( pipelineIndex < capturesByPipeline_.size() )
+            SaturatingIncrement( capturesByPipeline_[pipelineIndex] );
     }
 
     void IntervalMetrics::NoteQueueStage( QueueKind kind, std::uint32_t stage ) noexcept
@@ -138,6 +148,11 @@ namespace MtaPerf
         static const std::array<std::uint64_t, kDeferredStageBuckets> empty{};
         const auto index = ToIndex( kind );
         return index < queueStages_.size() ? queueStages_[index] : empty;
+    }
+
+    const std::array<std::uint64_t, kCapturePipelineCount>& IntervalMetrics::CapturesByPipeline() const noexcept
+    {
+        return capturesByPipeline_;
     }
 
     const std::array<std::uint64_t, kInvalidationSiteCount>& IntervalMetrics::FullSnapshotsBySite() const noexcept

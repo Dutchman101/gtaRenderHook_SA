@@ -270,6 +270,7 @@ void CMtaBridge::ReleaseTargets()
     m_bDepthUploadDynamic = false;
     m_bDepthShared11 = false;
     MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthShared, false );
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthUploadDynamic, false );
     m_TextureFormat = D3DFMT_UNKNOWN;
     m_bSwizzle = false;
     // Cleared with the share, so the frame branch never answers for a texture that no longer exists.
@@ -289,5 +290,6 @@ void CMtaBridge::ReleaseDepthTargets()
     m_bDepthUploadDynamic = false;
     m_bDepthShared11 = false;
     MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthShared, false );
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthUploadDynamic, false );
     m_DepthUploadFormat9 = D3DFMT_UNKNOWN;
 }

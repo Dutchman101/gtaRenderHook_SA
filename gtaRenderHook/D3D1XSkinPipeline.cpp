@@ -264,7 +264,8 @@ void CD3D1XSkinPipeline::Render( RwResEntry * repEntry, void * object, RwUInt8 t
                     ( (CD3D1XIndexBuffer*)entryData->header.indexBuffer )->getBuffer(),
                     CD3D1XEnumParser::ConvertPrimTopology( (RwPrimitiveType)entryData->header.primType ),
                     model->numIndex, model->startIndex, model->minVert,
-                    frameLtm.Get(), material->color, m_pSkinningDataBuffer->data.mSkinToWorldMatrices, &mtaBaseOverride );
+                    frameLtm.Get(), material->color, m_pSkinningDataBuffer->data.mSkinToWorldMatrices, &mtaBaseOverride,
+                    nullptr, MtaPerf::CapturePipeline::Skin );
             }
         }
         // Suppressing the native draw is only correct in the forward stage, where it and the post-tonemap replay both
