@@ -566,9 +566,10 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
     NoteFlightStage( EFlightStage::InGamePassPreFxReturned );
 
     // Preserve any DSV bound by PreFX (e.g. SaveReadableDepthBuffer) rather than re-forcing pActiveDSV9.
-    auto restoreBetweenPasses = [this, &restoreCleanPassDefaults, &bindPassDepthSurface]()
+    auto restoreBetweenPasses = [this, &restoreCleanPassDefaults, &bindPassDepthSurface]( bool bRestoreCleanState )
     {
-        restoreCleanPassDefaults();
+        if ( bRestoreCleanState )
+            restoreCleanPassDefaults();
         IDirect3DSurface9* pCurDsv = nullptr;
         if ( SUCCEEDED( m_pDevice9->GetDepthStencilSurface( &pCurDsv ) ) && pCurDsv != nullptr )
         {
@@ -580,7 +581,7 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
     };
 
     if ( fnPostCF != nullptr )
-        restoreBetweenPasses();
+        restoreBetweenPasses( fnPreFx != nullptr );
     NoteFlightStage( EFlightStage::InGamePassPostColorFilter );
     if ( fnPostCF != nullptr )
     {
@@ -590,7 +591,7 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
     NoteFlightStage( EFlightStage::InGamePassPostColorFilterReturned );
 
     if ( fnPreHud != nullptr )
-        restoreBetweenPasses();
+        restoreBetweenPasses( fnPreFx != nullptr || fnPostCF != nullptr );
     NoteFlightStage( EFlightStage::InGamePassPreHud );
     if ( fnPreHud != nullptr )
     {
@@ -601,7 +602,7 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
 
     // Always restore after passes; the clean write leaves viewport and other slots to this hand-back.
     MtaPerf::ScopedTimer perfCleanup( MtaPerf::TimerMetric::RunPassesCleanup, perfEnabled );
-    restoreBetweenPasses();
+    restoreBetweenPasses( true );
 
     // Best-effort: the callers' surface goes back before EndScene, so no depth change of ours reaches the readback.
     recordSequence( m_pDevice9->SetRenderTarget( 0, pBackBuffer9 ) );
