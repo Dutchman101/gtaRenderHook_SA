@@ -12,7 +12,7 @@
 #include "D3D1XSkinPipeline.h"
 #include "D3D1XEnumParser.h"
 #include "D3DRenderer.h"
-#include "MtaBridge.h"
+#include "mta/bridge/MtaBridge.h"
 #include "CDebug.h"
 #include "D3D1XIm2DPipeline.h"
 #include "D3D1XIm3DPipeline.h"

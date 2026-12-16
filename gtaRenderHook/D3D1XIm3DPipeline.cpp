@@ -9,7 +9,7 @@
 #include "RwD3D1XEngine.h"
 #include "D3D1XEnumParser.h"
 #include "DeferredRenderer.h"
-#include "MtaShaderBridge.h"
+#include "mta/shader/MtaShaderBridge.h"
 #include <game_sa\CScene.h>
 
 // Update takes the upload size as an int, so a batch whose byte count does not fit that parameter

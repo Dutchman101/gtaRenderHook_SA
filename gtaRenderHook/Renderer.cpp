@@ -23,7 +23,7 @@
 #include "D3D1XStateManager.h"
 #include "SAIdleHook.h"
 #include "DebugBBox.h"
-#include "MtaBridge.h"
+#include "mta/bridge/MtaBridge.h"
 #include <algorithm>
 #include <unordered_set>
 // The map grid isnt a compile time quantity: Limit adjusters resize the world, and it mirrors

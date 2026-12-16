@@ -72,6 +72,7 @@
       <WarningLevel>Level3</WarningLevel>
       <Optimization>Disabled</Optimization>
       <PreprocessorDefinitions>WIN32;_DEBUG;_WINDOWS;_USRDLL;GTARENDERHOOK_EXPORTS;GTA_SA;GTASA;PLUGIN_SGV_10US;_CRT_SECURE_NO_WARNINGS;_CRT_NON_CONFORMING_SWPRINTFS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(ProjectDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <ForcedIncludeFiles>StdAfx.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
       <GenerateXMLDocumentationFiles>true</GenerateXMLDocumentationFiles>
       <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
@@ -101,6 +102,7 @@
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <PreprocessorDefinitions>WIN32;NDEBUG;_WINDOWS;GTARENDERHOOK_EXPORTS;GTA_SA;GTASA;PLUGIN_SGV_10US;_CRT_SECURE_NO_WARNINGS;_CRT_NON_CONFORMING_SWPRINTFS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalIncludeDirectories>$(ProjectDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <ForcedIncludeFiles>StdAfx.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
       <LanguageStandard>stdcpp17</LanguageStandard>
       <EnablePREfast>false</EnablePREfast>
@@ -175,8 +177,14 @@
     <ClInclude Include="D3D1XVertexDeclaration.h" />
     <ClInclude Include="D3D1XVertexDeclarationManager.h" />
     <ClInclude Include="D3DRenderer.h" />
-    <ClInclude Include="MtaBridge.h" />
-    <ClInclude Include="MtaShaderBridge.h" />
+    <ClInclude Include="mta\bridge\MtaBridge.h" />
+    <ClInclude Include="mta\bridge\MtaBridgeInternal.h" />
+    <ClInclude Include="mta\shader\MtaShaderBridge.h" />
+    <ClInclude Include="mta\shader\MtaShaderBridgeTranslateUtil.h" />
+    <ClInclude Include="mta\shader\MtaShaderBridgeInternal.h" />
+    <ClInclude Include="mta\shader\MtaShaderBridgeReplayTypes.h" />
+    <ClInclude Include="mta\shader\MtaShaderBridgeImpl.h" />
+    <ClInclude Include="mta\shader\MtaShaderBridgeAsmTranslator.h" />
     <ClInclude Include="D3DSpecificHelpers.h" />
     <ClInclude Include="DebugBBox.h" />
     <ClInclude Include="DebugLine.h" />
@@ -267,8 +275,22 @@
     <ClCompile Include="D3D1XVertexDeclaration.cpp" />
     <ClCompile Include="D3D1XVertexDeclarationManager.cpp" />
     <ClCompile Include="D3DRenderer.cpp" />
-    <ClCompile Include="MtaBridge.cpp" />
-    <ClCompile Include="MtaShaderBridge.cpp" />
+    <ClCompile Include="mta\bridge\MtaBridge.cpp" />
+    <ClCompile Include="mta\bridge\MtaBridgeDevice.cpp" />
+    <ClCompile Include="mta\bridge\MtaBridgePresent.cpp" />
+    <ClCompile Include="mta\bridge\MtaBridgeRuntime.cpp" />
+    <ClCompile Include="mta\bridge\MtaBridgeTransforms.cpp" />
+    <ClCompile Include="mta\bridge\MtaBridgeDepth.cpp" />
+    <ClCompile Include="mta\bridge\MtaBridgePasses.cpp" />
+    <ClCompile Include="mta\shader\MtaShaderBridge.cpp" />
+    <ClCompile Include="mta\shader\MtaShaderBridgeCore.cpp" />
+    <ClCompile Include="mta\shader\MtaShaderBridgeCompile.cpp" />
+    <ClCompile Include="mta\shader\MtaShaderBridgeTexture.cpp" />
+    <ClCompile Include="mta\shader\MtaShaderBridgeState.cpp" />
+    <ClCompile Include="mta\shader\MtaShaderBridgeCapture.cpp" />
+    <ClCompile Include="mta\shader\MtaShaderBridgeReplay.cpp" />
+    <ClCompile Include="mta\shader\MtaShaderBridgeTranslate.cpp" />
+    <ClCompile Include="mta\shader\MtaShaderBridgeAsmTranslate.cpp" />
     <ClCompile Include="DebugBBox.cpp" />
     <ClCompile Include="DebugLine.cpp" />
     <ClCompile Include="DebugRendering.cpp" />

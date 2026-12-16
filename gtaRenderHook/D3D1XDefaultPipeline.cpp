@@ -17,7 +17,7 @@
 #include "D3D1XIndexBuffer.h"
 #include "RwVectorMath.h"
 #include "DeferredRenderer.h"
-#include "MtaShaderBridge.h"
+#include "mta/shader/MtaShaderBridge.h"
 #include <game_sa\CScene.h>
 
 CD3D1XDefaultPipeline::CD3D1XDefaultPipeline() :

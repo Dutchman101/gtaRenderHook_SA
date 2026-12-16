@@ -17,7 +17,7 @@
 #include "RwRenderEngine.h"
 #include "PluginDrawCallback.h"
 #include "TemporalAA.h"
-#include "MtaShaderBridge.h"
+#include "mta/shader/MtaShaderBridge.h"
 #include "stdafx.h"
 #include <game_sa\CScene.h>
 #include <game_sa\CWeather.h>

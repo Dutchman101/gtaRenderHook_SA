@@ -49,8 +49,8 @@
 #include "FullscreenQuad.h"
 #include "CubemapReflectionRenderer.h"
 #include "TemporalAA.h"
-#include "MtaBridge.h"
-#include "MtaShaderBridge.h"
+#include "mta/bridge/MtaBridge.h"
+#include "mta/shader/MtaShaderBridge.h"
 #include <type_traits>
 #include <atomic>
 //#include <game_sa\CGlass.h>

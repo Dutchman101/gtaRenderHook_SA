@@ -70,12 +70,12 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 file(GLOB GTARENDERHOOK_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/gtaRenderHook/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/gtaRenderHook/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gtaRenderHook/mta/bridge/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gtaRenderHook/mta/bridge/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gtaRenderHook/mta/shader/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/gtaRenderHook/mta/shader/*.h"
 )
 list(FILTER GTARENDERHOOK_SOURCES EXCLUDE REGEX "(/|\\\\)(D3DEngine|FastNoiseSIMD.*)\\.(cpp|h)$")
-list(APPEND GTARENDERHOOK_SOURCES
-    "${CMAKE_CURRENT_SOURCE_DIR}/gtaRenderHook/MtaShaderBridge.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/gtaRenderHook/MtaShaderBridge.h"
-)
 list(REMOVE_DUPLICATES GTARENDERHOOK_SOURCES)
 
 add_library(gtaRenderHook SHARED ${GTARENDERHOOK_SOURCES})

@@ -8,7 +8,7 @@
 #include "SAIdleHook.h"
 #include "RwD3D1XEngine.h"
 #include "D3DRenderer.h"
-#include "MtaBridge.h"
+#include "mta/bridge/MtaBridge.h"
 #include "D3D1XStateManager.h"
 #include <game_sa\CRadar.h>
 #include <game_sa\CHud.h>

@@ -15,7 +15,7 @@
 #include "D3D1XIndexBuffer.h"
 #include "PBSMaterial.h"
 #include "D3D1XRenderBuffersManager.h"
-#include "MtaShaderBridge.h"
+#include "mta/shader/MtaShaderBridge.h"
 #include <game_sa\CScene.h>
 
 CD3D1XSkinPipeline::CD3D1XSkinPipeline() :

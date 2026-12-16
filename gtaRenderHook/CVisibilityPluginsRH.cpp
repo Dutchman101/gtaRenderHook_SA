@@ -4,7 +4,7 @@
 #include "CVisibilityPluginsRH.h"
 #include "DeferredRenderer.h"
 #include "Renderer.h"
-#include "MtaBridge.h"
+#include "mta/bridge/MtaBridge.h"
 #include <game_sa\CPed.h>
 #include <game_sa\common.h>
 RwV3d &g_vParachuteOffset = *(RwV3d*)0x8D60B0;

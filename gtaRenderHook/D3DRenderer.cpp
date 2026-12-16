@@ -11,7 +11,7 @@
 #include "CDebug.h"
 #include "CStageTrace.h"
 #include "RwD3D1XEngine.h"
-#include "MtaBridge.h"
+#include "mta/bridge/MtaBridge.h"
 
 bool CD3DRenderer::s_bModeDecided = false;
 bool CD3DRenderer::s_bModeDecidedByRestore = false;

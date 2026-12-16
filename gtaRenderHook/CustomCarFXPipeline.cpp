@@ -13,7 +13,7 @@
 #include "D3D1XVertexDeclarationManager.h"
 #include "D3D1XRenderBuffersManager.h"
 #include "D3D1XIndexBuffer.h"
-#include "MtaShaderBridge.h"
+#include "mta/shader/MtaShaderBridge.h"
 #include <game_sa\CScene.h>
 #include <game_sa\CVehicleModelInfo.h>
 

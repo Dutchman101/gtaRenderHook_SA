@@ -1,0 +1,436 @@
+// This is an open source non-commercial project. Dear PVS-Studio, please check
+// it. PVS-Studio Static Code Analyzer for C, C++ and C#: http://www.viva64.com
+#include "stdafx.h"
+#include "MtaShaderBridgeImpl.h"
+
+// CMtaShaderBridge Public API
+CMtaShaderBridge& CMtaShaderBridge::Instance()
+{
+    static CMtaShaderBridge s_instance;
+    return s_instance;
+}
+
+// The shader distance limit is measured from the camera, so a draw needs a real world position. A static world mesh
+// arrives pre-transformed with an identity world matrix, whose translation is the map origin for every such mesh, so
+// the atomic's own bounding centre is the only position that tells one static mesh from another.
+const RwV3d* CMtaShaderBridge::MeshWorldCentre( void* pAtomic, const RwMatrix* pWorldMatrix, RwV3d& outCentre )
+{
+    const RpAtomic* pRwAtomic = static_cast<const RpAtomic*>( pAtomic );
+    // The count is what the read below is bounded by, so a geometry whose pointer is set while its count is zero is
+    // declined here rather than read through.
+    if ( pRwAtomic == nullptr || pRwAtomic->geometry == nullptr || pRwAtomic->geometry->morphTarget == nullptr ||
+         pRwAtomic->geometry->numMorphTargets == 0 )
+        return nullptr;
+
+    const RwV3d& localCentre = pRwAtomic->geometry->morphTarget[0].boundingSphere.center;
+
+    if ( pWorldMatrix == nullptr )
+    {
+        outCentre = localCentre;
+        return &outCentre;
+    }
+
+    outCentre.x = localCentre.x * pWorldMatrix->right.x + localCentre.y * pWorldMatrix->up.x +
+                  localCentre.z * pWorldMatrix->at.x + pWorldMatrix->pos.x;
+    outCentre.y = localCentre.x * pWorldMatrix->right.y + localCentre.y * pWorldMatrix->up.y +
+                  localCentre.z * pWorldMatrix->at.y + pWorldMatrix->pos.y;
+    outCentre.z = localCentre.x * pWorldMatrix->right.z + localCentre.y * pWorldMatrix->up.z +
+                  localCentre.z * pWorldMatrix->at.z + pWorldMatrix->pos.z;
+    return &outCentre;
+}
+
+CMtaShaderBridge::~CMtaShaderBridge()
+{
+    Shutdown();
+}
+
+void CMtaShaderBridge::Initialize( ID3D11Device* pDevice, ID3D11DeviceContext* pContext )
+{
+    if ( m_pImpl == nullptr )
+        m_pImpl = new Impl();
+    if ( m_pImpl->device == pDevice && m_pImpl->context == pContext )
+        return;
+
+    m_pImpl->ReleaseAll();
+    m_pImpl->device = pDevice;
+    m_pImpl->context = pContext;
+    if ( m_pImpl->device ) m_pImpl->device->AddRef();
+    if ( m_pImpl->context ) m_pImpl->context->AddRef();
+}
+
+void CMtaShaderBridge::Shutdown()
+{
+    if ( m_pImpl != nullptr )
+    {
+        m_pImpl->ReleaseAll();
+        delete m_pImpl;
+        m_pImpl = nullptr;
+    }
+}
+
+void CMtaShaderBridge::OnD3D9Reset()
+{
+    if ( m_pImpl != nullptr )
+    {
+        // The declaration dies with the device, and the proxy pointer survives the reset, so the cached one is dropped
+        // here rather than handed back for the device that replaced it.
+        m_pImpl->ReleaseNormalDeclaration();
+        m_pImpl->ClearQueuedDraws();
+        m_pImpl->ReleaseD3D9OwnedObjects();
+    }
+}
+
+void CMtaShaderBridge::BeginFrame()
+{
+    if ( m_pImpl == nullptr )
+        return;
+
+    m_pImpl->ClearQueuedDraws();
+    ++m_pImpl->frameCounter;
+    ++g_validationEpoch;
+    m_pImpl->itemChainCache.clear();
+
+    // Sampled on a frame interval: the span caches hold nothing during their first frames, so an early record would report the fill cost.
+    constexpr unsigned int kProofReportIntervalFrames = 600;
+    if ( m_pImpl->frameCounter % kProofReportIntervalFrames == 0 )
+    {
+        if ( g_pDebug != nullptr )
+        {
+            bool recorded = false;
+            try
+            {
+                std::ostringstream text;
+                text << "MTA span proofs: taken=" << g_spanProofsTaken << " reused=" << g_spanProofsReused
+                     << " frames=" << kProofReportIntervalFrames;
+                recorded = MtaShaderBridgeDebugRecord( text.str().c_str() );
+            }
+            catch ( ... )
+            {
+                recorded = false;
+            }
+            if ( recorded )
+            {
+                g_spanProofsTaken = 0;
+                g_spanProofsReused = 0;
+            }
+        }
+    }
+
+    // Same interval as span proofs; clear totals only if the report landed.
+    if ( m_pImpl->frameCounter % kProofReportIntervalFrames == 0 )
+    {
+        if ( g_pDebug != nullptr &&
+             ( g_bridgeCost.captures != 0 || g_bridgeCost.mirrorUploads != 0 || g_bridgeCost.replayedDraws != 0 ||
+               g_bridgeCost.baselineWriteRefusals != 0 || g_bridgeCost.baselineRestoreRefusals != 0 ) )
+        {
+            // Built inside a guard: this runs on the frame path and a report is never worth an escaping failure.
+            bool recorded = false;
+            try
+            {
+                std::ostringstream text;
+                text << "MTA cost over " << kProofReportIntervalFrames << " frames: captures=" << g_bridgeCost.captures
+                     << " baselineWrites=" << g_bridgeCost.baselineWrites
+                     << " baselineRestores=" << g_bridgeCost.baselineRestores
+                     // Refusals are counted separately; matching write/restore counts dont prove either write landed.
+                     << " baselineImbalance="
+                     << ( g_bridgeCost.baselineWrites >= g_bridgeCost.baselineRestores
+                              ? g_bridgeCost.baselineWrites - g_bridgeCost.baselineRestores
+                              : g_bridgeCost.baselineRestores - g_bridgeCost.baselineWrites )
+                     << " baselineWriteRefusals=" << g_bridgeCost.baselineWriteRefusals
+                     << " baselineRestoreRefusals=" << g_bridgeCost.baselineRestoreRefusals
+                     << " replayedDraws=" << g_bridgeCost.replayedDraws
+                     << " mirrorUploads=" << g_bridgeCost.mirrorUploads
+                     << " mirrorBytes=" << g_bridgeCost.mirrorBytes << " mirrorMs=" << g_bridgeCost.mirrorMs;
+                recorded = MtaShaderBridgeDebugRecord( text.str().c_str() );
+            }
+            catch ( ... )
+            {
+                recorded = false;
+            }
+            if ( recorded )
+                g_bridgeCost = SBridgeCost{};
+        }
+        else if ( g_pDebug != nullptr )
+        {
+            g_bridgeCost = SBridgeCost{};
+        }
+    }
+
+    // Drop mirrors unserved for a while. The window is a duration in ms so it measures the same at any frame rate.
+    if ( m_pImpl->frameCounter % kPruneIntervalFrames != 0 )
+        return;
+
+    const ULONGLONG nowMs = GetTickCount64();
+    size_t prunedThisFrame = 0;
+    for ( auto it = m_pImpl->texCache.begin(); it != m_pImpl->texCache.end() && prunedThisFrame < kMaxPrunedPerFrame; )
+    {
+        if ( nowMs - it->second.lastUsedMs > kTextureIdleMs )
+        {
+            ++prunedThisFrame;
+            ReleaseCom( it->second.srv11 );
+            ReleaseCom( it->second.tex11 );
+            ReleaseCom( it->second.sysSurf9 );
+            ReleaseCom( it->second.shared9Surf );
+            // The entry's reference on its own key, given back at the same point the entry is dropped.
+            it->first->Release();
+            it = m_pImpl->texCache.erase( it );
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
+
+MtaAlphaEntityInfo CMtaShaderBridge::CaptureCurrentEntity() const
+{
+    MtaAlphaEntityInfo info{};
+    CMtaBridge* bridge = CMtaBridge::GetActiveBridge();
+    if ( bridge == nullptr || !bridge->IsActive() )
+        return info;
+    void* pRW = bridge->GetRenderWare();
+    // Only the fields this call reads are proved, shared by every mesh. The method table isnt part of it - this never calls through it.
+    if ( !IsObjectSpanReadable( pRW, kRwOffTypeMask + sizeof( int ), g_validationEpoch ) )
+        return info;
+
+    const uintptr_t base = reinterpret_cast<uintptr_t>( pRW );
+    info.pClientEntity = *reinterpret_cast<void* const*>( base + kRwOffClientEntity );
+    info.usModelId     = *reinterpret_cast<const unsigned short*>( base + kRwOffModelId );
+    info.iTypeMask     = *reinterpret_cast<const int*>( base + kRwOffTypeMask );
+    return info;
+}
+
+CMtaShaderBridge::ScopedEntityContext::ScopedEntityContext( const MtaAlphaEntityInfo& info )
+{
+    CMtaBridge* bridge = CMtaBridge::GetActiveBridge();
+    if ( bridge == nullptr || !bridge->IsActive() )
+        return;
+    void* pRW = bridge->GetRenderWare();
+    // Remembered so the hand-back targets the object this context was installed on: a later draw has already moved the bridge's pointer.
+    m_pTarget = pRW;
+    // The span is the one the context capture reads, not just the one the vtable pointer needs: a constructor that
+    // marked itself active after reading only the vtable pointer would claim a previous context it had never read, and
+    // the destructor would then write that unread context back over the real one.
+    const uintptr_t* rwVtbl = ReadMethodTable( pRW, kRwOffTypeMask + sizeof( int ), kRwSlotSetClientEntity,
+                                               g_validationEpoch );
+    if ( rwVtbl == nullptr )
+        return;
+
+    const uintptr_t rwBase = reinterpret_cast<uintptr_t>( pRW );
+    m_prev.pClientEntity = *reinterpret_cast<void* const*>( rwBase + kRwOffClientEntity );
+    m_prev.usModelId     = *reinterpret_cast<const unsigned short*>( rwBase + kRwOffModelId );
+    m_prev.iTypeMask     = *reinterpret_cast<const int*>( rwBase + kRwOffTypeMask );
+    using TSetEntityFn = void ( __thiscall * )( void*, void*, unsigned short, int );
+    reinterpret_cast<TSetEntityFn>( rwVtbl[kRwSlotSetClientEntity] )( pRW, info.pClientEntity, info.usModelId, info.iTypeMask );
+    m_bActive = true;
+}
+
+CMtaShaderBridge::ScopedEntityContext::~ScopedEntityContext()
+{
+    if ( !m_bActive )
+        return;
+    CMtaBridge* bridge = CMtaBridge::GetActiveBridge();
+    void* pRW = m_pTarget;
+    // The context is installed and this destructor wont remove it, so this is reported like the unreadable case below.
+    if ( bridge == nullptr || !bridge->IsActive() )
+    {
+        if ( CMtaShaderBridge::Instance().m_pImpl != nullptr )
+            CMtaShaderBridge::Instance().m_pImpl->ReportReplayIssue(
+                ReplayIssueEntityContextRestore,
+                "the bridge became inactive before the previous entity context could be handed back" );
+        return;
+    }
+    // Proved again rather than from the frame cache: this is the last point where an object that went away can be noticed.
+    if ( !IsReadableMem( reinterpret_cast<uintptr_t>( pRW ), sizeof( void* ) ) )
+    {
+        // The capture could reach this object and the restore cannot, so the replayed draw's entity stays installed
+        // for whatever runs next. That is a content-visible outcome and is reported rather than left to be discovered.
+        if ( CMtaShaderBridge::Instance().m_pImpl != nullptr )
+            CMtaShaderBridge::Instance().m_pImpl->ReportReplayIssue(
+                ReplayIssueEntityContextRestore,
+                "the renderware object became unreadable before the previous entity context could be handed back" );
+        return;
+    }
+
+    const uintptr_t* rwVtbl = *reinterpret_cast<const uintptr_t* const*>( pRW );
+    if ( !IsReadableMem( reinterpret_cast<uintptr_t>( rwVtbl ), ( kRwSlotSetClientEntity + 1 ) * sizeof( void* ) ) )
+    {
+        if ( CMtaShaderBridge::Instance().m_pImpl != nullptr )
+            CMtaShaderBridge::Instance().m_pImpl->ReportReplayIssue(
+                ReplayIssueEntityContextRestore,
+                "the renderware method table became unreadable before the previous entity context could be handed back" );
+        return;
+    }
+
+    using TSetEntityFn = void ( __thiscall * )( void*, void*, unsigned short, int );
+    reinterpret_cast<TSetEntityFn>( rwVtbl[kRwSlotSetClientEntity] )( pRW, m_prev.pClientEntity, m_prev.usModelId, m_prev.iTypeMask );
+}
+
+const MtaShaderItemLayersView* CMtaShaderBridge::ResolveAppliedShader( RwRaster* pRaster )
+{
+    CMtaBridge* bridge = CMtaBridge::GetActiveBridge();
+    if ( bridge == nullptr || !bridge->IsActive() )
+        return nullptr;
+
+    void* pRIM = bridge->GetRenderItemManager();
+    // One proof of the manager and its table per frame, instead of 2 kernel queries per mesh. The span asked for starts at the pointer.
+    const uintptr_t* rimVtbl =
+        ReadMethodTable( pRIM, sizeof( void* ), kRimSlotGetAppliedShader, g_validationEpoch );
+    if ( rimVtbl == nullptr )
+        return nullptr;
+
+    void* pD3DData = ( pRaster != nullptr ) ? static_cast<void*>( GetD3D1XRaster( pRaster )->resourse ) : nullptr;
+    using TGetAppliedFn = const MtaShaderItemLayersView* ( __thiscall * )( void*, void* );
+    const auto* layers = reinterpret_cast<TGetAppliedFn>( rimVtbl[kRimSlotGetAppliedShader] )( pRIM, pD3DData );
+    if ( layers == nullptr )
+        return nullptr;
+    if ( layers->pBase == nullptr && layers->pLayerBegin == layers->pLayerEnd )
+        return nullptr;
+    return layers;
+}
+
+bool CMtaShaderBridge::QueueIndexedMeshDraw( RwRaster*                      pOriginalRaster,
+                                             const MtaShaderItemLayersView* pLayers,
+                                             EMtaVertexFormat               vertexFormat,
+                                             ID3D11Buffer*                  pVertexBuffer,
+                                             UINT                           vertexStride,
+                                             UINT                           vertexOffset,
+                                             ID3D11Buffer*                  pIndexBuffer,
+                                             D3D11_PRIMITIVE_TOPOLOGY       topology,
+                                             UINT                           indexCount,
+                                             UINT                           startIndex,
+                                             INT                            baseVertex,
+                                             const RwMatrix*                pWorldMatrix,
+                                             RwRGBA                         diffuseColor,
+                                             const void*                    pSkinBoneMatrices64x4x3,
+                                             bool*                          pOutHasBaseOverride,
+                                             const RwV3d*                   pSamplePos )
+{
+    // True means the replay owns this draw: a base pass was captured, so the native draw would lay the same surface
+    // down twice. It is set only by the base branch, so a draw whose layers were captured and whose base was not comes
+    // back false and still draws natively, with the layer passes adding to it.
+    if ( pOutHasBaseOverride )
+        *pOutHasBaseOverride = false;
+    if ( pLayers == nullptr || pVertexBuffer == nullptr || pIndexBuffer == nullptr || indexCount == 0 )
+        return false;
+
+    if ( m_pImpl == nullptr )
+        Initialize( GET_D3D_DEVICE, GET_D3D_CONTEXT );
+    if ( m_pImpl == nullptr )
+        return false;
+
+    CapturedPassDraw baseGeo{};
+    baseGeo.vertexFormat = vertexFormat;
+    baseGeo.vb = pVertexBuffer;
+    baseGeo.vbStride = vertexStride;
+    baseGeo.vbOffset = vertexOffset;
+    baseGeo.ib = pIndexBuffer;
+    baseGeo.topology = topology;
+    baseGeo.indexCount = indexCount;
+    baseGeo.startIndex = startIndex;
+    baseGeo.baseVertex = baseVertex;
+    baseGeo.indexed = true;
+    if ( vertexFormat == EMtaVertexFormat::Skin && pSkinBoneMatrices64x4x3 != nullptr )
+    {
+        // Copied once for every pass of this draw: the passes share the base offset, so a bone set outlives exactly them.
+        const size_t boneBase = m_pImpl->skinBoneArena.size();
+        m_pImpl->skinBoneArena.resize( boneBase + kSkinBoneCount );
+        std::memcpy( m_pImpl->skinBoneArena.data() + boneBase, pSkinBoneMatrices64x4x3,
+                     kSkinBoneCount * sizeof( RwMatrix4x3 ) );
+        baseGeo.hasSkinBones = true;
+        baseGeo.boneOffset = static_cast<uint32_t>( boneBase );
+    }
+
+    bool anyQueued = false;
+    if ( pLayers->pBase != nullptr )
+    {
+        if ( m_pImpl->CaptureShaderItemPasses( pLayers->pBase, false, pOriginalRaster, pWorldMatrix, diffuseColor, baseGeo, pSamplePos ) )
+        {
+            anyQueued = true;
+            if ( pOutHasBaseOverride )
+                *pOutHasBaseOverride = true;
+        }
+    }
+
+    if ( pLayers->pLayerBegin != nullptr && pLayers->pLayerEnd > pLayers->pLayerBegin &&
+         IsReadableMem( reinterpret_cast<uintptr_t>( pLayers->pLayerBegin ),
+                        static_cast<size_t>( pLayers->pLayerEnd - pLayers->pLayerBegin ) * sizeof( void* ) ) )
+    {
+        for ( void* const* it = pLayers->pLayerBegin; it < pLayers->pLayerEnd; ++it )
+        {
+            if ( *it != nullptr &&
+                 m_pImpl->CaptureShaderItemPasses( *it, true, pOriginalRaster, pWorldMatrix, diffuseColor, baseGeo, pSamplePos ) )
+            {
+                anyQueued = true;
+            }
+        }
+    }
+
+    return anyQueued;
+}
+
+bool CMtaShaderBridge::QueueIm3DDraw( RwRaster*                      pOriginalRaster,
+                                      const MtaShaderItemLayersView* pLayers,
+                                      const void*                    pVertices,
+                                      UINT                           vertexCount,
+                                      const void*                    pIndices,
+                                      UINT                           indexCount,
+                                      D3D11_PRIMITIVE_TOPOLOGY       topology,
+                                      const RwMatrix*                pWorldMatrix,
+                                      bool*                          pOutHasBaseOverride )
+{
+    // Same meaning as the indexed path: true when a base pass was captured, which is what makes the replay own the
+    // draw. Layers captured without a base leave it false and the native draw still runs under them.
+    if ( pOutHasBaseOverride )
+        *pOutHasBaseOverride = false;
+    if ( pLayers == nullptr || pVertices == nullptr || vertexCount == 0 )
+        return false;
+
+    if ( m_pImpl == nullptr )
+        Initialize( GET_D3D_DEVICE, GET_D3D_CONTEXT );
+    if ( m_pImpl == nullptr )
+        return false;
+
+    CapturedPassDraw baseGeo{};
+    baseGeo.vertexFormat = EMtaVertexFormat::Im3D;
+    baseGeo.topology = topology;
+    baseGeo.vbStride = sizeof( RwIm3DVertex );
+    baseGeo.vertexCount = vertexCount;
+    baseGeo.indexCount = indexCount;
+    baseGeo.indexed = ( pIndices != nullptr && indexCount > 0 );
+    auto inlineGeo = std::make_shared<SInlineGeometry>();
+    inlineGeo->vertices.resize( static_cast<size_t>( vertexCount ) * sizeof( RwIm3DVertex ) );
+    std::memcpy( inlineGeo->vertices.data(), pVertices, inlineGeo->vertices.size() );
+    if ( baseGeo.indexed )
+    {
+        inlineGeo->indices.resize( indexCount );
+        std::memcpy( inlineGeo->indices.data(), pIndices, static_cast<size_t>( indexCount ) * sizeof( uint16_t ) );
+    }
+    baseGeo.inlineGeometry = inlineGeo;
+
+    const RwRGBA white{ 255, 255, 255, 255 };
+    bool anyQueued = false;
+    if ( pLayers->pBase != nullptr )
+    {
+        if ( m_pImpl->CaptureShaderItemPasses( pLayers->pBase, false, pOriginalRaster, pWorldMatrix, white, baseGeo, nullptr ) )
+        {
+            anyQueued = true;
+            if ( pOutHasBaseOverride )
+                *pOutHasBaseOverride = true;
+        }
+    }
+    if ( pLayers->pLayerBegin != nullptr && pLayers->pLayerEnd > pLayers->pLayerBegin &&
+         IsReadableMem( reinterpret_cast<uintptr_t>( pLayers->pLayerBegin ),
+                        static_cast<size_t>( pLayers->pLayerEnd - pLayers->pLayerBegin ) * sizeof( void* ) ) )
+    {
+        for ( void* const* it = pLayers->pLayerBegin; it < pLayers->pLayerEnd; ++it )
+        {
+            if ( *it != nullptr &&
+                 m_pImpl->CaptureShaderItemPasses( *it, true, pOriginalRaster, pWorldMatrix, white, baseGeo, nullptr ) )
+            {
+                anyQueued = true;
+            }
+        }
+    }
+    return anyQueued;
+}

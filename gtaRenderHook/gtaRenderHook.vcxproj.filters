@@ -11,6 +11,15 @@
     <Filter Include="Source\RwRenderEngine\RwD3DRenderEngine">
       <UniqueIdentifier>{3509e7da-5322-4441-8bf3-d46f14dd81da}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Source\MTA">
+      <UniqueIdentifier>{a7f3c1e2-6b4d-4c8a-9e21-5d8f0b3c7a10}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Source\MTA\Bridge">
+      <UniqueIdentifier>{c2d9e6b4-1f8a-4a7c-b3e5-8a6c4d2f9b01}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Source\MTA\Shader">
+      <UniqueIdentifier>{e4b8a1d7-3c5f-4e9b-8d2a-7f0c6b9e3d42}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Source\Headers">
       <UniqueIdentifier>{93995380-89BD-4b04-88EB-625FBE52EBFB}</UniqueIdentifier>
       <Extensions>h;hh;hpp;hxx;hm;inl;inc;xsd</Extensions>
@@ -128,11 +137,29 @@
     <ClInclude Include="D3DRenderer.h">
       <Filter>Source\RwRenderEngine\RwD3DRenderEngine</Filter>
     </ClInclude>
-    <ClInclude Include="MtaBridge.h">
-      <Filter>Source\RwRenderEngine\RwD3DRenderEngine</Filter>
+    <ClInclude Include="mta\bridge\MtaBridge.h">
+      <Filter>Source\MTA\Bridge</Filter>
     </ClInclude>
-    <ClInclude Include="MtaShaderBridge.h">
-      <Filter>Source\RwRenderEngine\RwD3DRenderEngine</Filter>
+    <ClInclude Include="mta\bridge\MtaBridgeInternal.h">
+      <Filter>Source\MTA\Bridge</Filter>
+    </ClInclude>
+    <ClInclude Include="mta\shader\MtaShaderBridge.h">
+      <Filter>Source\MTA\Shader</Filter>
+    </ClInclude>
+    <ClInclude Include="mta\shader\MtaShaderBridgeTranslateUtil.h">
+      <Filter>Source\MTA\Shader</Filter>
+    </ClInclude>
+    <ClInclude Include="mta\shader\MtaShaderBridgeInternal.h">
+      <Filter>Source\MTA\Shader</Filter>
+    </ClInclude>
+    <ClInclude Include="mta\shader\MtaShaderBridgeReplayTypes.h">
+      <Filter>Source\MTA\Shader</Filter>
+    </ClInclude>
+    <ClInclude Include="mta\shader\MtaShaderBridgeImpl.h">
+      <Filter>Source\MTA\Shader</Filter>
+    </ClInclude>
+    <ClInclude Include="mta\shader\MtaShaderBridgeAsmTranslator.h">
+      <Filter>Source\MTA\Shader</Filter>
     </ClInclude>
     <ClInclude Include="D3D1XIm2DPipeline.h">
       <Filter>Source\RwRenderEngine\RwD3DRenderEngine\RwPipelines</Filter>
@@ -370,11 +397,53 @@
     <ClCompile Include="D3DRenderer.cpp">
       <Filter>Source\RwRenderEngine\RwD3DRenderEngine</Filter>
     </ClCompile>
-    <ClCompile Include="MtaBridge.cpp">
-      <Filter>Source\RwRenderEngine\RwD3DRenderEngine</Filter>
+    <ClCompile Include="mta\bridge\MtaBridge.cpp">
+      <Filter>Source\MTA\Bridge</Filter>
     </ClCompile>
-    <ClCompile Include="MtaShaderBridge.cpp">
-      <Filter>Source\RwRenderEngine\RwD3DRenderEngine</Filter>
+    <ClCompile Include="mta\bridge\MtaBridgeDevice.cpp">
+      <Filter>Source\MTA\Bridge</Filter>
+    </ClCompile>
+    <ClCompile Include="mta\bridge\MtaBridgePresent.cpp">
+      <Filter>Source\MTA\Bridge</Filter>
+    </ClCompile>
+    <ClCompile Include="mta\bridge\MtaBridgeRuntime.cpp">
+      <Filter>Source\MTA\Bridge</Filter>
+    </ClCompile>
+    <ClCompile Include="mta\bridge\MtaBridgeTransforms.cpp">
+      <Filter>Source\MTA\Bridge</Filter>
+    </ClCompile>
+    <ClCompile Include="mta\bridge\MtaBridgeDepth.cpp">
+      <Filter>Source\MTA\Bridge</Filter>
+    </ClCompile>
+    <ClCompile Include="mta\bridge\MtaBridgePasses.cpp">
+      <Filter>Source\MTA\Bridge</Filter>
+    </ClCompile>
+    <ClCompile Include="mta\shader\MtaShaderBridge.cpp">
+      <Filter>Source\MTA\Shader</Filter>
+    </ClCompile>
+    <ClCompile Include="mta\shader\MtaShaderBridgeCore.cpp">
+      <Filter>Source\MTA\Shader</Filter>
+    </ClCompile>
+    <ClCompile Include="mta\shader\MtaShaderBridgeCompile.cpp">
+      <Filter>Source\MTA\Shader</Filter>
+    </ClCompile>
+    <ClCompile Include="mta\shader\MtaShaderBridgeTexture.cpp">
+      <Filter>Source\MTA\Shader</Filter>
+    </ClCompile>
+    <ClCompile Include="mta\shader\MtaShaderBridgeState.cpp">
+      <Filter>Source\MTA\Shader</Filter>
+    </ClCompile>
+    <ClCompile Include="mta\shader\MtaShaderBridgeCapture.cpp">
+      <Filter>Source\MTA\Shader</Filter>
+    </ClCompile>
+    <ClCompile Include="mta\shader\MtaShaderBridgeReplay.cpp">
+      <Filter>Source\MTA\Shader</Filter>
+    </ClCompile>
+    <ClCompile Include="mta\shader\MtaShaderBridgeTranslate.cpp">
+      <Filter>Source\MTA\Shader</Filter>
+    </ClCompile>
+    <ClCompile Include="mta\shader\MtaShaderBridgeAsmTranslate.cpp">
+      <Filter>Source\MTA\Shader</Filter>
     </ClCompile>
     <ClCompile Include="D3D1XIm2DPipeline.cpp">
       <Filter>Source\RwRenderEngine\RwD3DRenderEngine\RwPipelines</Filter>
