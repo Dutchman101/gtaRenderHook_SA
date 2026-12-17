@@ -32,9 +32,9 @@
         if ( alpha != fAlphaTestRef )                                          \
             discard;                                                           \
     }                                                                          \
-    else if ( uiAlphaTestType == 0 )                                           \
+    else if ( uiAlphaTestType == 8 )                                           \
     {                                                                          \
-        alpha = 1;                                                             \
+        discard;                                                               \
     }
 //-----------------------------------------VOXEL
 //STUFF(UNUSED)-----------------------------------------------------
