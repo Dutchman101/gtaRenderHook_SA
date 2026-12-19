@@ -3,6 +3,208 @@
 #include "stdafx.h"
 #include "MtaBridgeInternal.h"
 #include "../MtaPixelPack.h"
+#include <algorithm>
+#include <atomic>
+#include <new>
+#include <thread>
+
+namespace
+{
+    const char* const g_szSharedOpaquePS = R"(
+Texture2D<float4> txFrame : register(t0);
+struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+float4 PS(VSOut i) : SV_Target
+{
+    float4 c = txFrame.Load(int3(int2(i.pos.xy), 0));
+    return float4(c.rgb, 1.0f);
+}
+)";
+
+    void CopyMtaRowBlock( unsigned char* pDestination, const unsigned char* pSource, size_t bytes )
+    {
+        std::memcpy( pDestination, pSource, bytes );
+    }
+}
+
+struct MtaRowCopyPool
+{
+    static constexpr size_t kMaxWorkers = 7u;
+    static constexpr size_t kMinBytes = 2u * 1024u * 1024u;
+    static constexpr size_t kAlignment = 64u;
+
+    struct Task
+    {
+        PTP_WORK work = nullptr;
+        std::atomic<const unsigned char*> source{ nullptr };
+        std::atomic<unsigned char*> destination{ nullptr };
+        std::atomic<size_t> begin{ 0 };
+        std::atomic<size_t> end{ 0 };
+        std::atomic<size_t> sourcePitch{ 0 };
+        std::atomic<size_t> destinationPitch{ 0 };
+        std::atomic<size_t> rowBytes{ 0 };
+
+        static VOID CALLBACK Callback( PTP_CALLBACK_INSTANCE, PVOID pContext, PTP_WORK )
+        {
+            auto* pTask = static_cast<Task*>( pContext );
+            const unsigned char* pSource = pTask->source.load( std::memory_order_acquire );
+            unsigned char* pDestination = pTask->destination.load( std::memory_order_acquire );
+            const size_t begin = pTask->begin.load( std::memory_order_relaxed );
+            const size_t end = pTask->end.load( std::memory_order_relaxed );
+            const size_t copyRowBytes = pTask->rowBytes.load( std::memory_order_relaxed );
+            if ( copyRowBytes != 0u )
+            {
+                const size_t srcPitch = pTask->sourcePitch.load( std::memory_order_relaxed );
+                const size_t dstPitch = pTask->destinationPitch.load( std::memory_order_relaxed );
+                for ( size_t y = begin; y < end; ++y )
+                    CopyMtaRowBlock( pDestination + y * dstPitch, pSource + y * srcPitch, copyRowBytes );
+            }
+            else
+            {
+                CopyMtaRowBlock( pDestination + begin, pSource + begin, end - begin );
+            }
+            // Flush the worker's writes before the wait can complete.
+            std::atomic_thread_fence( std::memory_order_seq_cst );
+        }
+    };
+
+    Task tasks[kMaxWorkers];
+    size_t workerCount = 0;
+    bool workCreationFailed = false;
+};
+
+MtaRowCopyPool* EnsureMtaRowCopyPool( MtaRowCopyPool*& pPool )
+{
+    if ( pPool != nullptr )
+        return pPool;
+    auto* pNew = new ( std::nothrow ) MtaRowCopyPool();
+    if ( pNew == nullptr )
+        return nullptr;
+    const unsigned int cores = std::thread::hardware_concurrency();
+    const unsigned int totalThreads = cores > 1u ? ( std::min )( cores, 8u ) : 1u;
+    pNew->workerCount = static_cast<size_t>( totalThreads - 1u );
+    for ( size_t i = 0; i < pNew->workerCount; ++i )
+    {
+        pNew->tasks[i].work = CreateThreadpoolWork( &MtaRowCopyPool::Task::Callback, &pNew->tasks[i], nullptr );
+        if ( pNew->tasks[i].work == nullptr )
+        {
+            for ( size_t j = 0; j < i; ++j )
+            {
+                CloseThreadpoolWork( pNew->tasks[j].work );
+                pNew->tasks[j].work = nullptr;
+            }
+            pNew->workerCount = 0;
+            pNew->workCreationFailed = true;
+            break;
+        }
+    }
+    pPool = pNew;
+    return pPool;
+}
+
+bool ShouldTryMtaRowCopyThreaded( size_t bytes )
+{
+    return bytes >= MtaRowCopyPool::kMinBytes;
+}
+
+bool CopyMtaRowsThreaded( MtaRowCopyPool* pPool, const unsigned char* pSource,
+                          unsigned char* pDestination, size_t bytes )
+{
+    if ( pPool == nullptr || pPool->workerCount == 0 || pSource == nullptr || pDestination == nullptr ||
+         bytes < MtaRowCopyPool::kMinBytes )
+        return false;
+    const size_t totalThreads = pPool->workerCount + 1u;
+    const size_t chunk = ( bytes / totalThreads ) & ~( MtaRowCopyPool::kAlignment - 1u );
+    if ( chunk < MtaRowCopyPool::kAlignment )
+        return false;
+    const size_t mainBegin = pPool->workerCount * chunk;
+    if ( mainBegin >= bytes )
+        return false;
+    for ( size_t i = 0; i < pPool->workerCount; ++i )
+    {
+        MtaRowCopyPool::Task& task = pPool->tasks[i];
+        task.destination.store( pDestination, std::memory_order_relaxed );
+        task.begin.store( i * chunk, std::memory_order_relaxed );
+        task.end.store( ( i + 1u ) * chunk, std::memory_order_relaxed );
+        task.rowBytes.store( 0u, std::memory_order_relaxed );
+        task.source.store( pSource, std::memory_order_release );
+        SubmitThreadpoolWork( task.work );
+    }
+    CopyMtaRowBlock( pDestination + mainBegin, pSource + mainBegin, bytes - mainBegin );
+    std::atomic_thread_fence( std::memory_order_seq_cst );
+    for ( size_t i = 0; i < pPool->workerCount; ++i )
+        WaitForThreadpoolWorkCallbacks( pPool->tasks[i].work, FALSE );
+    return true;
+}
+
+bool CopyMtaRowsThreaded2D( MtaRowCopyPool* pPool, const unsigned char* pSource, size_t sourcePitch,
+                            unsigned char* pDestination, size_t destinationPitch, size_t rowBytes, size_t rowCount )
+{
+    if ( pPool == nullptr || pPool->workerCount == 0 || pSource == nullptr || pDestination == nullptr ||
+         rowBytes == 0u || rowCount < 2u || sourcePitch < rowBytes || destinationPitch < rowBytes )
+        return false;
+    const size_t totalBytes = rowBytes * rowCount;
+    if ( totalBytes < MtaRowCopyPool::kMinBytes )
+        return false;
+    const size_t totalThreads = pPool->workerCount + 1u;
+    const size_t rowsPerWorker = rowCount / totalThreads;
+    if ( rowsPerWorker == 0u )
+        return false;
+    for ( size_t i = 0; i < pPool->workerCount; ++i )
+    {
+        MtaRowCopyPool::Task& task = pPool->tasks[i];
+        task.destination.store( pDestination, std::memory_order_relaxed );
+        task.begin.store( i * rowsPerWorker, std::memory_order_relaxed );
+        task.end.store( ( i + 1u ) * rowsPerWorker, std::memory_order_relaxed );
+        task.sourcePitch.store( sourcePitch, std::memory_order_relaxed );
+        task.destinationPitch.store( destinationPitch, std::memory_order_relaxed );
+        task.rowBytes.store( rowBytes, std::memory_order_relaxed );
+        task.source.store( pSource, std::memory_order_release );
+        SubmitThreadpoolWork( task.work );
+    }
+    const size_t mainBegin = pPool->workerCount * rowsPerWorker;
+    for ( size_t y = mainBegin; y < rowCount; ++y )
+        CopyMtaRowBlock( pDestination + y * destinationPitch, pSource + y * sourcePitch, rowBytes );
+    std::atomic_thread_fence( std::memory_order_seq_cst );
+    for ( size_t i = 0; i < pPool->workerCount; ++i )
+        WaitForThreadpoolWorkCallbacks( pPool->tasks[i].work, FALSE );
+    return true;
+}
+
+void ReleaseMtaRowCopyPool( MtaRowCopyPool*& pPool )
+{
+    if ( pPool == nullptr )
+        return;
+    for ( size_t i = 0; i < pPool->workerCount; ++i )
+    {
+        if ( pPool->tasks[i].work != nullptr )
+        {
+            WaitForThreadpoolWorkCallbacks( pPool->tasks[i].work, TRUE );
+            CloseThreadpoolWork( pPool->tasks[i].work );
+            pPool->tasks[i].work = nullptr;
+        }
+    }
+    delete pPool;
+    pPool = nullptr;
+}
+
+void CMtaBridge::EnsureMtaRowCopyPoolReady()
+{
+    if ( m_pRowCopyPool == nullptr )
+        m_pRowCopyPool = EnsureMtaRowCopyPool( m_pRowCopyPool );
+    if ( m_pRowCopyPool == nullptr )
+    {
+        if ( !m_bRowCopyPoolAllocationReported )
+        {
+            m_bRowCopyPoolAllocationReported = MtaDebugRecord(
+                "MTA bridge: the row-copy pool could not be allocated, so frame row copies stay on the calling thread" );
+        }
+    }
+    else if ( m_pRowCopyPool->workCreationFailed && !m_bRowCopyPoolWorkReported )
+    {
+        m_bRowCopyPoolWorkReported = MtaDebugRecord(
+            "MTA bridge: the frame row copy work could not be created, so row copies stay on the calling thread" );
+    }
+}
 
 bool CMtaBridge::CanPresentToWindow()
 {
@@ -141,9 +343,10 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::Composite( bool bVSync )
 
     if ( m_pTexture9 == nullptr )
     {
-        // Reachable: a target released outside the size path leaves the record agreeing with the live buffer, so the
-        // rebuild above does not fire. Refused rather than dereferenced, and the in-game path opens the chain buffer on
-        // its way through, which repairs this state from the other caller.
+        // With the surface record cleared by ReleaseTargets, a matching size with no texture is a state foreign to the
+        // size rebuild above. Arm device recovery so the next frame rebuilds the target instead of refusing every
+        // frame; this frame has nowhere to upload the scene and is left to the chain.
+        m_bDeviceLost = true;
         ReleaseInterface( m_pBackBuffer );
         return EMtaCompositeOutcome::Failed;
     }
@@ -166,6 +369,7 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::Composite( bool bVSync )
     }
 
     const EMtaCompositeOutcome outcome = DrawAndPresent();
+    m_bFrameTextureUploaded = false;
 
     ReleaseInterface( m_pBackBuffer );
     return outcome;
@@ -201,12 +405,47 @@ void CMtaBridge::ReportFrameCopyFailure( unsigned int uiReason, const char* pRea
 
 bool CMtaBridge::UploadReadback( bool forceOpaqueAlpha )
 {
+    const bool perfEnabled = MtaPerf::IsEnabled();
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameUploadThreaded, false );
+    if ( m_bFrameTextureUploaded && m_bTextureHasFrame )
+        return true;
+    if ( m_pContext == nullptr || m_pBackBuffer == nullptr || m_pStaging == nullptr || m_pTexture9 == nullptr ||
+         m_pDevice9 == nullptr )
+    {
+        const char* pReason = "the frame copy cannot run because a required resource is not held";
+        if ( m_pContext == nullptr )
+            pReason = "the frame copy context is not held, so the frame could not be copied";
+        else if ( m_pBackBuffer == nullptr )
+            pReason = "the swap chain buffer is not held, so the frame had nothing to copy from";
+        else if ( m_pStaging == nullptr )
+            pReason = "the readback staging texture does not exist, so the frame could not be read back";
+        else if ( m_pTexture9 == nullptr )
+            pReason = "the interface texture does not exist, so the frame had nowhere to copy to";
+        else if ( m_pDevice9 == nullptr )
+            pReason = "the Direct3D 9 device is not held, so the staged frame could not be uploaded";
+        ReportFrameCopyFailure( FRAME_COPY_TARGET_MISSING, pReason );
+        return false;
+    }
+    if ( m_pFrameStagingSys9 == nullptr && !m_bFrameTextureDynamic )
+    {
+        ReportFrameCopyFailure( FRAME_COPY_TARGET_UNLOCKABLE,
+                                "the frame copy has no system-memory staging or dynamic texture lock path, so the interface texture cannot be written" );
+        return false;
+    }
+
     // Unconditional: callers sample this as soon as the call returns, so a skipped copy shows them the previous frame.
     // The lock flags follow the pool, not a lock requirement: managed locks plain, dynamic default-pool must discard.
-    m_pContext->CopyResource( m_pStaging, m_pBackBuffer );
+    {
+        const MtaPerf::ScopedTimer perfCopy( MtaPerf::TimerMetric::UploadStagingCopy, perfEnabled );
+        m_pContext->CopyResource( m_pStaging, m_pBackBuffer );
+    }
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
-    const HRESULT hrMap = m_pContext->Map( m_pStaging, 0, D3D11_MAP_READ, 0, &mapped );
+    HRESULT hrMap = E_FAIL;
+    {
+        const MtaPerf::ScopedTimer perfMap( MtaPerf::TimerMetric::UploadStagingMap, perfEnabled );
+        hrMap = m_pContext->Map( m_pStaging, 0, D3D11_MAP_READ, 0, &mapped );
+    }
     // A map that succeeded stays held until it is released, so a map that returned no data pointer is released before
     // leaving rather than holding the staging texture against every later map on it.
     if ( FAILED( hrMap ) || mapped.pData == nullptr )
@@ -232,11 +471,17 @@ bool CMtaBridge::UploadReadback( bool forceOpaqueAlpha )
 
     bool bCopied = false;
     D3DLOCKED_RECT locked{};
+    IDirect3DTexture9* pLockTexture9 = m_pFrameStagingSys9 != nullptr ? m_pFrameStagingSys9 : m_pTexture9;
+    const bool bDiscardLock = pLockTexture9 == m_pTexture9 && m_bFrameTextureDynamic;
     // Locked and unlocked exactly once, else a lock that succeeds with no bits would stay held and block every later lock.
     // Every branch writes the whole row and the tail a wider pitch leaves is never sampled, so a discard lock is safe.
-    const HRESULT hrLock = m_pTexture9->LockRect( 0, &locked, nullptr, m_bFrameTextureDynamic ? D3DLOCK_DISCARD : 0 );
+    HRESULT hrLock = E_FAIL;
+    {
+        const MtaPerf::ScopedTimer perfLock( MtaPerf::TimerMetric::UploadD3D9Lock, perfEnabled );
+        hrLock = pLockTexture9->LockRect( 0, &locked, nullptr, bDiscardLock ? D3DLOCK_DISCARD : 0 );
+    }
     const bool bLocked = SUCCEEDED( hrLock );
-    if ( bLocked && m_bFrameTextureDynamic )
+    if ( bLocked && bDiscardLock )
         m_bTextureHasFrame = false;
     if ( bLocked && locked.pBits != nullptr )
     {
@@ -246,33 +491,66 @@ bool CMtaBridge::UploadReadback( bool forceOpaqueAlpha )
         // The locked pitch is signed and checked before widening, else it would read as a huge limit with a backwards offset.
         if ( locked.Pitch > 0 && rowBytes <= static_cast<size_t>( locked.Pitch ) )
         {
-            for ( unsigned int y = 0; y < m_uiSourceHeight; ++y )
             {
-                const unsigned char* pSourceRow = pSource + static_cast<size_t>( y ) * mapped.RowPitch;
-                unsigned char* pDestinationRow = pDestination + static_cast<size_t>( y ) * locked.Pitch;
-
-                if ( m_bSwizzle )
+                const MtaPerf::ScopedTimer perfRows( MtaPerf::TimerMetric::UploadRowCopy, perfEnabled );
+                const bool bSwapOnSample = m_bSwizzle && m_bSwapOnSample;
+                const bool bDirectRows = ( !m_bSwizzle || bSwapOnSample ) &&
+                                         ( !forceOpaqueAlpha || m_bFrameTextureOpaqueFormat );
+                if ( bDirectRows )
                 {
-                    if ( forceOpaqueAlpha )
-                        MtaPixelPack::SwapRedBlueForceOpaqueRow( pSourceRow, pDestinationRow, m_uiSourceWidth );
-                    else
-                        MtaPixelPack::SwapRedBlueRow( pSourceRow, pDestinationRow, m_uiSourceWidth );
-                }
-                else if ( forceOpaqueAlpha )
-                {
-                    MtaPixelPack::ForceOpaqueAlphaRow( pSourceRow, pDestinationRow, m_uiSourceWidth );
+                    const size_t sourcePitch = static_cast<size_t>( mapped.RowPitch );
+                    const size_t destinationPitch = static_cast<size_t>( locked.Pitch );
+                    const size_t rowCount = static_cast<size_t>( m_uiSourceHeight );
+                    const size_t copyBytes = rowBytes * rowCount;
+                    bool bThreadedCopy = false;
+                    if ( ShouldTryMtaRowCopyThreaded( copyBytes ) )
+                    {
+                        EnsureMtaRowCopyPoolReady();
+                        bThreadedCopy = sourcePitch == rowBytes && destinationPitch == rowBytes
+                                            ? CopyMtaRowsThreaded( m_pRowCopyPool, pSource, pDestination, copyBytes )
+                                            : CopyMtaRowsThreaded2D( m_pRowCopyPool, pSource, sourcePitch, pDestination,
+                                                                     destinationPitch, rowBytes, rowCount );
+                        if ( bThreadedCopy )
+                            MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameUploadThreaded, true );
+                    }
+                    if ( !bThreadedCopy )
+                    {
+                        if ( sourcePitch == rowBytes && destinationPitch == rowBytes )
+                            std::memcpy( pDestination, pSource, copyBytes );
+                        else
+                        {
+                            for ( size_t y = 0; y < rowCount; ++y )
+                                std::memcpy( pDestination + y * destinationPitch, pSource + y * sourcePitch, rowBytes );
+                        }
+                    }
                 }
                 else
                 {
-                    std::memcpy( pDestinationRow, pSourceRow, rowBytes );
+                    for ( unsigned int y = 0; y < m_uiSourceHeight; ++y )
+                    {
+                        const unsigned char* pSourceRow = pSource + static_cast<size_t>( y ) * mapped.RowPitch;
+                        unsigned char* pDestinationRow = pDestination + static_cast<size_t>( y ) * locked.Pitch;
+
+                        if ( m_bSwizzle && !bSwapOnSample )
+                        {
+                            if ( forceOpaqueAlpha && !m_bFrameTextureOpaqueFormat )
+                                MtaPixelPack::SwapRedBlueForceOpaqueRow( pSourceRow, pDestinationRow, m_uiSourceWidth );
+                            else
+                                MtaPixelPack::SwapRedBlueRow( pSourceRow, pDestinationRow, m_uiSourceWidth );
+                        }
+                        else if ( forceOpaqueAlpha && !m_bFrameTextureOpaqueFormat )
+                        {
+                            MtaPixelPack::ForceOpaqueAlphaRow( pSourceRow, pDestinationRow, m_uiSourceWidth );
+                        }
+                        else
+                        {
+                            std::memcpy( pDestinationRow, pSourceRow, rowBytes );
+                        }
+                    }
                 }
             }
 
             bCopied = true;
-            m_bTextureHasFrame = true;
-            // Re-armed on success, else one transient failure silences that reason for good.
-            m_uiFrameCopyFailuresReported = 0;
-            m_ulConsecutiveFrameCopyFailures = 0;
         }
         else
         {
@@ -287,9 +565,31 @@ bool CMtaBridge::UploadReadback( bool forceOpaqueAlpha )
     }
 
     if ( bLocked )
-        m_pTexture9->UnlockRect( 0 );
+    {
+        const MtaPerf::ScopedTimer perfUnlock( MtaPerf::TimerMetric::UploadD3D9Unlock, perfEnabled );
+        pLockTexture9->UnlockRect( 0 );
+    }
 
     m_pContext->Unmap( m_pStaging, 0 );
+
+    if ( bCopied && m_pFrameStagingSys9 != nullptr )
+    {
+        const HRESULT hrUpdate = m_pDevice9->UpdateTexture( m_pFrameStagingSys9, m_pTexture9 );
+        if ( FAILED( hrUpdate ) )
+        {
+            bCopied = false;
+            m_bFrameTextureUploaded = false;
+            ReportFrameCopyFailure( FRAME_COPY_UPDATE_FAILED, "the staged frame could not be uploaded to the interface texture" );
+        }
+    }
+    if ( bCopied )
+    {
+        m_bTextureHasFrame = true;
+        m_bFrameTextureUploaded = true;
+        // Re-armed on success, else one transient failure silences that reason for good.
+        m_uiFrameCopyFailuresReported = 0;
+        m_ulConsecutiveFrameCopyFailures = 0;
+    }
 
     // Reported above. False says this frame did not replace the texture: a failed lock leaves it as it was, a discard grant empties it.
     return bCopied;
@@ -297,7 +597,8 @@ bool CMtaBridge::UploadReadback( bool forceOpaqueAlpha )
 
 CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
 {
-    const MtaPerf::ScopedTimer perfDrawAndPresent( MtaPerf::TimerMetric::CompositeDrawAndPresent );
+    const bool perfEnabled = MtaPerf::IsEnabled();
+    const MtaPerf::ScopedTimer perfDrawAndPresent( MtaPerf::TimerMetric::CompositeDrawAndPresent, perfEnabled );
     NoteFlightStage( EFlightStage::BridgeSceneBind );
     // Bound here rather than assumed, since the interface code inside present can leave another target behind.
     IDirect3DSurface9* pBackBuffer = nullptr;
@@ -328,6 +629,9 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
     }
 
     HRESULT hrBind = m_pDevice9->SetRenderTarget( 0, pBackBuffer );
+    IDirect3DSurface9* pPrevDSV9 = nullptr;
+    const HRESULT hrPrevDSV9 = SUCCEEDED( hrBind ) ? m_pDevice9->GetDepthStencilSurface( &pPrevDSV9 ) : E_FAIL;
+    const bool bPrevDSV9 = SUCCEEDED( hrPrevDSV9 );
 
     // The base depth surface goes on before the clear below runs. A clear that names the depth or stencil buffer fails
     // when the device has no depth buffer attached, and the buffer the interface passes test against has to hold the
@@ -352,7 +656,10 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
     if ( m_bSceneRanThisFrame )
     {
         if ( SUCCEEDED( hrBind ) )
-            pBackBuffer->GetDevice( &pRawDevice9 );
+        {
+            if ( FAILED( pBackBuffer->GetDevice( &pRawDevice9 ) ) || pRawDevice9 == nullptr )
+                ReleaseInterface( pRawDevice9 );
+        }
         m_bSceneRanThisFrame = false;
     }
 
@@ -385,41 +692,31 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
 
     IDirect3DDevice9* pSceneDev9 = ( pRawDevice9 != nullptr && pRawDevice9 != m_pDevice9 ) ? pRawDevice9 : m_pDevice9;
 
-    // Read caller state before the resize; hand-back restores these slots plus clean render/stage/sampler state.
+    // Read caller state before any write; hand-back restores these slots plus the exact render/stage/sampler snapshot.
     D3DVIEWPORT9 prevViewport{};
     IDirect3DVertexShader9* pPrevVertexShader9 = nullptr;
     IDirect3DPixelShader9* pPrevPixelShader9 = nullptr;
     IDirect3DBaseTexture9* pPrevTexture9 = nullptr;
+    IDirect3DVertexDeclaration9* pPrevVertexDecl9 = nullptr;
     DWORD prevFvf = 0;
-    DWORD prevTextureFactor = 0;
-    DWORD prevMinFilter = 0;
-    DWORD prevMagFilter = 0;
-    DWORD prevMipFilter = 0;
-    DWORD prevSrgbTexture = 0;
-    DWORD prevSrgbWrite = FALSE;
+    MtaD3D9BracketState savedBracketState;
+    MtaPerf::ScopedTimer perfStateRead( MtaPerf::TimerMetric::CompositeStateRead, perfEnabled );
+    CaptureMtaD3D9BracketState( m_pDevice9, savedBracketState );
     // Read on entry before any write resets these slots; keep each HRESULT so a refused read skips restore for that slot.
     const HRESULT hrViewport = m_pDevice9->GetViewport( &prevViewport );
     const HRESULT hrVertexShader = m_pDevice9->GetVertexShader( &pPrevVertexShader9 );
     const HRESULT hrPixelShader = m_pDevice9->GetPixelShader( &pPrevPixelShader9 );
     const HRESULT hrTexture = m_pDevice9->GetTexture( 0, &pPrevTexture9 );
     const HRESULT hrFvf = m_pDevice9->GetFVF( &prevFvf );
-    const HRESULT hrTextureFactor = m_pDevice9->GetRenderState( D3DRS_TEXTUREFACTOR, &prevTextureFactor );
-    const HRESULT hrMinFilter = m_pDevice9->GetSamplerState( 0, D3DSAMP_MINFILTER, &prevMinFilter );
-    const HRESULT hrMagFilter = m_pDevice9->GetSamplerState( 0, D3DSAMP_MAGFILTER, &prevMagFilter );
-    const HRESULT hrMipFilter = m_pDevice9->GetSamplerState( 0, D3DSAMP_MIPFILTER, &prevMipFilter );
-    const HRESULT hrSrgbTexture = m_pDevice9->GetSamplerState( 0, D3DSAMP_SRGBTEXTURE, &prevSrgbTexture );
-    const HRESULT hrSrgbWrite = m_pDevice9->GetRenderState( D3DRS_SRGBWRITEENABLE, &prevSrgbWrite );
+    const HRESULT hrVertexDecl = m_pDevice9->GetVertexDeclaration( &pPrevVertexDecl9 );
+    perfStateRead.End();
     const bool bPrevViewport = SUCCEEDED( hrViewport );
     const bool bPrevVertexShader = SUCCEEDED( hrVertexShader );
     const bool bPrevPixelShader = SUCCEEDED( hrPixelShader );
     const bool bPrevTexture = SUCCEEDED( hrTexture );
     const bool bPrevFvf = SUCCEEDED( hrFvf );
-    const bool bPrevTextureFactor = SUCCEEDED( hrTextureFactor );
-    const bool bPrevFilters = SUCCEEDED( hrMinFilter ) && SUCCEEDED( hrMagFilter ) && SUCCEEDED( hrMipFilter );
-    // Read the sRGB pair here; the hand-back restores them last since the clean write clears them.
-    const bool bPrevSrgbTexture = SUCCEEDED( hrSrgbTexture );
-    const bool bPrevSrgbWrite = SUCCEEDED( hrSrgbWrite );
-    const char* failedReadNames[11]{};
+    const bool bPrevVertexDecl = SUCCEEDED( hrVertexDecl );
+    const char* failedReadNames[12]{};
     unsigned int failedReadCount = 0;
     HRESULT hrReadRefused = S_OK;
     auto noteRead = [&hrReadRefused, &failedReadNames, &failedReadCount]( HRESULT hr, const char* pName )
@@ -437,12 +734,11 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
     noteRead( hrPixelShader, "pixel shader" );
     noteRead( hrTexture, "texture 0" );
     noteRead( hrFvf, "FVF" );
-    noteRead( hrTextureFactor, "texture factor" );
-    noteRead( hrMinFilter, "min filter" );
-    noteRead( hrMagFilter, "mag filter" );
-    noteRead( hrMipFilter, "mip filter" );
-    noteRead( hrSrgbTexture, "sRGB texture" );
-    noteRead( hrSrgbWrite, "sRGB write" );
+    noteRead( hrVertexDecl, "vertex declaration" );
+    noteRead( savedBracketState.firstReadFailure,
+              savedBracketState.firstReadFailureName != nullptr ? savedBracketState.firstReadFailureName
+                                                               : "render/stage/sampler state" );
+    noteRead( hrPrevDSV9, "depth stencil surface" );
     if ( FAILED( hrReadRefused ) )
     {
         if ( !m_bPresentStateReadFailedReported )
@@ -471,8 +767,7 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
     }
     auto restorePresentState = [this, &prevViewport, bPrevViewport, &pPrevVertexShader9, bPrevVertexShader,
                                 &pPrevPixelShader9, bPrevPixelShader, &pPrevTexture9, bPrevTexture, prevFvf, bPrevFvf,
-                                prevTextureFactor, bPrevTextureFactor, prevMinFilter, prevMagFilter, prevMipFilter,
-                                bPrevFilters, prevSrgbTexture, bPrevSrgbTexture, prevSrgbWrite, bPrevSrgbWrite]()
+                                &pPrevVertexDecl9, bPrevVertexDecl, &savedBracketState, &pPrevDSV9, bPrevDSV9]()
     {
         const MtaPerf::ScopedTimer perfPresentRestore( MtaPerf::TimerMetric::CompositePresentRestore );
         // Restore slots in the required order; track the 1st refused HRESULT so a failed hand-back is reported.
@@ -484,32 +779,33 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
         };
         if ( bPrevViewport )
             record( m_pDevice9->SetViewport( &prevViewport ) );
-        record( ApplyCleanD3D9RenderState9() );
+        const HRESULT hrBracketRestore = RestoreMtaD3D9BracketState( m_pDevice9, savedBracketState );
+        record( hrBracketRestore );
         record( RestoreMainD3D9Transforms() );
         if ( bPrevVertexShader )
             record( m_pDevice9->SetVertexShader( pPrevVertexShader9 ) );
         if ( bPrevPixelShader )
             record( m_pDevice9->SetPixelShader( pPrevPixelShader9 ) );
-        if ( bPrevFvf )
+        if ( bPrevVertexDecl )
+            record( m_pDevice9->SetVertexDeclaration( pPrevVertexDecl9 ) );
+        else if ( bPrevFvf )
             record( m_pDevice9->SetFVF( prevFvf ) );
         if ( bPrevTexture )
             record( m_pDevice9->SetTexture( 0, pPrevTexture9 ) );
-        if ( bPrevTextureFactor )
-            record( m_pDevice9->SetRenderState( D3DRS_TEXTUREFACTOR, prevTextureFactor ) );
-        if ( bPrevFilters )
+        // Present rebinds the base depth surface; hand the caller's depth surface back when it was actually read.
+        if ( bPrevDSV9 )
+            record( m_pDevice9->SetDepthStencilSurface( pPrevDSV9 ) );
+        if ( FAILED( savedBracketState.firstReadFailure ) || FAILED( hrBracketRestore ) )
         {
-            record( m_pDevice9->SetSamplerState( 0, D3DSAMP_MINFILTER, prevMinFilter ) );
-            record( m_pDevice9->SetSamplerState( 0, D3DSAMP_MAGFILTER, prevMagFilter ) );
-            record( m_pDevice9->SetSamplerState( 0, D3DSAMP_MIPFILTER, prevMipFilter ) );
+            if ( g_pStateMgr != nullptr )
+                g_pStateMgr->InvalidateStateCache();
         }
-        if ( bPrevSrgbTexture )
-            record( m_pDevice9->SetSamplerState( 0, D3DSAMP_SRGBTEXTURE, prevSrgbTexture ) );
-        if ( bPrevSrgbWrite )
-            record( m_pDevice9->SetRenderState( D3DRS_SRGBWRITEENABLE, prevSrgbWrite ) );
         // Release and null here; repeated failure paths would otherwise double Release.
         ReleaseInterface( pPrevVertexShader9 );
         ReleaseInterface( pPrevPixelShader9 );
         ReleaseInterface( pPrevTexture9 );
+        ReleaseInterface( pPrevVertexDecl9 );
+        ReleaseInterface( pPrevDSV9 );
         if ( FAILED( hrFirstRefused ) )
         {
             if ( !m_bPresentStateRestoreFailedReported )
@@ -534,7 +830,23 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
     viewport.Height = liveTargetHeight;
     viewport.MinZ = 0.0f;
     viewport.MaxZ = 1.0f;
-    m_pDevice9->SetViewport( &viewport );
+    const HRESULT hrPresentViewport = m_pDevice9->SetViewport( &viewport );
+    auto attachDefaultDepthForPresent = [this]() -> HRESULT
+    {
+        if ( m_pDefaultDSV9 == nullptr )
+            return S_OK;
+        const HRESULT hr = m_pDevice9->SetDepthStencilSurface( m_pDefaultDSV9 );
+        if ( FAILED( hr ) && !m_bDepthAttachRefusedReported )
+        {
+            char line[224];
+            snprintf( line, sizeof( line ),
+                      "MTA bridge: the device refused the base depth surface (0x%08lX), so the frame pass runs "
+                      "against the depth surface the device still holds",
+                      static_cast<unsigned long>( hr ) );
+            m_bDepthAttachRefusedReported = MtaDebugError( line );
+        }
+        return hr;
+    };
 
     // Only a lost device when the cooperative level says so. Any other refusal means a scene is already
     // open, which MTA reports as expected. Nothing is erased yet, so the buffer still holds a frame.
@@ -545,8 +857,7 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
         // Nothing below runs on this path, so the depth buffer the interface code works against is set again here. A
         // device left with no depth surface makes the engine's next draw fail depth testing rather than draw, and that
         // failure shows up in the scene rather than here.
-        if ( m_pDefaultDSV9 != nullptr )
-            m_pDevice9->SetDepthStencilSurface( m_pDefaultDSV9 );
+        attachDefaultDepthForPresent();
         ReleaseInterface( pRawDevice9 );
         const HRESULT hrCooperative = m_pDevice9->TestCooperativeLevel();
         if ( IsDeviceUnavailable( hrCooperative ) )
@@ -577,28 +888,44 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
     }
 
     // The device is shared with MTA's interface code, so nothing here is assumed about state.
-    m_pDevice9->SetVertexShader( nullptr );
-    m_pDevice9->SetPixelShader( nullptr );
-    m_pDevice9->SetFVF( SCREEN_VERTEX_FVF );
-    m_pDevice9->SetRenderState( D3DRS_LIGHTING, FALSE );
-    m_pDevice9->SetRenderState( D3DRS_ZENABLE, FALSE );
-    m_pDevice9->SetRenderState( D3DRS_CULLMODE, D3DCULL_NONE );
-    m_pDevice9->SetRenderState( D3DRS_ALPHABLENDENABLE, FALSE );
-    m_pDevice9->SetRenderState( D3DRS_SCISSORTESTENABLE, FALSE );
+    HRESULT hrQuadSetup = hrPresentViewport;
+    auto recordQuadSetup = [&hrQuadSetup]( HRESULT hr )
+    {
+        if ( FAILED( hr ) && SUCCEEDED( hrQuadSetup ) )
+            hrQuadSetup = hr;
+    };
+    recordQuadSetup( m_pDevice9->SetVertexShader( nullptr ) );
+    recordQuadSetup( m_pDevice9->SetPixelShader( nullptr ) );
+    recordQuadSetup( m_pDevice9->SetFVF( SCREEN_VERTEX_FVF ) );
+    recordQuadSetup( m_pDevice9->SetRenderState( D3DRS_LIGHTING, FALSE ) );
+    recordQuadSetup( m_pDevice9->SetRenderState( D3DRS_ZENABLE, FALSE ) );
+    recordQuadSetup( m_pDevice9->SetRenderState( D3DRS_DEPTHBIAS, 0 ) );
+    recordQuadSetup( m_pDevice9->SetRenderState( D3DRS_SLOPESCALEDEPTHBIAS, 0 ) );
+    recordQuadSetup( m_pDevice9->SetRenderState( D3DRS_CLIPPLANEENABLE, 0 ) );
+    recordQuadSetup( m_pDevice9->SetRenderState( D3DRS_CULLMODE, D3DCULL_NONE ) );
+    recordQuadSetup( m_pDevice9->SetRenderState( D3DRS_ALPHABLENDENABLE, FALSE ) );
+    recordQuadSetup( m_pDevice9->SetRenderState( D3DRS_SCISSORTESTENABLE, FALSE ) );
     // What the interface draws inside present leaves behind is inherited here, so the states that would move the quad are set.
-    m_pDevice9->SetRenderState( D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE | D3DCOLORWRITEENABLE_ALPHA );
-    m_pDevice9->SetRenderState( D3DRS_ALPHATESTENABLE, FALSE );
-    m_pDevice9->SetRenderState( D3DRS_STENCILENABLE, FALSE );
+    recordQuadSetup( m_pDevice9->SetRenderState( D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE | D3DCOLORWRITEENABLE_ALPHA ) );
+    recordQuadSetup( m_pDevice9->SetRenderState( D3DRS_ALPHATESTENABLE, FALSE ) );
+    recordQuadSetup( m_pDevice9->SetRenderState( D3DRS_STENCILENABLE, FALSE ) );
     // The material drawing turns fog on and its restore doesnt put it back, so it is off here.
-    m_pDevice9->SetRenderState( D3DRS_FOGENABLE, FALSE );
-    m_pDevice9->SetRenderState( D3DRS_TEXTUREFACTOR, 0xFFFFFFFF );
-    m_pDevice9->SetTextureStageState( 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1 );
-    m_pDevice9->SetTextureStageState( 0, D3DTSS_COLORARG1, D3DTA_TEXTURE );
-    m_pDevice9->SetTextureStageState( 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1 );
-    m_pDevice9->SetTextureStageState( 0, D3DTSS_ALPHAARG1, D3DTA_TFACTOR );
-    m_pDevice9->SetSamplerState( 0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR );
-    m_pDevice9->SetSamplerState( 0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR );
-    m_pDevice9->SetSamplerState( 0, D3DSAMP_MIPFILTER, D3DTEXF_NONE );
+    recordQuadSetup( m_pDevice9->SetRenderState( D3DRS_FOGENABLE, FALSE ) );
+    recordQuadSetup( m_pDevice9->SetRenderState( D3DRS_TEXTUREFACTOR, 0xFFFFFFFF ) );
+    recordQuadSetup( m_pDevice9->SetTextureStageState( 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1 ) );
+    recordQuadSetup( m_pDevice9->SetTextureStageState( 0, D3DTSS_COLORARG1, D3DTA_TEXTURE ) );
+    recordQuadSetup( m_pDevice9->SetTextureStageState( 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1 ) );
+    recordQuadSetup( m_pDevice9->SetTextureStageState( 0, D3DTSS_ALPHAARG1, D3DTA_TFACTOR ) );
+    recordQuadSetup( m_pDevice9->SetTextureStageState( 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE ) );
+    recordQuadSetup( m_pDevice9->SetTextureStageState( 0, D3DTSS_TEXCOORDINDEX, 0 ) );
+    for ( DWORD s = 1; s < 8; ++s )
+    {
+        recordQuadSetup( m_pDevice9->SetTextureStageState( s, D3DTSS_COLOROP, D3DTOP_DISABLE ) );
+        recordQuadSetup( m_pDevice9->SetTextureStageState( s, D3DTSS_ALPHAOP, D3DTOP_DISABLE ) );
+    }
+    recordQuadSetup( m_pDevice9->SetSamplerState( 0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR ) );
+    recordQuadSetup( m_pDevice9->SetSamplerState( 0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR ) );
+    recordQuadSetup( m_pDevice9->SetSamplerState( 0, D3DSAMP_MIPFILTER, D3DTEXF_NONE ) );
 
     // Only once depth is attached, since a clear naming depth fails without it. Depth only: the quad writes every colour
     // pixel and the failed-draw path clears colour instead, so later draws test an empty buffer, not last frame.
@@ -610,6 +937,7 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
     HRESULT hrClear = S_OK;
     if ( clearFlags != 0 )
     {
+        const MtaPerf::ScopedTimer perfClear( MtaPerf::TimerMetric::CompositeClear, perfEnabled );
         hrClear = m_pDevice9->Clear( 0, nullptr, clearFlags, D3DCOLOR_XRGB( 0, 0, 0 ), 1.0f, 0 );
         // A depth surface with no stencil bits refuses the pair, and depth alone still draws this frame.
         if ( FAILED( hrClear ) )
@@ -623,8 +951,7 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
         // The scene opened above is closed here too, so no arm leaves one open, and the depth buffer the interface code
         // works against is set again the same way it is on the success path.
         pSceneDev9->EndScene();
-        if ( m_pDefaultDSV9 != nullptr )
-            m_pDevice9->SetDepthStencilSurface( m_pDefaultDSV9 );
+        attachDefaultDepthForPresent();
         ReleaseInterface( pRawDevice9 );
         const HRESULT hrCooperativeClear = m_pDevice9->TestCooperativeLevel();
         if ( IsDeviceUnavailable( hrCooperativeClear ) )
@@ -645,13 +972,14 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
         return EMtaCompositeOutcome::Failed;
     }
 
-    // Clear matched sRGB read/write while the bridge draws, then restore before EndScene; unreadable slots stay untouched.
-    if ( bPrevSrgbTexture )
-        m_pDevice9->SetSamplerState( 0, D3DSAMP_SRGBTEXTURE, FALSE );
-    if ( bPrevSrgbWrite )
-        m_pDevice9->SetRenderState( D3DRS_SRGBWRITEENABLE, FALSE );
+    // Clear matched sRGB read/write while the bridge draws, then restore before EndScene; a failed read cannot leave
+    // either enabled, so both are written unconditionally and a refused write fails the quad closed.
+    const HRESULT hrSrgbTextureOff = m_pDevice9->SetSamplerState( 0, D3DSAMP_SRGBTEXTURE, FALSE );
+    const HRESULT hrSrgbWriteOff = m_pDevice9->SetRenderState( D3DRS_SRGBWRITEENABLE, FALSE );
+    recordQuadSetup( hrSrgbTextureOff );
+    recordQuadSetup( hrSrgbWriteOff );
 
-    m_pDevice9->SetTexture( 0, m_pTexture9 );
+    recordQuadSetup( m_pDevice9->SetTexture( 0, m_pTexture9 ) );
 
     // Half pixel offset lands on pixel centres, and the quad covers the live target so an older one is filled, not cornered.
     const float width = static_cast<float>( liveTargetWidth );
@@ -663,35 +991,85 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
         { width - 0.5f, height - 0.5f, 0.0f, 1.0f, 1.0f, 1.0f },
     };
     NoteFlightStage( EFlightStage::BridgeQuadDraw );
-    const HRESULT hrDrawQuad = m_pDevice9->DrawPrimitiveUP( D3DPT_TRIANGLESTRIP, 2, quad, sizeof( SScreenVertex ) );
+    HRESULT hrDrawQuad = E_FAIL;
+    HRESULT hrSwapBind = S_OK;
+    HRESULT hrSwapClear = S_OK;
+    {
+        const MtaPerf::ScopedTimer perfQuad( MtaPerf::TimerMetric::CompositeQuad, perfEnabled );
+        if ( FAILED( hrQuadSetup ) )
+        {
+            hrDrawQuad = hrQuadSetup;
+        }
+        else
+        {
+            hrSwapBind = m_bSwapOnSample
+                             ? ( m_pFrameSwapPS9 != nullptr ? m_pDevice9->SetPixelShader( m_pFrameSwapPS9 ) : E_FAIL )
+                             : S_OK;
+            if ( SUCCEEDED( hrSwapBind ) )
+                hrDrawQuad = m_pDevice9->DrawPrimitiveUP( D3DPT_TRIANGLESTRIP, 2, quad, sizeof( SScreenVertex ) );
+            if ( m_bSwapOnSample )
+                hrSwapClear = m_pDevice9->SetPixelShader( nullptr );
+        }
+    }
 
     m_pDevice9->SetTexture( 0, nullptr );
-    if ( bPrevSrgbTexture )
+    DWORD prevSrgbTexture = 0;
+    DWORD prevSrgbWrite = FALSE;
+    if ( GetCapturedMtaD3D9BracketSamplerState( savedBracketState, D3DSAMP_SRGBTEXTURE, prevSrgbTexture ) )
         m_pDevice9->SetSamplerState( 0, D3DSAMP_SRGBTEXTURE, prevSrgbTexture );
-    if ( bPrevSrgbWrite )
+    if ( GetCapturedMtaD3D9BracketRenderState( savedBracketState, D3DRS_SRGBWRITEENABLE, prevSrgbWrite ) )
         m_pDevice9->SetRenderState( D3DRS_SRGBWRITEENABLE, prevSrgbWrite );
     NoteFlightStage( EFlightStage::BridgeSceneEnd );
     const HRESULT hrEndScene = pSceneDev9->EndScene();
     ReleaseInterface( pRawDevice9 );
 
-    // Both results are read: a draw or EndScene that failed leaves the target undefined, since the swap effect discards it.
-    const bool bSceneDrawn = SUCCEEDED( hrDrawQuad ) && SUCCEEDED( hrEndScene );
+    // Draw, the swap-shader clear when one is used, and EndScene are all read: a failure leaves the target undefined,
+    // since the swap effect discards it.
+    const bool bSceneDrawn = SUCCEEDED( hrDrawQuad ) && SUCCEEDED( hrSwapClear ) && SUCCEEDED( hrEndScene );
     if ( bSceneDrawn )
     {
         m_bSceneDrawFailedReported = false;
     }
     else
     {
-        // The quad is the only colour writer here, so a failed draw leaves the target undefined; filled on this path only.
+        // A failed quad setup/draw or swap-shader clear leaves the scene unusable; filled on this path only.
         const HRESULT hrBlackClear = m_pDevice9->Clear( 0, nullptr, D3DCLEAR_TARGET, D3DCOLOR_XRGB( 0, 0, 0 ), 1.0f, 0 );
         if ( !m_bSceneDrawFailedReported )
         {
-            char line[256];
+            char drawLine[256];
+            if ( FAILED( hrQuadSetup ) )
+            {
+                snprintf( drawLine, sizeof( drawLine ),
+                          "the scene quad setup returned 0x%08lX, so the scene quad did not run and EndScene returned "
+                          "0x%08lX",
+                          static_cast<unsigned long>( hrQuadSetup ), static_cast<unsigned long>( hrEndScene ) );
+            }
+            else if ( !m_bSwapOnSample )
+            {
+                snprintf( drawLine, sizeof( drawLine ),
+                          "the scene quad returned 0x%08lX and EndScene returned 0x%08lX",
+                          static_cast<unsigned long>( hrDrawQuad ), static_cast<unsigned long>( hrEndScene ) );
+            }
+            else if ( FAILED( hrSwapBind ) )
+            {
+                snprintf( drawLine, sizeof( drawLine ),
+                          "binding the frame swap shader did not succeed (0x%08lX), so the scene quad did not run, "
+                          "clearing the frame swap shader returned 0x%08lX and EndScene returned 0x%08lX",
+                          static_cast<unsigned long>( hrSwapBind ), static_cast<unsigned long>( hrSwapClear ),
+                          static_cast<unsigned long>( hrEndScene ) );
+            }
+            else
+            {
+                snprintf( drawLine, sizeof( drawLine ),
+                          "the scene quad returned 0x%08lX, clearing the frame swap shader returned 0x%08lX and "
+                          "EndScene returned 0x%08lX",
+                          static_cast<unsigned long>( hrDrawQuad ), static_cast<unsigned long>( hrSwapClear ),
+                          static_cast<unsigned long>( hrEndScene ) );
+            }
+            char line[384];
             snprintf( line, sizeof( line ),
-                      "MTA bridge: the scene quad returned 0x%08lX and EndScene returned 0x%08lX, and filling the frame "
-                      "returned 0x%08lX, so the frame carries %s",
-                      static_cast<unsigned long>( hrDrawQuad ), static_cast<unsigned long>( hrEndScene ),
-                      static_cast<unsigned long>( hrBlackClear ),
+                      "MTA bridge: %s, and filling the frame returned 0x%08lX, so the frame carries %s",
+                      drawLine, static_cast<unsigned long>( hrBlackClear ),
                       SUCCEEDED( hrBlackClear ) ? "no scene" : "whatever the run left" );
             m_bSceneDrawFailedReported = MtaDebugError( line );
         }
@@ -700,12 +1078,15 @@ CMtaBridge::EMtaCompositeOutcome CMtaBridge::DrawAndPresent()
     // Present runs the interface code over the image, and that code works against the device's own depth buffer rather
     // than the one this function clears, so it is set again here. It is already on when the attach above succeeded, and
     // this is the only attempt left when the device refused that attach.
-    if ( m_pDefaultDSV9 != nullptr )
-        m_pDevice9->SetDepthStencilSurface( m_pDefaultDSV9 );
+    attachDefaultDepthForPresent();
 
     // Present runs MTA's handler, which raises the post frame pulse and draws the interface over the image.
     NoteFlightStage( EFlightStage::BridgePresent );
-    const HRESULT hrPresent = m_pDevice9->Present( nullptr, nullptr, nullptr, nullptr );
+    HRESULT hrPresent = E_FAIL;
+    {
+        const MtaPerf::ScopedTimer perfPresent( MtaPerf::TimerMetric::CompositePresent, perfEnabled );
+        hrPresent = m_pDevice9->Present( nullptr, nullptr, nullptr, nullptr );
+    }
     NoteFlightStage( EFlightStage::BridgePresentReturned );
     if ( IsDeviceUnavailable( hrPresent ) )
     {
@@ -751,15 +1132,201 @@ bool CMtaBridge::UploadBackBufferToTexture9( bool forceOpaqueAlpha )
         return false;
     }
 
+    if ( m_bFrameTextureUploaded && m_bTextureHasFrame )
+        return true;
+
     if ( m_bShared )
     {
-        // The whole point of the share: the frame moves on the card, so no staging copy, no map and no lock to stall on.
-        // Forced alpha belongs to the readback, which rewrites the pixels anyway; this route carries the bytes untouched.
         MtaPerf::Increment( MtaPerf::CounterMetric::UploadSharedCalls );
-        m_pContext->CopyResource( m_pShared, m_pBackBuffer );
+        if ( !forceOpaqueAlpha )
+        {
+            // The whole point of the share: the frame moves on the card, so no staging copy, no map and no lock to stall on.
+            m_pContext->CopyResource( m_pShared, m_pBackBuffer );
+            MtaPerf::Increment( MtaPerf::CounterMetric::UploadSharedFlushes );
+            m_pContext->Flush();
+            m_bTextureHasFrame = true;
+            m_bFrameTextureUploaded = true;
+            m_uiFrameCopyFailuresReported = 0;
+            m_ulConsecutiveFrameCopyFailures = 0;
+            return true;
+        }
+
+        // Forced alpha rewrites every pixel, so it runs an explicit GPU copy pass into an opaque-alpha target and then
+        // hands that result to the shared texture; a resource failure reports the copy failure instead of entering the
+        // readback route whose resources the shared route does not create.
+        bool bConversionReady = EnsureFullscreenPipeline11();
+        D3D11_TEXTURE2D_DESC sourceDesc{};
+        m_pBackBuffer->GetDesc( &sourceDesc );
+        auto releaseConversionResources = [this]()
+        {
+            ReleaseInterface( m_pSharedRTV11 );
+            ReleaseInterface( m_pSharedOpaque );
+            ReleaseInterface( m_pSharedUploadSRV11 );
+            ReleaseInterface( m_pSharedUploadSource );
+        };
+        auto resourceMatches = [&sourceDesc]( ID3D11Texture2D* pTexture )
+        {
+            if ( pTexture == nullptr )
+                return false;
+            D3D11_TEXTURE2D_DESC desc{};
+            pTexture->GetDesc( &desc );
+            return desc.Width == sourceDesc.Width && desc.Height == sourceDesc.Height && desc.Format == sourceDesc.Format;
+        };
+        if ( bConversionReady && ( !resourceMatches( m_pSharedUploadSource ) || !resourceMatches( m_pSharedOpaque ) ||
+                                   m_pSharedUploadSRV11 == nullptr || m_pSharedRTV11 == nullptr ) )
+            releaseConversionResources();
+        if ( bConversionReady && m_pSharedOpaquePS11 == nullptr )
+        {
+            CComPtr<ID3DBlob> psBlob;
+            if ( FAILED( D3DCompile( g_szSharedOpaquePS, std::strlen( g_szSharedOpaquePS ), "MtaSharedOpaquePS",
+                                     nullptr, nullptr, "PS", "ps_4_0", 0, 0, &psBlob, nullptr ) ) || !psBlob ||
+                 FAILED( m_pDevice->CreatePixelShader( psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr,
+                                                       &m_pSharedOpaquePS11 ) ) )
+            {
+                ReleaseInterface( m_pSharedOpaquePS11 );
+                bConversionReady = false;
+            }
+        }
+        if ( bConversionReady && m_pSharedUploadSource == nullptr )
+        {
+            D3D11_TEXTURE2D_DESC desc = sourceDesc;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            desc.CPUAccessFlags = 0;
+            desc.MiscFlags = 0;
+            if ( FAILED( m_pDevice->CreateTexture2D( &desc, nullptr, &m_pSharedUploadSource ) ) ||
+                 m_pSharedUploadSource == nullptr ||
+                 FAILED( m_pDevice->CreateShaderResourceView( m_pSharedUploadSource, nullptr, &m_pSharedUploadSRV11 ) ) ||
+                 m_pSharedUploadSRV11 == nullptr )
+            {
+                releaseConversionResources();
+                bConversionReady = false;
+            }
+        }
+        if ( bConversionReady && m_pSharedOpaque == nullptr )
+        {
+            D3D11_TEXTURE2D_DESC desc = sourceDesc;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+            desc.CPUAccessFlags = 0;
+            desc.MiscFlags = 0;
+            if ( FAILED( m_pDevice->CreateTexture2D( &desc, nullptr, &m_pSharedOpaque ) ) ||
+                 m_pSharedOpaque == nullptr ||
+                 FAILED( m_pDevice->CreateRenderTargetView( m_pSharedOpaque, nullptr, &m_pSharedRTV11 ) ) ||
+                 m_pSharedRTV11 == nullptr )
+            {
+                releaseConversionResources();
+                bConversionReady = false;
+            }
+        }
+        if ( !bConversionReady )
+        {
+            if ( !m_bSharedOpaqueFallbackReported )
+            {
+                const char* pFallbackOutcome = m_bTextureHasFrame
+                    ? "MTA bridge: the shared-route opaque-alpha conversion could not be created, so the whole frame the "
+                      "texture already holds is kept rather than reading back through resources the shared route does not create"
+                    : "MTA bridge: the shared-route opaque-alpha conversion could not be created, so the frame is left to "
+                      "the chain rather than reading back through resources the shared route does not create";
+                m_bSharedOpaqueFallbackReported = MtaDebugRecord( pFallbackOutcome );
+            }
+            ReportFrameCopyFailure( FRAME_COPY_SHARED_FALLBACK_FAILED,
+                                    "the shared-route opaque-alpha conversion could not be created, so the frame was not copied" );
+            return false;
+        }
+
+        ID3D11RenderTargetView* pSavedRTVs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+        ID3D11DepthStencilView* pSavedDSV = nullptr;
+        m_pContext->OMGetRenderTargets( D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, pSavedRTVs, &pSavedDSV );
+        UINT viewportCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        D3D11_VIEWPORT savedViewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+        m_pContext->RSGetViewports( &viewportCount, savedViewports );
+        ID3D11VertexShader* pSavedVS = nullptr;
+        ID3D11PixelShader* pSavedPS = nullptr;
+        ID3D11GeometryShader* pSavedGS = nullptr;
+        ID3D11HullShader* pSavedHS = nullptr;
+        ID3D11DomainShader* pSavedDS = nullptr;
+        m_pContext->VSGetShader( &pSavedVS, nullptr, nullptr );
+        m_pContext->PSGetShader( &pSavedPS, nullptr, nullptr );
+        m_pContext->GSGetShader( &pSavedGS, nullptr, nullptr );
+        m_pContext->HSGetShader( &pSavedHS, nullptr, nullptr );
+        m_pContext->DSGetShader( &pSavedDS, nullptr, nullptr );
+        ID3D11ShaderResourceView* pSavedSRV = nullptr;
+        ID3D11SamplerState* pSavedSampler = nullptr;
+        m_pContext->PSGetShaderResources( 0, 1, &pSavedSRV );
+        m_pContext->PSGetSamplers( 0, 1, &pSavedSampler );
+        ID3D11BlendState* pSavedBlend = nullptr;
+        float savedBlendFactor[4]{};
+        UINT savedSampleMask = 0xFFFFFFFF;
+        m_pContext->OMGetBlendState( &pSavedBlend, savedBlendFactor, &savedSampleMask );
+        ID3D11DepthStencilState* pSavedDepthState = nullptr;
+        UINT savedStencilRef = 0;
+        m_pContext->OMGetDepthStencilState( &pSavedDepthState, &savedStencilRef );
+        ID3D11RasterizerState* pSavedRaster = nullptr;
+        m_pContext->RSGetState( &pSavedRaster );
+        ID3D11InputLayout* pSavedLayout = nullptr;
+        m_pContext->IAGetInputLayout( &pSavedLayout );
+        D3D11_PRIMITIVE_TOPOLOGY savedTopology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+        m_pContext->IAGetPrimitiveTopology( &savedTopology );
+
+        m_pContext->CopyResource( m_pSharedUploadSource, m_pBackBuffer );
+        D3D11_VIEWPORT vp{};
+        vp.Width = static_cast<float>( sourceDesc.Width );
+        vp.Height = static_cast<float>( sourceDesc.Height );
+        vp.MaxDepth = 1.0f;
+        m_pContext->OMSetRenderTargets( 1, &m_pSharedRTV11, nullptr );
+        m_pContext->RSSetViewports( 1, &vp );
+        m_pContext->VSSetShader( m_pFullscreenVS11, nullptr, 0 );
+        m_pContext->PSSetShader( m_pSharedOpaquePS11, nullptr, 0 );
+        m_pContext->GSSetShader( nullptr, nullptr, 0 );
+        m_pContext->HSSetShader( nullptr, nullptr, 0 );
+        m_pContext->DSSetShader( nullptr, nullptr, 0 );
+        m_pContext->PSSetShaderResources( 0, 1, &m_pSharedUploadSRV11 );
+        m_pContext->PSSetSamplers( 0, 1, &m_pPointSampler11 );
+        m_pContext->IASetInputLayout( nullptr );
+        m_pContext->IASetPrimitiveTopology( D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST );
+        m_pContext->OMSetBlendState( m_pOpaqueBlend11, nullptr, 0xFFFFFFFF );
+        m_pContext->OMSetDepthStencilState( m_pNoDepthState11, 0 );
+        m_pContext->RSSetState( m_pNoCullState11 );
+        m_pContext->Draw( 3, 0 );
+
+        m_pContext->OMSetRenderTargets( D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, pSavedRTVs, pSavedDSV );
+        if ( viewportCount == 0u && g_pStateMgr != nullptr )
+            g_pStateMgr->InvalidateStateCache();
+        m_pContext->RSSetViewports( viewportCount, savedViewports );
+        m_pContext->VSSetShader( pSavedVS, nullptr, 0 );
+        m_pContext->PSSetShader( pSavedPS, nullptr, 0 );
+        m_pContext->GSSetShader( pSavedGS, nullptr, 0 );
+        m_pContext->HSSetShader( pSavedHS, nullptr, 0 );
+        m_pContext->DSSetShader( pSavedDS, nullptr, 0 );
+        m_pContext->PSSetShaderResources( 0, 1, &pSavedSRV );
+        m_pContext->PSSetSamplers( 0, 1, &pSavedSampler );
+        m_pContext->IASetInputLayout( pSavedLayout );
+        m_pContext->IASetPrimitiveTopology( savedTopology );
+        m_pContext->OMSetBlendState( pSavedBlend, savedBlendFactor, savedSampleMask );
+        m_pContext->OMSetDepthStencilState( pSavedDepthState, savedStencilRef );
+        m_pContext->RSSetState( pSavedRaster );
+        ReleaseInterface( pSavedRaster );
+        ReleaseInterface( pSavedDepthState );
+        ReleaseInterface( pSavedBlend );
+        ReleaseInterface( pSavedSampler );
+        ReleaseInterface( pSavedSRV );
+        ReleaseInterface( pSavedDS );
+        ReleaseInterface( pSavedHS );
+        ReleaseInterface( pSavedGS );
+        ReleaseInterface( pSavedPS );
+        ReleaseInterface( pSavedVS );
+        ReleaseInterface( pSavedDSV );
+        for ( auto*& pSavedRTV : pSavedRTVs )
+            ReleaseInterface( pSavedRTV );
+
+        m_pContext->CopyResource( m_pShared, m_pSharedOpaque );
         MtaPerf::Increment( MtaPerf::CounterMetric::UploadSharedFlushes );
         m_pContext->Flush();
         m_bTextureHasFrame = true;
+        m_bFrameTextureUploaded = true;
+        m_uiFrameCopyFailuresReported = 0;
+        m_ulConsecutiveFrameCopyFailures = 0;
         return true;
     }
 

@@ -3,10 +3,19 @@
 #include "MtaShaderBridgeInternal.h"
 
 #include <cstdint>
-#include <memory>
-#include <vector>
 
 constexpr DWORD kCaptureStageCount = 8;
+constexpr size_t kCapturePsSamplerSlotCount = 16;
+constexpr size_t kCaptureVsSamplerSlotCount = 4;
+constexpr size_t kCaptureVsSamplerSlotBase = kCapturePsSamplerSlotCount;
+constexpr size_t kCaptureSamplerSlotCount = kCapturePsSamplerSlotCount + kCaptureVsSamplerSlotCount;
+
+inline DWORD CaptureSamplerSlotStage( size_t slot )
+{
+    return slot < kCapturePsSamplerSlotCount
+               ? static_cast<DWORD>( slot )
+               : static_cast<DWORD>( D3DVERTEXTEXTURESAMPLER0 + static_cast<DWORD>( slot - kCaptureVsSamplerSlotBase ) );
+}
 
 // Shared table per state family for all passes; bBaseline marks written slots, others are read-only (stage 0 is saved/restored).
 struct SStateValue
@@ -42,6 +51,20 @@ constexpr SStateValue kCaptureRenderStates[] =
     { D3DRS_FOGENABLE, FALSE, true },
     { D3DRS_LOCALVIEWER, FALSE, true },
     { D3DRS_NORMALIZENORMALS, FALSE, true },
+    // Stencil state is written to a deterministic disabled baseline and restored differentially like the other render states.
+    { D3DRS_STENCILENABLE, FALSE, true },
+    { D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP, true },
+    { D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP, true },
+    { D3DRS_STENCILPASS, D3DSTENCILOP_KEEP, true },
+    { D3DRS_STENCILFUNC, D3DCMP_ALWAYS, true },
+    { D3DRS_STENCILREF, 0, true },
+    { D3DRS_STENCILMASK, 0xFFFFFFFF, true },
+    { D3DRS_STENCILWRITEMASK, 0xFFFFFFFF, true },
+    { D3DRS_TWOSIDEDSTENCILMODE, FALSE, true },
+    { D3DRS_CCW_STENCILFAIL, D3DSTENCILOP_KEEP, true },
+    { D3DRS_CCW_STENCILZFAIL, D3DSTENCILOP_KEEP, true },
+    { D3DRS_CCW_STENCILPASS, D3DSTENCILOP_KEEP, true },
+    { D3DRS_CCW_STENCILFUNC, D3DCMP_ALWAYS, true },
     // These 8 are read only; alpha test/depth bias are per-draw or layer state, and the rest feed replay constants.
     { D3DRS_ALPHATESTENABLE, FALSE, false },
     { D3DRS_ALPHAREF, 0, false },
@@ -64,6 +87,9 @@ constexpr SStateValue kCaptureSamplerStates[] =
     { D3DSAMP_ADDRESSW, D3DTADDRESS_WRAP, true },
     { D3DSAMP_MAXANISOTROPY, 1, true },
     { D3DSAMP_BORDERCOLOR, 0, true },
+    { D3DSAMP_MIPMAPLODBIAS, 0, true },
+    { D3DSAMP_MAXMIPLEVEL, 0, true },
+    { D3DSAMP_SRGBTEXTURE, FALSE, true },
 };
 
 // Stage-0 states read into fixed-function record; found-state saves/restores them around the baseline.
@@ -78,23 +104,24 @@ constexpr SStateValue kCaptureStageStates[] =
     { D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE, true },
 };
 
-// Read-ok masks hold 1 bit per slot; lists over 32 would silently lose the extra slots.
-static_assert( _countof( kCaptureRenderStates ) <= 32, "one bit per slot in a 32-bit mask" );
+// Read-ok masks hold 1 bit per slot; the render table is wider than 32 and uses a 64-bit mask.
+static_assert( _countof( kCaptureRenderStates ) <= 64, "one bit per slot in a 64-bit mask" );
 static_assert( _countof( kCaptureSamplerStates ) <= 32, "one bit per slot in a 32-bit mask" );
 static_assert( _countof( kCaptureStageStates ) <= 32, "one bit per slot in a 32-bit mask" );
+static_assert( kCaptureSamplerSlotCount <= 32, "one bit per sampler slot in a 32-bit mask" );
 
 // Caller state saved before baseline; failed reads keep bits clear so restore writes only observed values.
 struct SFoundCaptureState9
 {
     DWORD               renderState[ _countof( kCaptureRenderStates ) ] = {};
-    DWORD               samplerState[ kCaptureStageCount ][ _countof( kCaptureSamplerStates ) ] = {};
+    DWORD               samplerState[ kCaptureSamplerSlotCount ][ _countof( kCaptureSamplerStates ) ] = {};
     DWORD               stageState[ _countof( kCaptureStageStates ) ] = {};
-    uint32_t            renderReadOk = 0;
-    uint32_t            samplerReadOk[ kCaptureStageCount ] = {};
+    uint64_t renderReadOk = 0;
+    uint32_t            samplerReadOk[ kCaptureSamplerSlotCount ] = {};
     uint32_t            stageReadOk = 0;
     // Holds GetTexture's reference so restore can rebind a texture the caller still owns.
-    IDirect3DBaseTexture9* texture[ kCaptureStageCount ] = {};
-    bool                textureReadOk[ kCaptureStageCount ] = {};
+    IDirect3DBaseTexture9* texture[ kCaptureSamplerSlotCount ] = {};
+    bool                textureReadOk[ kCaptureSamplerSlotCount ] = {};
 };
 
 // Refusals tracked per state family so 1 family's failure doesnt hide another; 1st HRESULT is kept for reporting.
@@ -134,10 +161,10 @@ void ReleaseFoundCaptureState9( SFoundCaptureState9& found );
 // Writes back only entries whose final state is not provably the found value: a captured raw value equal to found
 // skips when the baseline matches found or the state is read-only; an entry whose raw value is absent (failed read
 // or stage outside the captured range) is written back, except a sampler state outside the captured range whose
-// baseline already equals found. stageMask has bit s set for every stage in the captured range.
+// baseline already equals found. stageMask has one bit per unified sampler slot (0-15 PS, 16-19 VS) in range.
 SFoundStateTransferResult RestoreFoundCaptureStateDifferences( IDirect3DDevice9* pDev9,
                                                                const SFoundCaptureState9& found,
-                                                               const DWORD* rawRender, uint32_t rawRenderOk,
+                                                               const DWORD* rawRender, uint64_t rawRenderOk,
                                                                const DWORD* rawStage, uint32_t rawStageOk,
                                                                const DWORD* rawSampler, const uint32_t* rawSamplerOk,
                                                                uint32_t stageMask, uint32_t textureRestoreMask );
@@ -155,7 +182,7 @@ SBaselineWriteResult ApplyCleanD3D9CaptureBaseline( IDirect3DDevice9* pDev9, con
 struct CapturedPassDraw
 {
     EMtaVertexFormat         vertexFormat = EMtaVertexFormat::Simple;
-    // Discriminated by the data: vb plus vbStride/vbOffset, or a non-null inlineGeometry, which the replay prefers.
+    // Discriminated by the data: hasInlineGeometry selects the frame arenas; otherwise vb plus vbStride/vbOffset.
     ID3D11Buffer*            vb = nullptr;
     UINT                     vbStride = 0;
     UINT                     vbOffset = 0;
@@ -170,26 +197,37 @@ struct CapturedPassDraw
     UINT                     vertexCount = 0;
     bool                     indexed = true;
 
-    // Null unless the draw arrived with its geometry in memory. Shared, not copied: every pass of 1 draw repeats it.
-    std::shared_ptr<const SInlineGeometry> inlineGeometry;
+    // Inline geometry is copied once into Impl::inlineVertexArena/inlineIndexArena for the frame; these name that
+    // slice, and every pass of 1 draw repeats the same offsets instead of copying the geometry.
+    bool                     hasInlineGeometry = false;
+    uint32_t                 inlineVertexOffset = 0;
+    uint32_t                 inlineIndexOffset = 0;
     // Held in Impl::skinBoneArena by offset: over 3 kB and empty on unskinned draws, so it stays out of every copy.
     bool                     hasSkinBones = false;
     uint32_t                 boneOffset = 0;
 
+    // Byte offset and used byte count in the frame's compact constant arenas. size 0 means the shader reads none of
+    // that stage's D3D9 constant table; unproven ranges and the fixed-function VS use the full struct, the
+    // fixed-function PS uses its fixed metadata prefix, and proven ranges use the fields their generated shader reads.
     uint32_t                 vsConstOffset = 0;
+    uint32_t                 vsConstSize = 0;
     uint32_t                 psConstOffset = 0;
+    uint32_t                 psConstSize = 0;
     ID3D11VertexShader*      dx11VS = nullptr;
     ID3D11InputLayout*       dx11IL = nullptr;
     ID3D11PixelShader*       dx11PS = nullptr;
     // Copied onto each queued draw from the compile-time classification; 0xFFFFFFFF means the shader was never classified.
     uint32_t                 writesColorMask = 0xFFFFFFFFu;
-    // Highest stage below kCaptureStageCount named by the translated shaders' sampler masks, plus one; higher mask bits
-    // are ignored, and stages above stageCount are not bound or captured.
-    uint8_t                  stageCount = 8;
+    // PS mask covers s0-s15; VS mask covers the four D3D9 vertex-texture sampler stages 257-260 (bits 0-3).
+    // Unified sampler arrays store PS slots 0-15 followed by VS slots 16-19.
+    uint16_t                 vsSamplerMask = 0u;
+    uint16_t                 psSamplerMask = 1u;
+    bool                     replayAdmitted = false;
 
-    ID3D11ShaderResourceView* srvs[8]{};
-    bool                      usesDepthBuffer[8]{};
-    SamplerStateKey           samplers[8]{};
+    ID3D11ShaderResourceView* srvs[kCaptureSamplerSlotCount]{};
+    bool                      usesDepthBuffer[kCaptureSamplerSlotCount]{};
+    uint32_t                  depthBufferMask = 0;
+    SamplerStateKey           samplers[kCaptureSamplerSlotCount]{};
 
     BlendStateKey            blendKey{};
     DepthStateKey            depthKey{};
@@ -204,89 +242,86 @@ struct CapturedPassDraw
     uint8_t                  stencilRef = 0;
 };
 
-// A single bit per reason the replay reports a queued draw it could not reproduce. Each reaches the log once per session.
-// Bits 0-63 are assigned except bit 20, which stays free; shared bits are noted at their declarations.
+// A distinct diagnostic cause. The reporter is cause-keyed by (issue, message) rather than a one-shot bit, so
+// causes that intentionally share an enum entry still each reach the log once while the cache has room.
 enum EReplayIssue : uint64_t
 {
-    ReplayIssueNoShaders = 1u << 0,
-    // Both shapes of a mask the replay cannot serve - more than 1 target, or none - share 1 bit; the message names the mask.
-    ReplayIssueMultiTarget = 1u << 1,
-    ReplayIssueVertexData = 1u << 2,
-    ReplayIssueIndexData = 1u << 3,
-    ReplayIssueConstantData = 1u << 4,
-    ReplayIssueStateObject = 1u << 5,
-    ReplayIssueDepthView = 1u << 6,
-    ReplayIssueDepthRefresh = 1u << 7,
-    ReplayIssueScissorRect = 1u << 8,
-    ReplayIssueSamplerState = 1u << 9,
-    ReplayIssueStencilTarget = 1u << 10,
-    // Apart from the rectangle bit: that one says a rectangle was captured against another extent, this says none was found.
-    ReplayIssueScissorRestore = 1u << 11,
-    ReplayIssueScissorUnread = 1u << 12,
-    // The baseline is written straight onto the live device, so a baseline that cannot be recorded is a refusal, not a degraded capture.
-    ReplayIssueCaptureBaseline = 1u << 13,
-    // A failed mirror samples nothing, while an untextured stage takes the diffuse colour. Its own bit so the 2 arent confused.
-    ReplayIssueTextureMirror = 1u << 14,
-    // A restore the destructor couldnt perform leaves the replayed draw's entity installed for whatever runs next.
-    ReplayIssueEntityContextRestore = 1u << 15,
-    // The queue is refused before any draw when the bridge is gone or the device is not there. 2 bits, since they read as different causes.
-    ReplayIssueReplayBridgeGone = 1u << 16,
-    ReplayIssueReplayDeviceGone = 1u << 17,
-    ReplayIssueReplayNoCamera = 1u << 18,
-    // Every reachable shader is classified where it is compiled and the mask travels on its draw record; 0xFFFFFFFF
-    // means never classified, not single-target.
-    ReplayIssueColorMaskUnclassified = 1u << 19,
-    // Bit 20 is unused after the color-mask publication index was retired.
-    // A skinned draw whose bone set is no longer in the frame arena. Never expected, since the queue outlives no frame.
-    ReplayIssueSkinBones = 1u << 21,
-    // Shared mirror open failures keep the mirror on readback; 2 refusal causes get 2 bits.
-    ReplayIssueSharedMirrorOpen = 1u << 22,
-    ReplayIssueSharedMirrorLevel = 1u << 23,
-    // Per-draw state read failed; replay still runs with defaults. Also covers vertex-declaration reads.
-    ReplayIssueStateRead = 1u << 24,
-    // Capture's baseline write failed after per-device setup, so 1 draw replayed on a partial baseline.
-    ReplayIssueCaptureBaselineWrite = 1u << 25,
-    // Read families have separate bits; view/projection share 1, so either is named but a later failure is silent.
-    ReplayIssueSceneTransformRead = 1u << 26,
-    ReplayIssueTextureTransformRead = 1u << 27,
-    ReplayIssueSamplerRead = 1u << 28,
-    ReplayIssueStageStateRead = 1u << 29,
-    ReplayIssueFoundRenderRead = 1u << 30,
-    ReplayIssueFoundSamplerRead = 1u << 31,
-    // Reflected replica outputs disagree with the assembly parse, so the stored colour mask is wrong.
-    ReplayIssueColorMaskReflectedDisagree = 1ull << 32,
-    // Stage-0 probe couldnt read the original binding; capture still uses its token, but the device's own pointer is unknown.
-    ReplayIssueStage0ProbeRead = 1ull << 33,
-    ReplayIssuePassBegin = 1ull << 34,
-    ReplayIssueShaderObjectRead = 1ull << 35,
-    ReplayIssueLightEnableRead = 1ull << 36,
-    ReplayIssueFoundStageRead = 1ull << 37,
-    ReplayIssueFoundTextureRead = 1ull << 38,
-    ReplayIssueVSDisassemble = 1ull << 39,
-    ReplayIssuePSDisassemble = 1ull << 40,
-    ReplayIssueVSFloatConstantRead = 1ull << 41,
-    ReplayIssueVSIntConstantRead = 1ull << 42,
-    ReplayIssueVSBoolConstantRead = 1ull << 43,
-    ReplayIssuePSFloatConstantRead = 1ull << 44,
-    ReplayIssuePSIntConstantRead = 1ull << 45,
-    ReplayIssuePSBoolConstantRead = 1ull << 46,
-    ReplayIssueStageTextureRead0 = 1ull << 47,
-    ReplayIssueStageTextureRead1 = 1ull << 48,
-    ReplayIssueStageTextureRead2 = 1ull << 49,
-    ReplayIssueStageTextureRead3 = 1ull << 50,
-    ReplayIssueStageTextureRead4 = 1ull << 51,
-    ReplayIssueStageTextureRead5 = 1ull << 52,
-    ReplayIssueStageTextureRead6 = 1ull << 53,
-    ReplayIssueStageTextureRead7 = 1ull << 54,
-    ReplayIssueFoundRenderRestore = 1ull << 55,
-    ReplayIssueFoundSamplerRestore = 1ull << 56,
-    ReplayIssueFoundStageRestore = 1ull << 57,
-    ReplayIssueFoundTextureRestore = 1ull << 58,
-    ReplayIssueStage0ProbeBind = 1ull << 59,
-    ReplayIssueStage0ProbeRestore = 1ull << 60,
-    ReplayIssueDeclarationWrite = 1ull << 61,
-    ReplayIssueSceneOverrideHandback = 1ull << 62,
-    ReplayIssueMaterialRestore = 1ull << 63,
+    ReplayIssueNoShaders = 0,
+    ReplayIssueMultiTarget,
+    ReplayIssueVertexData,
+    ReplayIssueIndexData,
+    ReplayIssueConstantData,
+    ReplayIssueStateObject,
+    ReplayIssueDepthView,
+    ReplayIssueDepthRefresh,
+    ReplayIssueScissorRect,
+    ReplayIssueSamplerState,
+    ReplayIssueStencilTarget,
+    ReplayIssueScissorRestore,
+    ReplayIssueScissorUnread,
+    ReplayIssueCaptureBaseline,
+    ReplayIssueTextureMirror,
+    ReplayIssueEntityContextRestore,
+    ReplayIssueReplayBridgeGone,
+    ReplayIssueReplayDeviceGone,
+    ReplayIssueReplayNoCamera,
+    ReplayIssueColorMaskUnclassified,
+    ReplayIssueReplayArenaFallback,
+    ReplayIssueSkinBones,
+    ReplayIssueSharedMirrorOpen,
+    ReplayIssueSharedMirrorLevel,
+    ReplayIssueStateRead,
+    ReplayIssueCaptureBaselineWrite,
+    ReplayIssueSceneTransformRead,
+    ReplayIssueTextureTransformRead,
+    ReplayIssueSamplerRead,
+    ReplayIssueStageStateRead,
+    ReplayIssueFoundRenderRead,
+    ReplayIssueFoundSamplerRead,
+    ReplayIssueColorMaskReflectedDisagree,
+    ReplayIssueStage0ProbeRead,
+    ReplayIssuePassBegin,
+    ReplayIssueShaderObjectRead,
+    ReplayIssueLightEnableRead,
+    ReplayIssueFoundStageRead,
+    ReplayIssueFoundTextureRead,
+    ReplayIssueVSDisassemble,
+    ReplayIssuePSDisassemble,
+    ReplayIssueVSFloatConstantRead,
+    ReplayIssueVSIntConstantRead,
+    ReplayIssueVSBoolConstantRead,
+    ReplayIssuePSFloatConstantRead,
+    ReplayIssuePSIntConstantRead,
+    ReplayIssuePSBoolConstantRead,
+    ReplayIssueStageTextureRead,
+    ReplayIssueFoundRenderRestore,
+    ReplayIssueFoundSamplerRestore,
+    ReplayIssueFoundStageRestore,
+    ReplayIssueFoundTextureRestore,
+    ReplayIssueStage0ProbeBind,
+    ReplayIssueStage0ProbeRestore,
+    ReplayIssueDeclarationWrite,
+    ReplayIssueSceneOverrideHandback,
+    ReplayIssueMaterialRestore,
+    ReplayIssueShaderTranslate,
+    ReplayIssueColorMaskReflectionFailed,
+    ReplayIssuePassEnd,
+    ReplayIssuePassEndPass,
+    ReplayIssueMaterialRead,
+    ReplayIssueMaterialOverride,
+    ReplayIssueSceneOverrideWrite,
+    ReplayIssueFixedFunctionMultiStage,
+    ReplayIssueTextureFormatUnsupported,
+    ReplayIssueVolumeTextureUnsupported,
+    ReplayIssueSrgbUnsupportedFormat,
+    ReplayIssueDefaultPoolMirrorUnrefreshable,
+    ReplayIssuePSFloatRunRead,
+    ReplayIssueStage0TokenCreate,
+    ReplayIssueStage0TokenBind,
+    ReplayIssueEffectWrapperUnverified,
+    ReplayIssueEffectCallReentrant,
+    ReplayIssueEffectCallException,
+    ReplayIssueEffectBegin,
 };
 
 // Both named because the quantity is written in 4 places - initial value, reset, caps derivation and the clamp on the read.
@@ -304,10 +339,19 @@ constexpr unsigned int kPruneIntervalFrames  = 60u;
 
 // Slots in the replay's dynamic-buffer ring: a slot grows by releasing its buffer, so sharing 1 drops a buffer a draw bound.
 constexpr size_t kReplayRingDepth = 8u;
-constexpr size_t kPassStateMemoSlots = 16u;
+// D3D11.1 constant-buffer slicing limits: pNumConstants counts 16-byte constants, the maximum is 4096 constants
+// (64 KB), and offsets/counts must be multiples of 16 constants (256 bytes).
+constexpr UINT kReplayConstantChunkBytes = 4096u * 16u;
+constexpr UINT kReplayConstantSliceAlign = 16u * 16u;
+static_assert( kReplayConstantChunkBytes == 65536u, "one offset-binding chunk holds the 4096-constant limit" );
+static_assert( kReplayConstantSliceAlign == 256u, "offset binding requires 16-constant alignment" );
+// Bounds on frame-lifetime GPU arena retention: above these the whole arena path falls back to the ring buffers.
+constexpr size_t kReplayArenaMaxChunks = 64u;
+constexpr uint64_t kReplayArenaMaxVBBytes = 8ull * 1024ull * 1024ull;
+constexpr uint64_t kReplayArenaMaxIBBytes = 4ull * 1024ull * 1024ull;
 
-// The resolver cant prove effect entry arity, so these thunks save/restore esp around each call. They are naked,
-// file-scope, not reentrant (D3DX code cant re-enter), and use 1 global slot since naked code has no saved register.
+// Effect wrappers are validated as forwarding thunks before these documented-signature calls are used. The thunks
+// save/restore esp so callee stack cleanup cannot corrupt the caller; CaptureShaderItemPasses guards reentrancy.
 inline uintptr_t g_mtaCallStackSlot = 0;
 
 #pragma warning( push )
@@ -327,18 +371,16 @@ __declspec( naked ) inline void MtaCallVoidThisCall( void* pfn, void* pThis )
     }
 }
 
-// __cdecl stack: ret, pfn, pThis, pPasses, dwFlags, bSaveState; 3 pushes read 20 bytes above current esp each.
-__declspec( naked ) inline HRESULT MtaCallBeginThisCall( void* pfn, void* pThis, unsigned int* pPasses,
-                                                         DWORD dwFlags, bool bSaveState )
+// __cdecl stack: ret, pfn, pThis, pPasses, dwFlags; callee receives documented Begin(pPasses, Flags).
+__declspec( naked ) inline HRESULT MtaCallBeginThisCall( void* pfn, void* pThis, unsigned int* pPasses, DWORD dwFlags )
 {
     __asm
     {
         mov  eax, [ esp + 4 ]
         mov  ecx, [ esp + 8 ]
         mov  dword ptr [ g_mtaCallStackSlot ], esp
-        push [ esp + 20 ]
-        push [ esp + 20 ]
-        push [ esp + 20 ]
+        push [ esp + 16 ]
+        push [ esp + 16 ]
         call eax
         mov  ecx, dword ptr [ g_mtaCallStackSlot ]
         mov  esp, ecx
@@ -346,15 +388,14 @@ __declspec( naked ) inline HRESULT MtaCallBeginThisCall( void* pfn, void* pThis,
     }
 }
 
-// __cdecl stack: ret, pfn, pThis, bSaveState.
-__declspec( naked ) inline HRESULT MtaCallEndThisCall( void* pfn, void* pThis, bool bSaveState )
+// __cdecl stack: ret, pfn, pThis; documented End() takes no arguments.
+__declspec( naked ) inline HRESULT MtaCallEndThisCall( void* pfn, void* pThis )
 {
     __asm
     {
         mov  eax, [ esp + 4 ]
         mov  ecx, [ esp + 8 ]
         mov  dword ptr [ g_mtaCallStackSlot ], esp
-        push [ esp + 12 ]
         call eax
         mov  ecx, dword ptr [ g_mtaCallStackSlot ]
         mov  esp, ecx

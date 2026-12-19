@@ -10,8 +10,11 @@ bool CMtaShaderBridge::TranslateD3D9AsmToSM4HLSL( const char*  asmText,
                                                   std::string& outHlsl,
                                                   std::string& outErr,
                                                   unsigned*    outColorMask,
-                                                  unsigned*    outSamplerMask )
+                                                  unsigned*    outSamplerMask,
+                                                  MtaShaderConstantUsage* outConstantUsage )
 {
+    if ( outConstantUsage != nullptr )
+        *outConstantUsage = MtaShaderConstantUsage{};
     if ( asmText == nullptr || asmText[0] == '\0' )
     {
         outErr = "Empty assembly text";
@@ -39,6 +42,7 @@ bool CMtaShaderBridge::TranslateD3D9AsmToSM4HLSL( const char*  asmText,
 
     std::ostringstream body;
     std::vector<int> loopCounterStack;
+    std::vector<std::string> loopExprStack;
     int uniqueLoopId = 0;
 
     bool seenShaderModel = false;
@@ -101,7 +105,12 @@ bool CMtaShaderBridge::TranslateD3D9AsmToSM4HLSL( const char*  asmText,
             if ( ops.empty() )
                 continue;
             const std::string target = ToLowerAscii( ops[0] );
-            if ( opFull == "dcl_2d" || opFull == "dcl_cube" || opFull == "dcl_volume" )
+            if ( opFull == "dcl_volume" )
+            {
+                outErr = "Volume textures (dcl_volume) are not supported by the replay shader translator";
+                return false;
+            }
+            if ( opFull == "dcl_2d" || opFull == "dcl_cube" )
             {
                 const size_t sIdxPos = target.find( 's' );
                 if ( sIdxPos != std::string::npos )
@@ -111,7 +120,6 @@ bool CMtaShaderBridge::TranslateD3D9AsmToSM4HLSL( const char*  asmText,
                     {
                         st.samplerUsed[sIdx] = true;
                         st.samplerKinds[sIdx] = ( opFull == "dcl_cube" ) ? AsmTranslatorState::ESamplerKind::SCube
-                                              : ( opFull == "dcl_volume" ) ? AsmTranslatorState::ESamplerKind::SVolume
                                               : AsmTranslatorState::ESamplerKind::S2D;
                     }
                 }
@@ -192,42 +200,97 @@ bool CMtaShaderBridge::TranslateD3D9AsmToSM4HLSL( const char*  asmText,
 
         auto ops = SplitOperands( opsStr );
 
+        // Relative addressing in the replay is limited to full constant-register forms; input/output register forms
+        // such as PS v2[aL] or VS o[aL] cannot be represented by the generated SM4 body, and malformed brackets must not
+        // be read as constants.
+        for ( const std::string& operand : ops )
+        {
+            const size_t brOpen = operand.find( '[' );
+            if ( brOpen == std::string::npos )
+                continue;
+            std::string prefix = TrimWhitespace( ToLowerAscii( operand.substr( 0, brOpen ) ) );
+            if ( prefix.rfind( "1-", 0 ) == 0 )
+                prefix = TrimWhitespace( prefix.substr( 2 ) );
+            if ( !prefix.empty() && prefix[0] == '-' )
+                prefix = TrimWhitespace( prefix.substr( 1 ) );
+            if ( prefix.empty() )
+            {
+                outErr = "Malformed relative register addressing: " + rawLine;
+                return false;
+            }
+            bool supported = prefix[0] == 'c';
+            if ( supported )
+            {
+                for ( size_t k = 1; k < prefix.size(); ++k )
+                {
+                    if ( !std::isdigit( static_cast<unsigned char>( prefix[k] ) ) )
+                    {
+                        supported = false;
+                        break;
+                    }
+                }
+            }
+            if ( !supported )
+            {
+                outErr = "Unsupported relative register addressing (only constant registers are supported): " + rawLine;
+                return false;
+            }
+            const size_t brClose = operand.find( ']', brOpen );
+            if ( brClose == std::string::npos )
+            {
+                outErr = "Malformed relative register addressing: " + rawLine;
+                return false;
+            }
+            const std::string indexExpr = TrimWhitespace( operand.substr( brOpen + 1, brClose - brOpen - 1 ) );
+            if ( indexExpr.empty() || !AsmTranslatorState::IsValidRelativeIndexExpression( indexExpr ) )
+            {
+                outErr = "Malformed relative index expression: " + rawLine;
+                return false;
+            }
+        }
+
         if ( op == "def" && ops.size() >= 2 )
         {
-            std::string reg = ToLowerAscii( ops[0] );
-            if ( reg.size() >= 2 && reg[0] == 'c' )
+            const std::string reg = ToLowerAscii( TrimWhitespace( ops[0] ) );
+            if ( !AsmTranslatorState::IsLiteralRegisterToken( reg, 'c' ) )
             {
-                const int idx = std::atoi( reg.c_str() + 1 );
-                std::string vals[4] = { "0.0f", "0.0f", "0.0f", "0.0f" };
-                for ( size_t k = 0; k < 4 && ( k + 1 ) < ops.size(); ++k )
-                    vals[k] = BuildD3D9FloatLiteral( ops[k + 1] );
-                st.defFloatConsts[idx] = "float4(" + vals[0] + ", " + vals[1] + ", " + vals[2] + ", " + vals[3] + ")";
+                outErr = "Bad def destination register: " + rawLine;
+                return false;
             }
+            const int idx = std::atoi( reg.c_str() + 1 );
+            std::string vals[4] = { "0.0f", "0.0f", "0.0f", "0.0f" };
+            for ( size_t k = 0; k < 4 && ( k + 1 ) < ops.size(); ++k )
+                vals[k] = BuildD3D9FloatLiteral( ops[k + 1] );
+            st.defFloatConsts[idx] = "float4(" + vals[0] + ", " + vals[1] + ", " + vals[2] + ", " + vals[3] + ")";
             continue;
         }
         if ( op == "defi" && ops.size() >= 2 )
         {
-            std::string reg = ToLowerAscii( ops[0] );
-            if ( reg.size() >= 2 && reg[0] == 'i' )
+            const std::string reg = ToLowerAscii( TrimWhitespace( ops[0] ) );
+            if ( !AsmTranslatorState::IsLiteralRegisterToken( reg, 'i' ) )
             {
-                const int idx = std::atoi( reg.c_str() + 1 );
-                std::string vals[4] = { "0", "0", "0", "0" };
-                for ( size_t k = 0; k < 4 && ( k + 1 ) < ops.size(); ++k )
-                    vals[k] = "int(" + ops[k + 1] + ")";
-                st.defIntConsts[idx] = "int4(" + vals[0] + ", " + vals[1] + ", " + vals[2] + ", " + vals[3] + ")";
+                outErr = "Bad defi destination register: " + rawLine;
+                return false;
             }
+            const int idx = std::atoi( reg.c_str() + 1 );
+            std::string vals[4] = { "0", "0", "0", "0" };
+            for ( size_t k = 0; k < 4 && ( k + 1 ) < ops.size(); ++k )
+                vals[k] = "int(" + ops[k + 1] + ")";
+            st.defIntConsts[idx] = "int4(" + vals[0] + ", " + vals[1] + ", " + vals[2] + ", " + vals[3] + ")";
             continue;
         }
         if ( op == "defb" && ops.size() >= 2 )
         {
-            std::string reg = ToLowerAscii( ops[0] );
-            if ( reg.size() >= 2 && reg[0] == 'b' )
+            const std::string reg = ToLowerAscii( TrimWhitespace( ops[0] ) );
+            if ( !AsmTranslatorState::IsLiteralRegisterToken( reg, 'b' ) )
             {
-                const int idx = std::atoi( reg.c_str() + 1 );
-                const std::string v = ToLowerAscii( ops[1] );
-                st.defBoolConsts[idx] = ( v == "true" || v == "1" ) ? "float4(1.0, 1.0, 1.0, 1.0)"
-                                                                   : "float4(0.0, 0.0, 0.0, 0.0)";
+                outErr = "Bad defb destination register: " + rawLine;
+                return false;
             }
+            const int idx = std::atoi( reg.c_str() + 1 );
+            const std::string v = ToLowerAscii( ops[1] );
+            st.defBoolConsts[idx] = ( v == "true" || v == "1" ) ? "float4(1.0, 1.0, 1.0, 1.0)"
+                                                               : "float4(0.0, 0.0, 0.0, 0.0)";
             continue;
         }
         if ( op == "nop" )
@@ -299,6 +362,62 @@ bool CMtaShaderBridge::TranslateD3D9AsmToSM4HLSL( const char*  asmText,
             body << "    }\n";
             continue;
         }
+        if ( op == "loop" && ( ops.size() == 1 || ops.size() == 2 ) )
+        {
+            std::string countToken = ops[0];
+            if ( ops.size() == 2 )
+            {
+                const std::string firstToken = ToLowerAscii( TrimWhitespace( ops[0] ) );
+                const std::string secondToken = ToLowerAscii( TrimWhitespace( ops[1] ) );
+                if ( firstToken.rfind( "al", 0 ) == 0 )
+                    countToken = ops[1];
+                else if ( secondToken.rfind( "al", 0 ) == 0 )
+                    countToken = ops[0];
+                else
+                {
+                    outErr = "Unsupported loop counter register: " + rawLine;
+                    return false;
+                }
+            }
+            std::string countExpr;
+            if ( !st.ParseSource( countToken, countExpr ) )
+            {
+                outErr = "Bad loop count operand: " + rawLine;
+                return false;
+            }
+            const int id = uniqueLoopId++;
+            loopExprStack.push_back( st.loopCounterExpr );
+            st.loopCounterExpr = "_loop" + std::to_string( id );
+            loopCounterStack.push_back( id );
+            // D3D9 loop aL, i#: i#.x iterations, i#.y initial aL, i#.z stride. Iterate a separate counter so a zero
+            // stride still runs the requested count instead of looping forever.
+            body << "    for (int _loopIter" << id << " = 0; _loopIter" << id
+                 << " < clamp((" << countExpr << ").x, 0, 255); ++_loopIter" << id << ") {\n"
+                 << "    int _loop" << id << " = clamp((" << countExpr << ").y, 0, 255) + _loopIter" << id
+                 << " * clamp((" << countExpr << ").z, -128, 127);\n";
+            ++st.branchDepth;
+            continue;
+        }
+        if ( op == "endloop" )
+        {
+            if ( st.branchDepth > 0 )
+                --st.branchDepth;
+            if ( !loopCounterStack.empty() )
+                loopCounterStack.pop_back();
+            if ( !loopExprStack.empty() )
+            {
+                st.loopCounterExpr = loopExprStack.back();
+                loopExprStack.pop_back();
+            }
+            body << "    }\n";
+            continue;
+        }
+        if ( op == "call" || op == "callnz" || op == "label" || op == "ret" || op == "ifc" || op == "breakp" )
+        {
+            outErr = "Unsupported D3D9 instruction \"" + opFull + "\" with " + std::to_string( ops.size() ) +
+                     " operand(s) in line: " + rawLine;
+            return false;
+        }
         if ( op == "break" )
         {
             body << "    " << predGuard << "break;\n";
@@ -341,6 +460,57 @@ bool CMtaShaderBridge::TranslateD3D9AsmToSM4HLSL( const char*  asmText,
             const std::string tmp = st.NextTmp();
             body << "    float4 " << tmp << " = (" << expr << ");\n";
             return st.EmitWrite( body, ops[0], tmp, sat, shiftScale );
+        };
+        auto emitMatrixMacro = [&]( int inputComponents, int outputComponents ) -> bool
+        {
+            if ( ops.size() != 3 )
+            {
+                outErr = "Bad matrix macro operand count: " + rawLine;
+                return false;
+            }
+            std::string src;
+            if ( !st.ParseSource( ops[1], src ) )
+            {
+                outErr = "Bad matrix source operand: " + rawLine;
+                return false;
+            }
+            const std::string matTok = ToLowerAscii( TrimWhitespace( ops[2] ) );
+            if ( matTok.size() < 2 || matTok[0] != 'c' ||
+                 !std::isdigit( static_cast<unsigned char>( matTok[1] ) ) ||
+                 matTok.find( '.' ) != std::string::npos || matTok.find( '[' ) != std::string::npos )
+            {
+                outErr = "Bad matrix constant operand: " + rawLine;
+                return false;
+            }
+            const int baseIndex = std::atoi( matTok.c_str() + 1 );
+            std::string lanes[4] = { "0.0f", "0.0f", "0.0f", "0.0f" };
+            if ( outputComponents < 4 )
+            {
+                std::string dstTok = ToLowerAscii( TrimWhitespace( ops[0] ) );
+                const size_t dotPos = AsmTranslatorState::FindSwizzleDotOutsideBrackets( dstTok );
+                const std::string dstBaseTok = ( dotPos == std::string::npos ) ? dstTok : dstTok.substr( 0, dotPos );
+                std::string oldDst;
+                if ( !st.ParseSource( dstBaseTok, oldDst ) )
+                {
+                    outErr = "Bad matrix destination operand: " + rawLine;
+                    return false;
+                }
+                for ( int lane = outputComponents; lane < 4; ++lane )
+                    lanes[lane] = "(" + oldDst + ")." + static_cast<char>( 'x' + lane );
+            }
+            for ( int lane = 0; lane < outputComponents; ++lane )
+            {
+                std::string column;
+                if ( !st.ParseSource( "c" + std::to_string( baseIndex + lane ), column ) )
+                {
+                    outErr = "Bad matrix column register: " + rawLine;
+                    return false;
+                }
+                lanes[lane] = ( inputComponents == 4 )
+                                  ? ( "dot(" + src + ", " + column + ")" )
+                                  : ( "dot((" + src + ").xyz, (" + column + ").xyz)" );
+            }
+            return emitExpr( "float4(" + lanes[0] + ", " + lanes[1] + ", " + lanes[2] + ", " + lanes[3] + ")" );
         };
 
         if ( ( op == "mov" || op == "mova" ) && ops.size() == 2 )
@@ -413,12 +583,42 @@ bool CMtaShaderBridge::TranslateD3D9AsmToSM4HLSL( const char*  asmText,
                  !emitExpr( "float4(cross((" + a + ").xyz, (" + b + ").xyz), 0.0f)" ) )
                 return ( outErr = "Failed crs: " + rawLine, false );
         }
+        else if ( op == "m4x4" && ops.size() == 3 )
+        {
+            if ( !emitMatrixMacro( 4, 4 ) )
+                return false;
+        }
+        else if ( op == "m4x3" && ops.size() == 3 )
+        {
+            if ( !emitMatrixMacro( 4, 3 ) )
+                return false;
+        }
+        else if ( op == "m3x4" && ops.size() == 3 )
+        {
+            if ( !emitMatrixMacro( 3, 4 ) )
+                return false;
+        }
+        else if ( op == "m3x3" && ops.size() == 3 )
+        {
+            if ( !emitMatrixMacro( 3, 3 ) )
+                return false;
+        }
+        else if ( op == "m3x2" && ops.size() == 3 )
+        {
+            if ( !emitMatrixMacro( 3, 2 ) )
+                return false;
+        }
         else if ( op == "nrm" && ops.size() == 2 )
         {
             std::string a;
-            if ( !st.ParseSource( ops[1], a ) ||
-                 !emitExpr( "float4((" + a + ").xyz * rsqrt(max(dot((" + a + ").xyz, (" + a + ").xyz), 1e-12f)), 0.0f)" ) )
+            if ( !st.ParseSource( ops[1], a ) || !emitExpr( "MtaNrm(" + a + ")" ) )
                 return ( outErr = "Failed nrm: " + rawLine, false );
+        }
+        else if ( op == "sgn" && ( ops.size() == 2 || ops.size() == 4 ) )
+        {
+            std::string a;
+            if ( !st.ParseSource( ops[1], a ) || !emitExpr( "MtaSgn(" + a + ")" ) )
+                return ( outErr = "Failed sgn: " + rawLine, false );
         }
         else if ( op == "min" && ops.size() == 3 )
         {
@@ -448,21 +648,20 @@ bool CMtaShaderBridge::TranslateD3D9AsmToSM4HLSL( const char*  asmText,
         {
             std::string a;
             if ( !st.ParseSource( ops[1], a ) ||
-                 !emitExpr( "((abs(" + a + ") < 1e-12f) ? 1e12f : (1.0f / (" + a + ")))" ) )
+                 !emitExpr( "((" + a + " == 0.0f) ? asfloat(0x7F800000u) : (1.0f / (" + a + ")))" ) )
                 return ( outErr = "Failed rcp: " + rawLine, false );
         }
         else if ( op == "rsq" && ops.size() == 2 )
         {
             std::string a;
-            if ( !st.ParseSource( ops[1], a ) ||
-                 !emitExpr( "rsqrt(max(abs(" + a + "), 1e-12f))" ) )
+            if ( !st.ParseSource( ops[1], a ) || !emitExpr( "rsqrt(abs(" + a + "))" ) )
                 return ( outErr = "Failed rsq: " + rawLine, false );
         }
         else if ( op == "pow" && ops.size() == 3 )
         {
             std::string a, b;
             if ( !st.ParseSource( ops[1], a ) || !st.ParseSource( ops[2], b ) ||
-                 !emitExpr( "pow(max(abs(" + a + "), 1e-8f), " + b + ")" ) )
+                 !emitExpr( "pow(abs(" + a + "), " + b + ")" ) )
                 return ( outErr = "Failed pow: " + rawLine, false );
         }
         else if ( ( op == "exp" || op == "expp" ) && ops.size() == 2 )
@@ -474,9 +673,10 @@ bool CMtaShaderBridge::TranslateD3D9AsmToSM4HLSL( const char*  asmText,
         }
         else if ( ( op == "log" || op == "logp" ) && ops.size() == 2 )
         {
-            // D3D9 asm log is base-2 (log2(|x|)).
+            // D3D9 asm log is base-2 (log2(|x|)); the documented zero input yields -FLT_MAX.
             std::string a;
-            if ( !st.ParseSource( ops[1], a ) || !emitExpr( "log2(max(abs(" + a + "), 1e-12f))" ) )
+            if ( !st.ParseSource( ops[1], a ) ||
+                 !emitExpr( "((abs(" + a + ") == 0.0f) ? asfloat(0xFF7FFFFFu) : log2(abs(" + a + ")))" ) )
                 return ( outErr = "Failed log: " + rawLine, false );
         }
         else if ( op == "sincos" && ops.size() >= 2 )
@@ -552,21 +752,33 @@ bool CMtaShaderBridge::TranslateD3D9AsmToSM4HLSL( const char*  asmText,
             if ( !st.ParseSource( ops[1], a ) || !emitExpr( st.branchDepth == 0 ? ( "ddy(" + a + ")" ) : "float4(0,0,0,0)" ) )
                 return ( outErr = "Failed dsy: " + rawLine, false );
         }
-        else if ( ( op == "texld" || op == "texldb" || op == "texldp" || op == "texldl" ) && ops.size() == 3 )
+        else if ( ( op == "texldd" && ops.size() == 5 ) ||
+                  ( ( op == "texld" || op == "texldb" || op == "texldp" || op == "texldl" ) && ops.size() == 3 ) )
         {
-            std::string coordExpr, sampIdxStr, dummySwz;
-            if ( !st.ParseSource( ops[1], coordExpr ) || !st.ParseRegisterBase( ToLowerAscii( ops[2] ), false, sampIdxStr, dummySwz ) )
+            std::string coordExpr, sampIdxStr, sampSwizzle;
+            if ( !st.ParseSource( ops[1], coordExpr ) ||
+                 !st.ParseRegisterBase( ToLowerAscii( ops[2] ), false, sampIdxStr, sampSwizzle ) )
                 return ( outErr = "Failed texld operands: " + rawLine, false );
 
             const int sIdx = std::atoi( sampIdxStr.c_str() );
-            const bool isCube = ( sIdx >= 0 && sIdx < 16 && st.samplerKinds[sIdx] == AsmTranslatorState::ESamplerKind::SCube );
-            const bool isVol  = ( sIdx >= 0 && sIdx < 16 && st.samplerKinds[sIdx] == AsmTranslatorState::ESamplerKind::SVolume );
-            std::string coordSlice = ( isCube || isVol ) ? ".xyz" : ".xy";
-            std::string txName = "tx" + std::to_string( sIdx );
-            std::string samName = "sam" + std::to_string( sIdx );
+            if ( sIdx < 0 || sIdx >= 16 )
+                return ( outErr = "Bad sampler register: " + rawLine, false );
+            const bool isCube = st.samplerKinds[sIdx] == AsmTranslatorState::ESamplerKind::SCube;
+            const bool isVol  = st.samplerKinds[sIdx] == AsmTranslatorState::ESamplerKind::SVolume;
+            const std::string coordSlice = ( isCube || isVol ) ? ".xyz" : ".xy";
+            const std::string txName = "tx" + std::to_string( sIdx );
+            const std::string samName = "sam" + std::to_string( sIdx );
 
             std::string sampExpr;
-            if ( op == "texldp" )
+            if ( op == "texldd" )
+            {
+                std::string gradX, gradY;
+                if ( !st.ParseSource( ops[3], gradX ) || !st.ParseSource( ops[4], gradY ) )
+                    return ( outErr = "Failed texldd gradient operands: " + rawLine, false );
+                sampExpr = txName + ".SampleGrad(" + samName + ", (" + coordExpr + ")" + coordSlice +
+                           ", (" + gradX + ")" + coordSlice + ", (" + gradY + ")" + coordSlice + ")";
+            }
+            else if ( op == "texldp" )
             {
                 const std::string cVar = st.NextTmp();
                 body << "    float4 " << cVar << " = (" << coordExpr << ");\n";
@@ -588,6 +800,8 @@ bool CMtaShaderBridge::TranslateD3D9AsmToSM4HLSL( const char*  asmText,
                 sampExpr = txName + ".Sample(" + samName + ", (" + coordExpr + ")" + coordSlice + ")";
             }
 
+            if ( !sampSwizzle.empty() )
+                sampExpr = "(" + sampExpr + ")." + ExpandSwizzle4( sampSwizzle );
             if ( !emitExpr( sampExpr ) )
                 return ( outErr = "Failed texld write: " + rawLine, false );
         }
@@ -726,6 +940,14 @@ bool CMtaShaderBridge::TranslateD3D9AsmToSM4HLSL( const char*  asmText,
                 mask |= ( 1u << s );
         }
         *outSamplerMask = mask;
+    }
+    if ( outConstantUsage != nullptr )
+    {
+        // Any use of the address register emits a full _vc/_pc table copy, even when no bracket index was parsed.
+        if ( st.usesAddressReg )
+            st.constantUsage.fullFloat = true;
+        st.constantUsage.rangesProven = true;
+        *outConstantUsage = st.constantUsage;
     }
     return true;
 }

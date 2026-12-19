@@ -23,6 +23,20 @@ namespace
         { MtaPerf::TimerMetric::RunPassesPostCf, "postCF" },
         { MtaPerf::TimerMetric::RunPassesPreHud, "preHud" },
         { MtaPerf::TimerMetric::RunPassesReadback, "readback" },
+        { MtaPerf::TimerMetric::UploadStagingCopy, "upCopy" },
+        { MtaPerf::TimerMetric::UploadStagingMap, "upMap" },
+        { MtaPerf::TimerMetric::UploadD3D9Lock, "upLock" },
+        { MtaPerf::TimerMetric::UploadRowCopy, "upRows" },
+        { MtaPerf::TimerMetric::UploadD3D9Unlock, "upUnlock" },
+        { MtaPerf::TimerMetric::ReadbackGetData, "rbGet" },
+        { MtaPerf::TimerMetric::ReadbackLock, "rbLock" },
+        { MtaPerf::TimerMetric::ReadbackUpload, "rbUpload" },
+        { MtaPerf::TimerMetric::ReadbackConvert, "rbConvert" },
+        { MtaPerf::TimerMetric::ReadbackCpuRows, "rbCpuRows" },
+        { MtaPerf::TimerMetric::CompositeStateRead, "presentRead" },
+        { MtaPerf::TimerMetric::CompositeClear, "presentClear" },
+        { MtaPerf::TimerMetric::CompositeQuad, "presentQuad" },
+        { MtaPerf::TimerMetric::CompositePresent, "presentCall" },
         { MtaPerf::TimerMetric::RunPassesCleanState, "cleanState" },
         { MtaPerf::TimerMetric::RunPassesStateSave, "stateSave" },
         { MtaPerf::TimerMetric::RunPassesCleanup, "cleanup" },
@@ -38,7 +52,6 @@ namespace
         { MtaPerf::TimerMetric::ReplayGeometryUpload, "replayGeoUp" },
         { MtaPerf::TimerMetric::ReplayBind, "replayBind" },
         { MtaPerf::TimerMetric::ReplayDraw, "replayDraw" },
-        { MtaPerf::TimerMetric::ReplayStateInvalidation, "replayInvalidate" },
         { MtaPerf::TimerMetric::DepthConvertTotal, "depthConvert" },
         { MtaPerf::TimerMetric::DepthStdZUploadTotal, "depthStdZ" },
         { MtaPerf::TimerMetric::DepthUploadSurfaceTotal, "depthUpload" },
@@ -60,6 +73,7 @@ namespace
         { MtaPerf::TimerMetric::MirrorUpload, "mirrorUp" },
         { MtaPerf::TimerMetric::ShaderCompile, "compile" },
         { MtaPerf::TimerMetric::RuntimeResolve, "resolve" },
+        { MtaPerf::TimerMetric::FrameInterval, "frameInterval" },
     } };
 
     template <typename T>
@@ -138,7 +152,6 @@ namespace
         line += " device=";
         line += route.Flag( MtaPerf::RouteFlag::DeviceExtended ) ? "ex" : "plain";
         AppendBoolField( line, "factoryEx", route.Flag( MtaPerf::RouteFlag::FactoryExtended ) );
-        AppendBoolField( line, "managedProbe", route.Flag( MtaPerf::RouteFlag::ManagedProbePassed ) );
         AppendNumberField( line, "createExAttempts", route.Counter( MtaPerf::RouteCounter::CreateDeviceExAttempts ) );
         line += " createExHr=";
         AppendHex32( line, static_cast<std::uint32_t>( route.DeviceResult( MtaPerf::DeviceResultField::Extended ) ) );
@@ -152,6 +165,14 @@ namespace
         AppendBoolField( line, "depthR32F", route.Flag( MtaPerf::RouteFlag::DepthFormatR32F ) );
         AppendBoolField( line, "depthDyn", route.Flag( MtaPerf::RouteFlag::DepthUploadDynamic ) );
         AppendNumberField( line, "depthSharedOpened", route.Counter( MtaPerf::RouteCounter::DepthSharedTargetsOpened ) );
+        AppendBoolField( line, "frameTexDyn", route.Flag( MtaPerf::RouteFlag::FrameTextureDynamic ) );
+        AppendBoolField( line, "frameTexOpaque", route.Flag( MtaPerf::RouteFlag::FrameTextureOpaque ) );
+        AppendBoolField( line, "frameSwizzle", route.Flag( MtaPerf::RouteFlag::FrameSwizzle ) );
+        AppendBoolField( line, "frameSwapShader", route.Flag( MtaPerf::RouteFlag::FrameSwapOnSample ) );
+        AppendBoolField( line, "frameReadbackLock", route.Flag( MtaPerf::RouteFlag::FrameReadbackLock ) );
+        AppendBoolField( line, "frameReadbackStaging", route.Flag( MtaPerf::RouteFlag::FrameReadbackStaging ) );
+        AppendBoolField( line, "frameReadbackThreaded", route.Flag( MtaPerf::RouteFlag::FrameReadbackThreaded ) );
+        AppendBoolField( line, "frameUploadThreaded", route.Flag( MtaPerf::RouteFlag::FrameUploadThreaded ) );
         line += " sharedMirror=";
         AppendInteger( line, route.Counter( MtaPerf::RouteCounter::SharedMirrorOpened ) );
         line.push_back( '/' );
@@ -286,9 +307,6 @@ namespace
         AppendNumberField( line, "itemChainIns", interval.Counter( MtaPerf::CounterMetric::ItemChainInsertions ) );
         AppendNumberField( line, "im3dAlloc", interval.Counter( MtaPerf::CounterMetric::Im3dGeometryAllocs ) );
         AppendNumberField( line, "im3dBytes", interval.Counter( MtaPerf::CounterMetric::Im3dGeometryBytes ) );
-        AppendNumberField( line, "memoHit", interval.Counter( MtaPerf::CounterMetric::PassMemoHits ) );
-        AppendNumberField( line, "memoMiss", interval.Counter( MtaPerf::CounterMetric::PassMemoMisses ) );
-        AppendNumberField( line, "memoEvict", interval.Counter( MtaPerf::CounterMetric::PassMemoEvictions ) );
         return line;
     }
 

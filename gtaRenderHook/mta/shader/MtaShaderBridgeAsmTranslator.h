@@ -23,7 +23,10 @@ struct AsmTranslatorState
     // Bit N is set when the D3D9 body writes oCN, so the generated PSOut only declares the extra render targets
     // the shader actually fills.
     unsigned writesColorMask = 0;
+    MtaShaderConstantUsage constantUsage;
     int  branchDepth = 0;
+    // HLSL expression for the innermost active D3D9 loop counter (aL), or empty outside loop/endloop.
+    std::string loopCounterExpr;
 
     enum class ESamplerKind { S2D = 0, SCube = 1, SVolume = 2 };
     ESamplerKind samplerKinds[16]{};
@@ -156,6 +159,139 @@ struct AsmTranslatorState
         return std::string::npos;
     }
 
+    static bool IsLiteralRegisterToken( const std::string& tok, char prefix )
+    {
+        if ( tok.size() < 2u || tok[0] != prefix )
+            return false;
+        for ( size_t i = 1u; i < tok.size(); ++i )
+        {
+            if ( std::isdigit( static_cast<unsigned char>( tok[i] ) ) == 0 )
+                return false;
+        }
+        return true;
+    }
+
+    static bool IsValidSwizzleToken( const std::string& swz )
+    {
+        if ( swz.empty() || swz.size() > 4u )
+            return false;
+        bool hasXyzw = false;
+        bool hasRgba = false;
+        for ( char ch : swz )
+        {
+            const bool xyzw = ( ch == 'x' || ch == 'y' || ch == 'z' || ch == 'w' );
+            const bool rgba = ( ch == 'r' || ch == 'g' || ch == 'b' || ch == 'a' );
+            if ( !xyzw && !rgba )
+                return false;
+            hasXyzw = hasXyzw || xyzw;
+            hasRgba = hasRgba || rgba;
+        }
+        return !( hasXyzw && hasRgba );
+    }
+
+    // The replay supports constant-relative addressing only, so validate the index grammar before it is copied into
+    // generated HLSL; malformed punctuation and unknown identifiers must not reach D3DCompile as expressions.
+    static bool IsValidRelativeIndexExpression( const std::string& expr )
+    {
+        const std::string lower = ToLowerAscii( expr );
+        auto isIdentChar = []( char ch ) -> bool
+        {
+            return std::isalnum( static_cast<unsigned char>( ch ) ) != 0 || ch == '_';
+        };
+        size_t i = 0u;
+        int parenDepth = 0;
+        bool expectOperand = true;
+        bool sawOperand = false;
+        while ( i < lower.size() )
+        {
+            const char ch = lower[i];
+            if ( std::isspace( static_cast<unsigned char>( ch ) ) != 0 )
+            {
+                ++i;
+                continue;
+            }
+            if ( ( ch == '+' || ch == '-' ) && i + 1u < lower.size() && lower[i + 1u] == ch )
+                return false;
+            if ( expectOperand )
+            {
+                if ( ch == '+' || ch == '-' )
+                {
+                    ++i;
+                    continue;
+                }
+                if ( ch == '(' )
+                {
+                    ++parenDepth;
+                    ++i;
+                    continue;
+                }
+                if ( ch == 'a' && i + 2u <= lower.size() && lower.compare( i, 2u, "a0" ) == 0 )
+                {
+                    if ( !( i + 2u == lower.size() || !isIdentChar( lower[i + 2u] ) || lower[i + 2u] == '.' ) )
+                        return false;
+                    i += 2u;
+                    if ( i < lower.size() && lower[i] == '.' )
+                    {
+                        if ( i + 1u >= lower.size() || std::strchr( "xyzw", lower[i + 1u] ) == nullptr )
+                            return false;
+                        i += 2u;
+                        if ( i < lower.size() && isIdentChar( lower[i] ) )
+                            return false;
+                    }
+                    expectOperand = false;
+                    sawOperand = true;
+                    continue;
+                }
+                if ( ch == 'a' && i + 2u <= lower.size() && lower.compare( i, 2u, "al" ) == 0 )
+                {
+                    if ( !( i + 2u == lower.size() || !isIdentChar( lower[i + 2u] ) || lower[i + 2u] == '.' ) )
+                        return false;
+                    i += 2u;
+                    if ( i < lower.size() && lower[i] == '.' )
+                    {
+                        if ( i + 1u >= lower.size() || lower[i + 1u] != 'x' )
+                            return false;
+                        i += 2u;
+                        if ( i < lower.size() && isIdentChar( lower[i] ) )
+                            return false;
+                    }
+                    expectOperand = false;
+                    sawOperand = true;
+                    continue;
+                }
+                if ( std::isdigit( static_cast<unsigned char>( ch ) ) != 0 )
+                {
+                    while ( i < lower.size() && std::isdigit( static_cast<unsigned char>( lower[i] ) ) != 0 )
+                        ++i;
+                    if ( i < lower.size() && isIdentChar( lower[i] ) )
+                        return false;
+                    expectOperand = false;
+                    sawOperand = true;
+                    continue;
+                }
+                return false;
+            }
+            if ( ch == ')' )
+            {
+                if ( parenDepth <= 0 )
+                    return false;
+                --parenDepth;
+                ++i;
+                if ( i < lower.size() && isIdentChar( lower[i] ) )
+                    return false;
+                continue;
+            }
+            if ( ch == '+' || ch == '-' || ch == '*' || ch == '/' )
+            {
+                ++i;
+                expectOperand = true;
+                continue;
+            }
+            return false;
+        }
+        return !expectOperand && sawOperand && parenDepth == 0;
+    }
+
     bool ParseRegisterBase( const std::string& tokLower, bool isDest, std::string& outBase, std::string& outSwizzle )
     {
         std::string reg = tokLower;
@@ -163,6 +299,8 @@ struct AsmTranslatorState
         if ( dotPos != std::string::npos )
         {
             outSwizzle = reg.substr( dotPos + 1 );
+            if ( !IsValidSwizzleToken( outSwizzle ) )
+                return false;
             reg = reg.substr( 0, dotPos );
         }
         else
@@ -174,15 +312,31 @@ struct AsmTranslatorState
         const size_t brOpen = reg.find( '[' );
         if ( brOpen != std::string::npos )
         {
-            usesAddressReg = true;
             const size_t brClose = reg.find( ']', brOpen );
-            if ( brClose == std::string::npos )
+            if ( brClose == std::string::npos || brClose + 1u != reg.size() )
                 return false;
-            std::string prefix = reg.substr( 0, brOpen );
-            std::string inside = reg.substr( brOpen + 1, brClose - brOpen - 1 );
-            int baseOffset = 0;
-            if ( prefix.size() > 1 && prefix[0] == 'c' )
-                baseOffset = std::atoi( prefix.c_str() + 1 );
+            const std::string prefix = TrimWhitespace( reg.substr( 0, brOpen ) );
+            bool constantPrefix = !prefix.empty() && prefix[0] == 'c';
+            if ( constantPrefix )
+            {
+                for ( size_t k = 1; k < prefix.size(); ++k )
+                {
+                    if ( !std::isdigit( static_cast<unsigned char>( prefix[k] ) ) )
+                    {
+                        constantPrefix = false;
+                        break;
+                    }
+                }
+            }
+            if ( !constantPrefix )
+                return false;
+            const std::string inside = TrimWhitespace( reg.substr( brOpen + 1, brClose - brOpen - 1 ) );
+            if ( inside.empty() || isDest || !IsValidRelativeIndexExpression( inside ) )
+                return false;
+            usesAddressReg = true;
+            // A computed index can address every float slot; the generated body also copies the whole table.
+            constantUsage.fullFloat = true;
+            int baseOffset = prefix.size() > 1 ? std::atoi( prefix.c_str() + 1 ) : 0;
             auto isPureUnsignedInt = []( const std::string& tok ) -> bool
             {
                 if ( tok.empty() )
@@ -235,21 +389,51 @@ struct AsmTranslatorState
             {
                 indexExpr = TrimWhitespace( inside );
             }
-            // Replace a0.<comp> (or a0) with int index clamped cleanly to constant table size.
-            std::string idxTerm = indexExpr;
-            const size_t a0Pos = indexExpr.find( "a0" );
-            if ( a0Pos != std::string::npos )
+            // Replace a0.<comp> and aL inside the full index expression so arithmetic around the register (for example
+            // c[aL * 16 + 4]) is preserved, then clamp the result to the constant table size.
+            auto isIdentChar = []( char ch ) -> bool
             {
-                char comp = 'x';
-                const size_t dotA0 = indexExpr.find( '.', a0Pos + 2 );
-                if ( dotA0 != std::string::npos && dotA0 + 1 < indexExpr.size() )
+                return std::isalnum( static_cast<unsigned char>( ch ) ) != 0 || ch == '_';
+            };
+            std::string idxTerm;
+            idxTerm.reserve( indexExpr.size() + 16u );
+            bool replacedIndex = false;
+            for ( size_t i = 0; i < indexExpr.size(); )
+            {
+                const bool boundaryBefore = i == 0 || !isIdentChar( indexExpr[i - 1] );
+                if ( boundaryBefore && i + 2u <= indexExpr.size() && indexExpr.compare( i, 2u, "a0" ) == 0 &&
+                     ( i + 2u == indexExpr.size() || !isIdentChar( indexExpr[i + 2u] ) || indexExpr[i + 2u] == '.' ) )
                 {
-                    const char c = indexExpr[dotA0 + 1];
-                    if ( c == 'x' || c == 'y' || c == 'z' || c == 'w' )
-                        comp = c;
+                    char comp = 'x';
+                    size_t consumed = 2u;
+                    if ( i + 3u < indexExpr.size() && indexExpr[i + 2u] == '.' )
+                    {
+                        const char c = indexExpr[i + 3u];
+                        if ( c == 'x' || c == 'y' || c == 'z' || c == 'w' )
+                        {
+                            comp = c;
+                            consumed = 4u;
+                        }
+                    }
+                    idxTerm += std::string( "_a0." ) + comp;
+                    i += consumed;
+                    replacedIndex = true;
+                    continue;
                 }
-                idxTerm = std::string( "_a0." ) + comp;
+                if ( boundaryBefore && i + 2u <= indexExpr.size() && indexExpr.compare( i, 2u, "al" ) == 0 &&
+                     ( i + 2u == indexExpr.size() || !isIdentChar( indexExpr[i + 2u] ) || indexExpr[i + 2u] == '.' ) )
+                {
+                    idxTerm += loopCounterExpr.empty() ? std::string( "0" ) : ( "int(" + loopCounterExpr + ")" );
+                    i += 2u;
+                    if ( i + 1u < indexExpr.size() && indexExpr[i] == '.' && indexExpr[i + 1u] == 'x' )
+                        i += 2u;
+                    replacedIndex = true;
+                    continue;
+                }
+                idxTerm += indexExpr[i++];
             }
+            if ( !replacedIndex )
+                idxTerm = indexExpr;
             const std::string offsetSuffix = ( baseOffset >= 0 )
                 ? ( " + " + std::to_string( baseOffset ) )
                 : ( " - " + std::to_string( -baseOffset ) );
@@ -275,6 +459,12 @@ struct AsmTranslatorState
         if ( reg == "opts" ) { outBase = "_oPts"; return true; }
         if ( reg == "odepth" ) { writesDepth = true; outBase = "_oDepth"; return true; }
         if ( reg == "a0" ) { usesAddressReg = true; outBase = "_a0"; return true; }
+        if ( reg == "al" )
+        {
+            outBase = loopCounterExpr.empty() ? "float4(0.0f, 0.0f, 0.0f, 0.0f)"
+                                              : ( "float4(float(" + loopCounterExpr + "), 0.0f, 0.0f, 0.0f)" );
+            return true;
+        }
         if ( reg == "p0" ) { outBase = "_p0"; return true; }
 
         if ( reg.size() >= 2 && reg[0] == 'r' && std::isdigit( static_cast<unsigned char>( reg[1] ) ) )
@@ -290,7 +480,14 @@ struct AsmTranslatorState
             if ( it != defFloatConsts.end() )
                 outBase = it->second;
             else
+            {
+                const int floatLimit = isPixelShader ? 224 : 256;
+                if ( idx >= 0 && idx < floatLimit )
+                    constantUsage.floatMask[idx >> 6] |= ( 1ull << ( idx & 63 ) );
+                else
+                    constantUsage.fullFloat = true;
                 outBase = std::string( isPixelShader ? "pc[" : "vc[" ) + std::to_string( idx ) + "]";
+            }
             return true;
         }
         if ( reg.size() >= 2 && reg[0] == 'i' && std::isdigit( static_cast<unsigned char>( reg[1] ) ) )
@@ -300,7 +497,13 @@ struct AsmTranslatorState
             if ( it != defIntConsts.end() )
                 outBase = it->second;
             else
+            {
+                if ( idx >= 0 && idx < 16 )
+                    constantUsage.intMask = static_cast<uint16_t>( constantUsage.intMask | ( 1u << idx ) );
+                else
+                    constantUsage.fullInt = true;
                 outBase = std::string( isPixelShader ? "pi[" : "vi[" ) + std::to_string( idx ) + "]";
+            }
             return true;
         }
         if ( reg.size() >= 2 && reg[0] == 'b' && std::isdigit( static_cast<unsigned char>( reg[1] ) ) )
@@ -312,9 +515,15 @@ struct AsmTranslatorState
             if ( it != defBoolConsts.end() )
                 outBase = it->second;
             else
+            {
+                if ( idx >= 0 && idx < 16 )
+                    constantUsage.boolMask = static_cast<uint16_t>( constantUsage.boolMask | ( 1u << idx ) );
+                else
+                    constantUsage.fullBool = true;
                 outBase = std::string( "(((" ) +
                           std::string( isPixelShader ? "pbMask" : "vbMask" ) + ".x & (1u << " +
                           std::to_string( idx ) + ")) != 0) ? float4(1.0, 1.0, 1.0, 1.0) : float4(0.0, 0.0, 0.0, 0.0))";
+            }
             return true;
         }
         if ( reg.size() >= 3 && reg[0] == 'o' && reg[1] == 'c' && std::isdigit( static_cast<unsigned char>( reg[2] ) ) )

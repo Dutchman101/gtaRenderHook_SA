@@ -16,11 +16,39 @@ ID3D11SamplerState* CMtaShaderBridge::Impl::GetDefaultSamplerState()
     desc.MaxAnisotropy = 1;
     desc.ComparisonFunc = D3D11_COMPARISON_NEVER;
     desc.MaxLOD = D3D11_FLOAT32_MAX;
-    if ( SUCCEEDED( device->CreateSamplerState( &desc, &defaultSampler11 ) ) )
+    if ( SUCCEEDED( device->CreateSamplerState( &desc, &defaultSampler11 ) ) && defaultSampler11 != nullptr )
         return defaultSampler11;
 
-    defaultSampler11 = nullptr;
+    ReleaseCom( defaultSampler11 );
     return nullptr;
+}
+
+ID3D11ShaderResourceView* CMtaShaderBridge::Impl::GetWhiteSRV()
+{
+    if ( whiteSRV11 != nullptr || device == nullptr )
+        return whiteSRV11;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = 1;
+    td.Height = 1;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    const uint32_t whitePixel = 0xFFFFFFFFu;
+    D3D11_SUBRESOURCE_DATA init{};
+    init.pSysMem = &whitePixel;
+    init.SysMemPitch = sizeof( whitePixel );
+    CComPtr<ID3D11Texture2D> pWhite;
+    if ( FAILED( device->CreateTexture2D( &td, &init, &pWhite ) ) || !pWhite )
+        return nullptr;
+    if ( FAILED( device->CreateShaderResourceView( pWhite, nullptr, &whiteSRV11 ) ) || whiteSRV11 == nullptr )
+    {
+        ReleaseCom( whiteSRV11 );
+        return nullptr;
+    }
+    return whiteSRV11;
 }
 
 bool CMtaShaderBridge::Impl::GetScissorTargetExtent( IDirect3DDevice9* pDev9, unsigned int& outWidth, unsigned int& outHeight )
@@ -40,7 +68,10 @@ bool CMtaShaderBridge::Impl::GetScissorTargetExtent( IDirect3DDevice9* pDev9, un
 
     IDirect3DSurface9* pRT0 = nullptr;
     if ( FAILED( pDev9->GetRenderTarget( 0, &pRT0 ) ) || pRT0 == nullptr )
+    {
+        ReleaseCom( pRT0 );
         return false;
+    }
 
     D3DSURFACE_DESC rtDesc{};
     const HRESULT descResult = pRT0->GetDesc( &rtDesc );
@@ -57,24 +88,44 @@ bool CMtaShaderBridge::Impl::GetScissorTargetExtent( IDirect3DDevice9* pDev9, un
 
 void CMtaShaderBridge::Impl::ReportReplayIssue( EReplayIssue issue, const char* text )
 {
-    const uint64_t bit = static_cast<uint64_t>( issue );
-    if ( ( replayIssuesReported & bit ) != 0 )
+    if ( text == nullptr )
         return;
+    const uint64_t key = HashBytesFNV1a( text, std::strlen( text ),
+                                         14695981039346656037ULL ^ static_cast<uint64_t>( issue ) );
+    for ( const auto& slot : reportedReplayIssues )
+    {
+        if ( slot.used && slot.key == key )
+            return;
+    }
     if ( g_pDebug == nullptr )
+        return;
+    ReportedReplayIssueKey* freeSlot = nullptr;
+    for ( auto& slot : reportedReplayIssues )
+    {
+        if ( !slot.used )
+        {
+            freeSlot = &slot;
+            break;
+        }
+    }
+    // Bounded cache: a pathological stream of unique causes stops adding lines rather than growing memory.
+    if ( freeSlot == nullptr )
         return;
     bool reported = false;
     try
     {
-        // Mark the issue reported only if the sink actually wrote the line.
+        // Mark the cause reported only if the sink actually wrote the line.
         reported = g_pDebug->printError( std::string( "RenderHook MTA replay: " ) + text );
     }
     catch ( ... )
     {
         reported = false;
     }
-    // Bit means the issue reached the file; a failed write stays clear so a later occurrence retries.
     if ( reported )
-        replayIssuesReported |= bit;
+    {
+        freeSlot->key = key;
+        freeSlot->used = true;
+    }
 }
 
 void CMtaShaderBridge::Impl::ReportSceneSunRefusal( bool& flag, const char* text )
@@ -136,19 +187,27 @@ void CMtaShaderBridge::Impl::ReleaseD3D9OwnedObjects()
 {
     for ( auto& kv : texCache )
     {
+        ReleaseCom( kv.second.srv11Srgb );
         ReleaseCom( kv.second.srv11 );
         ReleaseCom( kv.second.tex11 );
         ReleaseCom( kv.second.sysSurf9 );
-        // shared9Surf is 1 of 4 owned objects; this is the only whole-cache teardown.
+        ReleaseCom( kv.second.srcSurf9 );
+        // shared9Surf is 1 of the entry's 6 owned COM objects; this is the only whole-cache teardown.
         ReleaseCom( kv.second.shared9Surf );
         // The entry holds a reference on its own key, so the address cannot be recycled under the mapping while a
         // captured draw still names it. Both this path and the frame prune give that reference back.
         kv.first->Release();
     }
     texCache.clear();
+    ForgetLastMirrorEntry();
+    // Release the shared conversion buffer on reset/teardown instead of retaining its largest capacity for the session.
+    std::vector<unsigned char>().swap( mirrorScratch );
     itemChainCache.clear();
+    ClearShaderFastCaches();
     MtaPerf::NoteInvalidation( MtaPerf::InvalidationSite::Release );
     InvalidateFoundState();
+    foundStateAuthoritativeForItem = false;
+    effectCallActive = false;
     scissorTargetValid = false;
     scissorTargetFrame = 0;
     // Release unwrapped reference strictly before proxy wrapper so CProxyDirect3DTexture reaches count == 0.
@@ -164,9 +223,33 @@ void CMtaShaderBridge::Impl::ReleaseD3D9OwnedObjects()
     replayQueueRecorded = false;
     sceneSunReadRefusedReported = false;
     sceneSunWriteRefusedReported = false;
-    replayIssuesReported = 0;
+    for ( auto& slot : reportedReplayIssues )
+        slot = ReportedReplayIssueKey{};
     captureBaselineDeclined = false;
     captureBaselineReady = false;
+    // D3D9 resets discard captured API resources; reclaim the bounded arena pool and geometry buffers too.
+    for ( ID3D11Buffer*& chunk : replayConstChunkPool )
+        ReleaseCom( chunk );
+    replayConstChunkPool.clear();
+    ReleaseCom( replayGeomVB );
+    ReleaseCom( replayGeomIB );
+    replayGeomVBCap = 0;
+    replayGeomIBCap = 0;
+    replayGeometryArenaActive = false;
+    // CPU arenas can only be trimmed when no queued record still names their bytes.
+    if ( queuedDraws.empty() )
+    {
+        std::vector<CapturedPassDraw>().swap( queuedDraws );
+        std::vector<RwIm3DVertex>().swap( inlineVertexArena );
+        std::vector<uint16_t>().swap( inlineIndexArena );
+        std::vector<RwMatrix4x3>().swap( skinBoneArena );
+        std::vector<unsigned char>().swap( vsConstArena );
+        std::vector<unsigned char>().swap( psConstArena );
+        std::vector<ReplayConstantArenaSlice>().swap( replayVsSlices );
+        std::vector<ReplayConstantArenaSlice>().swap( replayPsSlices );
+        std::vector<ReplayConstantArenaSlice>().swap( replaySkinSlices );
+        std::vector<D3D11_MAPPED_SUBRESOURCE>().swap( replayMapScratch );
+    }
     // Drop transient negative cache entries for the departing device; permanent negatives stay.
     for ( auto it = vsCache.begin(); it != vsCache.end(); )
     {
@@ -193,6 +276,8 @@ void CMtaShaderBridge::Impl::ReleaseD3D9OwnedObjects()
 
 void CMtaShaderBridge::Impl::ReleaseAll()
 {
+    ClearShaderFastCaches();
+    ClearStateFastCaches();
     ClearQueuedDraws();
     for ( auto& kv : vsBytecodeKey ) kv.first->Release();
     vsBytecodeKey.clear();
@@ -218,7 +303,19 @@ void CMtaShaderBridge::Impl::ReleaseAll()
     for ( auto& kv : samplerCache ) ReleaseCom( kv.second );
     samplerCache.clear();
     // Owned by D3D11, not by the proxy device, so it drops here rather than on a device reset.
+    ReleaseCom( whiteSRV11 );
     ReleaseCom( defaultSampler11 );
+
+    std::vector<CapturedPassDraw>().swap( queuedDraws );
+    std::vector<RwIm3DVertex>().swap( inlineVertexArena );
+    std::vector<uint16_t>().swap( inlineIndexArena );
+    std::vector<RwMatrix4x3>().swap( skinBoneArena );
+    std::vector<unsigned char>().swap( vsConstArena );
+    std::vector<unsigned char>().swap( psConstArena );
+    std::vector<ReplayConstantArenaSlice>().swap( replayVsSlices );
+    std::vector<ReplayConstantArenaSlice>().swap( replayPsSlices );
+    std::vector<ReplayConstantArenaSlice>().swap( replaySkinSlices );
+    std::vector<D3D11_MAPPED_SUBRESOURCE>().swap( replayMapScratch );
 
     for ( size_t i = 0; i < kReplayRingDepth; ++i )
     {
@@ -231,6 +328,18 @@ void CMtaShaderBridge::Impl::ReleaseAll()
         ReleaseCom( vsCB11[i] );
     }
     replayRingCursor = 0;
+    for ( ID3D11Buffer*& chunk : replayConstChunkPool )
+        ReleaseCom( chunk );
+    replayConstChunkPool.clear();
+    replayVsSlices.clear();
+    replayPsSlices.clear();
+    replaySkinSlices.clear();
+    ReleaseCom( replayGeomVB );
+    ReleaseCom( replayGeomIB );
+    replayGeomVBCap = 0;
+    replayGeomIBCap = 0;
+    ReleaseCom( context1 );
+    context1Queried = false;
     ReleaseCom( context );
     ReleaseCom( device );
 }
@@ -241,21 +350,44 @@ void CMtaShaderBridge::Impl::ClearQueuedDraws()
     {
         ReleaseCom( d.vb );
         ReleaseCom( d.ib );
-        for ( int s = 0; s < 8; ++s )
+        for ( size_t s = 0; s < kCaptureSamplerSlotCount; ++s )
             ReleaseCom( d.srvs[s] );
     }
     queuedDraws.clear();
+    inlineVertexArena.clear();
+    inlineIndexArena.clear();
     skinBoneArena.clear();
     vsConstArena.clear();
     psConstArena.clear();
-    for ( auto& m : passStateMemo )
-        m.valid = false;
+    replayVsSlices.clear();
+    replayPsSlices.clear();
+    replaySkinSlices.clear();
+    replayGeometryArenaActive = false;
+    foundStateAuthoritativeForItem = false;
 }
 
 bool CMtaShaderBridge::Impl::EnsureSharedBuffers()
 {
     if ( device == nullptr || context == nullptr )
         return false;
+
+    // Offset binding needs both the 11.1 context and driver support for constant-buffer offsetting; a missing
+    // interface or FALSE capability leaves context1 null so replay stays on the ring instead of issuing dropped binds.
+    if ( !context1Queried )
+    {
+        context1Queried = true;
+        const HRESULT hrContext1 = context->QueryInterface( __uuidof( ID3D11DeviceContext1 ),
+                                                            reinterpret_cast<void**>( &context1 ) );
+        bool offsettingSupported = false;
+        if ( SUCCEEDED( hrContext1 ) && context1 != nullptr )
+        {
+            D3D11_FEATURE_DATA_D3D11_OPTIONS options{};
+            if ( SUCCEEDED( device->CheckFeatureSupport( D3D11_FEATURE_D3D11_OPTIONS, &options, sizeof( options ) ) ) )
+                offsettingSupported = options.ConstantBufferOffsetting != FALSE;
+        }
+        if ( !offsettingSupported )
+            ReleaseCom( context1 );
+    }
 
     // A single descriptor shape covers all 3 constant buffers, built once per ring slot. A null slot is retried, never trusted.
     const auto makeConstantBuffer = [this]( UINT structSize, ID3D11Buffer** ppOut ) -> bool
@@ -265,7 +397,10 @@ bool CMtaShaderBridge::Impl::EnsureSharedBuffers()
         bd.Usage = D3D11_USAGE_DYNAMIC;
         bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        return SUCCEEDED( device->CreateBuffer( &bd, nullptr, ppOut ) );
+        if ( SUCCEEDED( device->CreateBuffer( &bd, nullptr, ppOut ) ) && *ppOut != nullptr )
+            return true;
+        ReleaseCom( *ppOut );
+        return false;
     };
 
     for ( size_t i = 0; i < kReplayRingDepth; ++i )
@@ -280,6 +415,38 @@ bool CMtaShaderBridge::Impl::EnsureSharedBuffers()
              !makeConstantBuffer( static_cast<UINT>( sizeof( PerSkinMatrixBuffer ) ), &skinCB11[i] ) )
             return false;
     }
+    return true;
+}
+
+bool CMtaShaderBridge::Impl::EnsureReplayConstantChunk( size_t index )
+{
+    if ( device == nullptr || index >= kReplayArenaMaxChunks )
+        return false;
+    if ( index < replayConstChunkPool.size() && replayConstChunkPool[index] != nullptr )
+        return true;
+    if ( index >= replayConstChunkPool.size() )
+    {
+        try
+        {
+            replayConstChunkPool.resize( index + 1u, nullptr );
+        }
+        catch ( ... )
+        {
+            return false;
+        }
+    }
+    D3D11_BUFFER_DESC bd{};
+    bd.ByteWidth = kReplayConstantChunkBytes;
+    bd.Usage = D3D11_USAGE_DYNAMIC;
+    bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    ID3D11Buffer* buffer = nullptr;
+    if ( FAILED( device->CreateBuffer( &bd, nullptr, &buffer ) ) || buffer == nullptr )
+    {
+        ReleaseCom( buffer );
+        return false;
+    }
+    replayConstChunkPool[index] = buffer;
     return true;
 }
 
@@ -298,8 +465,26 @@ bool CMtaShaderBridge::Impl::EnsureD3D9CaptureHelpers( IDirect3DDevice9* pDev9 )
     }
     if ( originalStage0Token9 == nullptr )
     {
-        if ( FAILED( pDev9->CreateTexture( 1, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &originalStage0Token9, nullptr ) ) )
-            originalStage0Token9 = nullptr;
+        // Default-pool dynamic works on plain and extended devices; the managed pool is unavailable on D3D9Ex.
+        // Every attempt owns its own output until success, since a failed create may still store a pointer.
+        IDirect3DTexture9* token = nullptr;
+        HRESULT hrToken = pDev9->CreateTexture( 1, 1, 1, D3DUSAGE_DYNAMIC, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT,
+                                                &token, nullptr );
+        if ( FAILED( hrToken ) || token == nullptr )
+        {
+            ReleaseCom( token );
+            hrToken = pDev9->CreateTexture( 1, 1, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &token, nullptr );
+        }
+        if ( SUCCEEDED( hrToken ) && token != nullptr )
+        {
+            originalStage0Token9 = token;
+        }
+        else
+        {
+            ReleaseCom( token );
+            ReportReplayIssue( ReplayIssueStage0TokenCreate,
+                               "the stage-0 probe token texture could not be created on this device, so effect capture is declined" );
+        }
     }
     if ( originalStage0Token9 != nullptr && realStage0Token9 == nullptr )
     {
@@ -362,6 +547,7 @@ bool CMtaShaderBridge::Impl::EnsureD3D9CaptureHelpers( IDirect3DDevice9* pDev9 )
         const HRESULT hrPreDefaultsState9 = pDev9->CreateStateBlock( D3DSBT_ALL, &preDefaultsState9 );
         if ( FAILED( hrPreDefaultsState9 ) || preDefaultsState9 == nullptr )
         {
+            ReleaseCom( preDefaultsState9 );
             captureBaselineDeclined = true;
             ReportReplayIssue( ReplayIssueCaptureBaseline,
                                "the state block recording the found state could not be created, so the capture baseline is declined" );
@@ -420,8 +606,11 @@ IDirect3DVertexDeclaration9* CMtaShaderBridge::Impl::EnsureNormalDeclaration( ID
         D3DDECL_END()
     };
 
-    if ( FAILED( pDev9->CreateVertexDeclaration( kElements, &normalDeclaration ) ) )
+    if ( FAILED( pDev9->CreateVertexDeclaration( kElements, &normalDeclaration ) ) || normalDeclaration == nullptr )
+    {
+        ReleaseCom( normalDeclaration );
         normalDeclaration = nullptr;
+    }
 
     normalDeclarationDevice = pDev9;
     return normalDeclaration;

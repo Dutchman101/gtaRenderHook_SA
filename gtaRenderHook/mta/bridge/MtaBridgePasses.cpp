@@ -4,9 +4,28 @@
 #include "MtaBridgeInternal.h"
 #include "../MtaPixelPack.h"
 
-bool CMtaBridge::ReadbackD3D9BackBufferToDX11( IDirect3DSurface9* pBackBuffer9 )
+namespace
 {
-    const MtaPerf::ScopedTimer perfReadback( MtaPerf::TimerMetric::RunPassesReadback );
+    const char* const g_szReadbackConvertPS = R"(
+Texture2D<float4> txFrame : register(t0);
+struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+float4 PS(VSOut i) : SV_Target
+{
+    float4 c = txFrame.Load(int3(int2(i.pos.xy), 0));
+    return float4(c.rgb, 1.0f);
+}
+)";
+}
+
+bool CMtaBridge::ReadbackD3D9BackBufferToDX11( IDirect3DSurface9* pBackBuffer9, RwRaster* pColorFramebuffer )
+{
+    const bool perfEnabled = MtaPerf::IsEnabled();
+    const MtaPerf::ScopedTimer perfReadback( MtaPerf::TimerMetric::RunPassesReadback, perfEnabled );
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameReadbackLock, false );
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameReadbackStaging, false );
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameReadbackThreaded, false );
+    // The readback writes the finished pass frame back to the DX11 source, so a later present copy must not skip it.
+    m_bFrameTextureUploaded = false;
     if ( pBackBuffer9 == nullptr || m_pBackBuffer == nullptr || m_pDevice9 == nullptr || m_pContext == nullptr )
         return false;
 
@@ -19,71 +38,357 @@ bool CMtaBridge::ReadbackD3D9BackBufferToDX11( IDirect3DSurface9* pBackBuffer9 )
     if ( bbDesc.Width != dxDesc.Width || bbDesc.Height != dxDesc.Height )
         return false;
 
-    if ( m_pReadbackSurf9 != nullptr )
-    {
-        D3DSURFACE_DESC sysDesc{};
-        m_pReadbackSurf9->GetDesc( &sysDesc );
-        if ( sysDesc.Width != bbDesc.Width || sysDesc.Height != bbDesc.Height || sysDesc.Format != bbDesc.Format )
-            ReleaseInterface( m_pReadbackSurf9 );
-    }
-
-    if ( m_pReadbackSurf9 == nullptr )
-    {
-        if ( FAILED( m_pDevice9->CreateOffscreenPlainSurface( bbDesc.Width, bbDesc.Height, bbDesc.Format, D3DPOOL_SYSTEMMEM,
-                                                              &m_pReadbackSurf9, nullptr ) ) || m_pReadbackSurf9 == nullptr )
-        {
-            ReleaseInterface( m_pReadbackSurf9 );
-            return false;
-        }
-    }
-
-    if ( FAILED( m_pDevice9->GetRenderTargetData( pBackBuffer9, m_pReadbackSurf9 ) ) )
-        return false;
-
-    D3DLOCKED_RECT locked{};
-    // Not a read-only lock: the bytes are transformed in place below, before the upload reads them.
-    const bool bLocked = SUCCEEDED( m_pReadbackSurf9->LockRect( &locked, nullptr, 0 ) );
-    if ( !bLocked || locked.pBits == nullptr )
-    {
-        // A lock that succeeded stays held until it is released, so the surface is unlocked before leaving. It is kept
-        // between frames, so a lock left on it fails every later lock until the surface is rebuilt.
-        if ( bLocked )
-            m_pReadbackSurf9->UnlockRect();
-        return false;
-    }
-
-    // The bytes under the lock come from the Direct3D 9 surface, so their channel order is the back buffer's, not the
-    // DX11 texture's. Deciding the swap from dxDesc read it from the wrong side of the copy and agreed only while the
-    // back buffer kept the one format it was written against.
+    // The bytes under the lock come from the Direct3D 9 surface, so their channel order is the back buffer's.
     const bool bSrcIsBGRA = bbDesc.Format == D3DFMT_A8R8G8B8 || bbDesc.Format == D3DFMT_X8R8G8B8;
     const bool bSrcIsRGBA = bbDesc.Format == D3DFMT_A8B8G8R8 || bbDesc.Format == D3DFMT_X8B8G8R8;
     const bool bDstIsRGBA = dxDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || dxDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
     const bool bDstIsBGRA = dxDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM || dxDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
     if ( ( !bSrcIsBGRA && !bSrcIsRGBA ) || ( !bDstIsRGBA && !bDstIsBGRA ) )
-    {
-        m_pReadbackSurf9->UnlockRect();
         return false;
+
+    // Only the camera raster is backed by the swap chain buffer this readback replaces.
+    const bool bCameraColorRaster = pColorFramebuffer != nullptr && pColorFramebuffer->cType == rwRASTERTYPECAMERA;
+    ID3D11RenderTargetView* pTargetRTV = nullptr;
+    if ( bCameraColorRaster )
+    {
+        RwD3D1XRaster* pRaster = GetD3D1XRaster( pColorFramebuffer );
+        auto* pTargetViewable = ( pRaster != nullptr && pRaster->resourse != nullptr )
+                                    ? dynamic_cast<ID3D1XRenderTargetViewable*>( pRaster->resourse )
+                                    : nullptr;
+        pTargetRTV = pTargetViewable ? pTargetViewable->GetRenderTargetView() : nullptr;
     }
-    // Both ends are now known 32-bit orders, so a row is four bytes per pixel on either side.
-    const bool bSwapNeeded = bSrcIsBGRA != bDstIsBGRA;
+
+    // An sRGB RTV would re-encode the linear float values a conversion shader writes, so those formats stay on the CPU path.
+    const bool bNonSrgbTarget = dxDesc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || dxDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
+    const bool bGpuTargetEligible = bNonSrgbTarget && bCameraColorRaster;
+    bool bGpuConvert = bGpuTargetEligible && pTargetRTV != nullptr;
+    if ( bGpuConvert && !EnsureFullscreenPipeline11() )
+        bGpuConvert = false;
+
+    if ( bGpuConvert && m_pReadbackConvertPS11 == nullptr )
+    {
+        CComPtr<ID3DBlob> psBlob;
+        if ( FAILED( D3DCompile( g_szReadbackConvertPS, std::strlen( g_szReadbackConvertPS ), "MtaReadbackPS",
+                                 nullptr, nullptr, "PS", "ps_4_0", 0, 0, &psBlob, nullptr ) ) || !psBlob ||
+             FAILED( m_pDevice->CreatePixelShader( psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr,
+                                                   &m_pReadbackConvertPS11 ) ) )
+        {
+            ReleaseInterface( m_pReadbackConvertPS11 );
+            bGpuConvert = false;
+        }
+    }
+
+    const DXGI_FORMAT rawFormat = bSrcIsBGRA ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    if ( bGpuConvert )
+    {
+        bool bRawMatches = false;
+        if ( m_pReadbackRaw11 != nullptr && m_pReadbackRawSRV11 != nullptr )
+        {
+            D3D11_TEXTURE2D_DESC rawDesc{};
+            m_pReadbackRaw11->GetDesc( &rawDesc );
+            bRawMatches = rawDesc.Width == bbDesc.Width && rawDesc.Height == bbDesc.Height && rawDesc.Format == rawFormat;
+        }
+        if ( !bRawMatches )
+        {
+            ReleaseInterface( m_pReadbackRawSRV11 );
+            ReleaseInterface( m_pReadbackStaging11 );
+            ReleaseInterface( m_pReadbackRaw11 );
+        }
+        if ( m_pReadbackRaw11 == nullptr )
+        {
+            D3D11_TEXTURE2D_DESC rawDesc{};
+            rawDesc.Width = bbDesc.Width;
+            rawDesc.Height = bbDesc.Height;
+            rawDesc.MipLevels = 1;
+            rawDesc.ArraySize = 1;
+            rawDesc.Format = rawFormat;
+            rawDesc.SampleDesc.Count = 1;
+            rawDesc.Usage = D3D11_USAGE_DEFAULT;
+            rawDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            if ( FAILED( m_pDevice->CreateTexture2D( &rawDesc, nullptr, &m_pReadbackRaw11 ) ) || m_pReadbackRaw11 == nullptr ||
+                 FAILED( m_pDevice->CreateShaderResourceView( m_pReadbackRaw11, nullptr, &m_pReadbackRawSRV11 ) ) ||
+                 m_pReadbackRawSRV11 == nullptr )
+            {
+                ReleaseInterface( m_pReadbackRawSRV11 );
+                ReleaseInterface( m_pReadbackRaw11 );
+                bGpuConvert = false;
+            }
+        }
+        if ( bGpuConvert )
+        {
+            bool bStagingMatches = false;
+            if ( m_pReadbackStaging11 != nullptr )
+            {
+                D3D11_TEXTURE2D_DESC stagingDesc{};
+                m_pReadbackStaging11->GetDesc( &stagingDesc );
+                bStagingMatches = stagingDesc.Width == bbDesc.Width && stagingDesc.Height == bbDesc.Height &&
+                                  stagingDesc.Format == rawFormat && stagingDesc.Usage == D3D11_USAGE_STAGING &&
+                                  ( stagingDesc.CPUAccessFlags & D3D11_CPU_ACCESS_WRITE ) != 0;
+            }
+            if ( !bStagingMatches )
+                ReleaseInterface( m_pReadbackStaging11 );
+            if ( m_pReadbackStaging11 == nullptr )
+            {
+                D3D11_TEXTURE2D_DESC stagingDesc{};
+                stagingDesc.Width = bbDesc.Width;
+                stagingDesc.Height = bbDesc.Height;
+                stagingDesc.MipLevels = 1;
+                stagingDesc.ArraySize = 1;
+                stagingDesc.Format = rawFormat;
+                stagingDesc.SampleDesc.Count = 1;
+                stagingDesc.Usage = D3D11_USAGE_STAGING;
+                stagingDesc.BindFlags = 0;
+                stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                if ( FAILED( m_pDevice->CreateTexture2D( &stagingDesc, nullptr, &m_pReadbackStaging11 ) ) ||
+                     m_pReadbackStaging11 == nullptr )
+                    ReleaseInterface( m_pReadbackStaging11 );
+            }
+        }
+    }
+
+    if ( bGpuTargetEligible && !bGpuConvert && !m_bReadbackGpuFallbackReported )
+    {
+        m_bReadbackGpuFallbackReported = MtaDebugRecord(
+            "MTA bridge: the GPU frame conversion could not start, so the frame copy stays on the CPU path" );
+    }
+
+    D3DLOCKED_RECT locked{};
+    IDirect3DSurface9* pLockedSurface = nullptr;
+    bool bLocked = false;
+    // The GPU path only reads the backbuffer. The CPU path transforms in place, so it must use the system copy to
+    // leave the backbuffer untouched for the direct present path.
+    if ( bGpuConvert )
+    {
+        const MtaPerf::ScopedTimer perfLock( MtaPerf::TimerMetric::ReadbackLock, perfEnabled );
+        const HRESULT hrDirectLock = pBackBuffer9->LockRect( &locked, nullptr, D3DLOCK_READONLY );
+        if ( SUCCEEDED( hrDirectLock ) )
+        {
+            if ( locked.pBits != nullptr )
+            {
+                bLocked = true;
+                pLockedSurface = pBackBuffer9;
+                MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameReadbackLock, true );
+            }
+            else
+            {
+                pBackBuffer9->UnlockRect();
+            }
+        }
+    }
+
+    if ( !bLocked )
+    {
+        if ( m_pReadbackSurf9 != nullptr )
+        {
+            D3DSURFACE_DESC sysDesc{};
+            m_pReadbackSurf9->GetDesc( &sysDesc );
+            if ( sysDesc.Width != bbDesc.Width || sysDesc.Height != bbDesc.Height || sysDesc.Format != bbDesc.Format )
+                ReleaseInterface( m_pReadbackSurf9 );
+        }
+
+        if ( m_pReadbackSurf9 == nullptr )
+        {
+            if ( FAILED( m_pDevice9->CreateOffscreenPlainSurface( bbDesc.Width, bbDesc.Height, bbDesc.Format, D3DPOOL_SYSTEMMEM,
+                                                                  &m_pReadbackSurf9, nullptr ) ) || m_pReadbackSurf9 == nullptr )
+            {
+                ReleaseInterface( m_pReadbackSurf9 );
+                return false;
+            }
+        }
+
+        HRESULT hrGetData = E_FAIL;
+        {
+            const MtaPerf::ScopedTimer perfGetData( MtaPerf::TimerMetric::ReadbackGetData, perfEnabled );
+            hrGetData = m_pDevice9->GetRenderTargetData( pBackBuffer9, m_pReadbackSurf9 );
+        }
+        if ( FAILED( hrGetData ) )
+            return false;
+
+        {
+            const MtaPerf::ScopedTimer perfLock( MtaPerf::TimerMetric::ReadbackLock, perfEnabled );
+            bLocked = SUCCEEDED( m_pReadbackSurf9->LockRect( &locked, nullptr, bGpuConvert ? D3DLOCK_READONLY : 0 ) );
+        }
+        if ( !bLocked || locked.pBits == nullptr )
+        {
+            // A lock that succeeded stays held until it is released, so the surface is unlocked before leaving. It is kept
+            // between frames, so a lock left on it fails every later lock until the surface is rebuilt.
+            if ( bLocked )
+                m_pReadbackSurf9->UnlockRect();
+            return false;
+        }
+        pLockedSurface = m_pReadbackSurf9;
+    }
 
     const size_t rowBytes = static_cast<size_t>( dxDesc.Width ) * 4u;
     if ( locked.Pitch <= 0 || rowBytes > static_cast<size_t>( locked.Pitch ) )
     {
-        m_pReadbackSurf9->UnlockRect();
+        pLockedSurface->UnlockRect();
         return false;
     }
 
-    // Transformed in place in the surface the readback landed in, then uploaded from there, so the frame crosses one
-    // buffer instead of two. Both ends are 32-bit orders, so every write is a whole pixel at the address just read.
-    unsigned char* src = static_cast<unsigned char*>( locked.pBits );
-    for ( unsigned int y = 0; y < dxDesc.Height; ++y )
+    if ( bGpuConvert )
     {
-        unsigned char* dRow = src + static_cast<size_t>( y ) * locked.Pitch;
-        if ( bSwapNeeded )
-            MtaPixelPack::SwapRedBlueForceOpaqueRow( dRow, dRow, dxDesc.Width );
-        else
-            MtaPixelPack::ForceOpaqueAlphaRow( dRow, dRow, dxDesc.Width );
+        const MtaPerf::ScopedTimer perfConvert( MtaPerf::TimerMetric::ReadbackConvert, perfEnabled );
+        bool bStagingUpload = false;
+        {
+            const MtaPerf::ScopedTimer perfUpload( MtaPerf::TimerMetric::ReadbackUpload, perfEnabled );
+            if ( m_pReadbackStaging11 != nullptr )
+            {
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                const HRESULT hrMap = m_pContext->Map( m_pReadbackStaging11, 0, D3D11_MAP_WRITE, 0, &mapped );
+                if ( SUCCEEDED( hrMap ) )
+                {
+                    bool bCopied = false;
+                    if ( mapped.pData != nullptr && static_cast<size_t>( mapped.RowPitch ) >= rowBytes )
+                    {
+                        const unsigned char* pSource = static_cast<const unsigned char*>( locked.pBits );
+                        unsigned char* pDestination = static_cast<unsigned char*>( mapped.pData );
+                        const size_t srcPitch = static_cast<size_t>( locked.Pitch );
+                        const size_t dstPitch = static_cast<size_t>( mapped.RowPitch );
+                        const size_t rowCount = static_cast<size_t>( dxDesc.Height );
+                        const size_t copyBytes = rowBytes * rowCount;
+                        bool bThreadedCopy = false;
+                        if ( ShouldTryMtaRowCopyThreaded( copyBytes ) )
+                        {
+                            EnsureMtaRowCopyPoolReady();
+                            // Hold the lock through the wait so the workers read stable bytes.
+                            bThreadedCopy = srcPitch == rowBytes && dstPitch == rowBytes
+                                                ? CopyMtaRowsThreaded( m_pRowCopyPool, pSource, pDestination, copyBytes )
+                                                : CopyMtaRowsThreaded2D( m_pRowCopyPool, pSource, srcPitch, pDestination,
+                                                                         dstPitch, rowBytes, rowCount );
+                            if ( bThreadedCopy )
+                                MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameReadbackThreaded, true );
+                        }
+                        if ( !bThreadedCopy )
+                        {
+                            if ( srcPitch == rowBytes && dstPitch == rowBytes )
+                                std::memcpy( pDestination, pSource, copyBytes );
+                            else
+                            {
+                                for ( size_t y = 0; y < rowCount; ++y )
+                                    std::memcpy( pDestination + y * dstPitch, pSource + y * srcPitch, rowBytes );
+                            }
+                        }
+                        bCopied = true;
+                    }
+                    m_pContext->Unmap( m_pReadbackStaging11, 0 );
+                    if ( bCopied )
+                    {
+                        pLockedSurface->UnlockRect();
+                        bStagingUpload = true;
+                        m_pContext->CopyResource( m_pReadbackRaw11, m_pReadbackStaging11 );
+                        MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameReadbackStaging, true );
+                    }
+                }
+            }
+            if ( !bStagingUpload )
+                m_pContext->UpdateSubresource( m_pReadbackRaw11, 0, nullptr, locked.pBits, static_cast<UINT>( locked.Pitch ), 0 );
+        }
+        if ( !bStagingUpload )
+            pLockedSurface->UnlockRect();
+
+        ID3D11RenderTargetView* prevRTVs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+        ID3D11DepthStencilView* prevDSV = nullptr;
+        m_pContext->OMGetRenderTargets( D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, prevRTVs, &prevDSV );
+
+        UINT numVP = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+        D3D11_VIEWPORT prevVPs[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+        m_pContext->RSGetViewports( &numVP, prevVPs );
+
+        ID3D11VertexShader* prevVS = nullptr;
+        ID3D11PixelShader* prevPS = nullptr;
+        ID3D11HullShader* prevHullShader = nullptr;
+        ID3D11DomainShader* prevDomainShader = nullptr;
+        ID3D11GeometryShader* prevGeometryShader = nullptr;
+        ID3D11ShaderResourceView* prevPS0 = nullptr;
+        ID3D11BlendState* prevBS = nullptr;
+        FLOAT prevBlendFactor[4]{};
+        UINT prevSampleMask = 0xFFFFFFFF;
+        ID3D11DepthStencilState* prevDSS = nullptr;
+        UINT prevStencilRef = 0;
+        ID3D11RasterizerState* prevRS = nullptr;
+        ID3D11InputLayout* prevIL = nullptr;
+        D3D11_PRIMITIVE_TOPOLOGY prevTopo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+
+        m_pContext->VSGetShader( &prevVS, nullptr, nullptr );
+        m_pContext->PSGetShader( &prevPS, nullptr, nullptr );
+        m_pContext->HSGetShader( &prevHullShader, nullptr, nullptr );
+        m_pContext->DSGetShader( &prevDomainShader, nullptr, nullptr );
+        m_pContext->GSGetShader( &prevGeometryShader, nullptr, nullptr );
+        m_pContext->PSGetShaderResources( 0, 1, &prevPS0 );
+        m_pContext->OMGetBlendState( &prevBS, prevBlendFactor, &prevSampleMask );
+        m_pContext->OMGetDepthStencilState( &prevDSS, &prevStencilRef );
+        m_pContext->RSGetState( &prevRS );
+        m_pContext->IAGetInputLayout( &prevIL );
+        m_pContext->IAGetPrimitiveTopology( &prevTopo );
+
+        ID3D11ShaderResourceView* nullSRV = nullptr;
+        m_pContext->OMSetRenderTargets( 1, &pTargetRTV, nullptr );
+
+        D3D11_VIEWPORT vp{};
+        vp.Width = static_cast<float>( m_uiSourceWidth );
+        vp.Height = static_cast<float>( m_uiSourceHeight );
+        vp.MaxDepth = 1.0f;
+        m_pContext->RSSetViewports( 1, &vp );
+        m_pContext->IASetInputLayout( nullptr );
+        m_pContext->IASetPrimitiveTopology( D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST );
+        m_pContext->HSSetShader( nullptr, nullptr, 0 );
+        m_pContext->DSSetShader( nullptr, nullptr, 0 );
+        m_pContext->GSSetShader( nullptr, nullptr, 0 );
+        m_pContext->VSSetShader( m_pFullscreenVS11, nullptr, 0 );
+        m_pContext->PSSetShader( m_pReadbackConvertPS11, nullptr, 0 );
+        m_pContext->PSSetShaderResources( 0, 1, &m_pReadbackRawSRV11 );
+        const float blendZero[4] = { 0, 0, 0, 0 };
+        m_pContext->OMSetBlendState( m_pOpaqueBlend11, blendZero, 0xFFFFFFFF );
+        m_pContext->OMSetDepthStencilState( m_pNoDepthState11, 0 );
+        m_pContext->RSSetState( m_pNoCullState11 );
+        m_pContext->Draw( 3, 0 );
+
+        m_pContext->PSSetShaderResources( 0, 1, &nullSRV );
+        m_pContext->OMSetRenderTargets( D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, prevRTVs, prevDSV );
+        if ( numVP == 0u && g_pStateMgr != nullptr )
+            g_pStateMgr->InvalidateStateCache();
+        m_pContext->RSSetViewports( numVP, prevVPs );
+        m_pContext->VSSetShader( prevVS, nullptr, 0 );
+        m_pContext->PSSetShader( prevPS, nullptr, 0 );
+        m_pContext->HSSetShader( prevHullShader, nullptr, 0 );
+        m_pContext->DSSetShader( prevDomainShader, nullptr, 0 );
+        m_pContext->GSSetShader( prevGeometryShader, nullptr, 0 );
+        m_pContext->PSSetShaderResources( 0, 1, &prevPS0 );
+        m_pContext->OMSetBlendState( prevBS, prevBlendFactor, prevSampleMask );
+        m_pContext->OMSetDepthStencilState( prevDSS, prevStencilRef );
+        m_pContext->RSSetState( prevRS );
+        m_pContext->IASetInputLayout( prevIL );
+        m_pContext->IASetPrimitiveTopology( prevTopo );
+
+        for ( auto*& pRTV : prevRTVs ) ReleaseInterface( pRTV );
+        ReleaseInterface( prevDSV );
+        ReleaseInterface( prevVS );
+        ReleaseInterface( prevPS );
+        ReleaseInterface( prevHullShader );
+        ReleaseInterface( prevDomainShader );
+        ReleaseInterface( prevGeometryShader );
+        ReleaseInterface( prevPS0 );
+        ReleaseInterface( prevBS );
+        ReleaseInterface( prevDSS );
+        ReleaseInterface( prevRS );
+        ReleaseInterface( prevIL );
+        return true;
+    }
+
+    // CPU fallback: transform in place in the locked system surface, then upload it while the lock is held.
+    const bool bSwapNeeded = bSrcIsBGRA != bDstIsBGRA;
+    unsigned char* src = static_cast<unsigned char*>( locked.pBits );
+    {
+        const MtaPerf::ScopedTimer perfCpuRows( MtaPerf::TimerMetric::ReadbackCpuRows, perfEnabled );
+        for ( unsigned int y = 0; y < dxDesc.Height; ++y )
+        {
+            unsigned char* dRow = src + static_cast<size_t>( y ) * locked.Pitch;
+            if ( bSwapNeeded )
+                MtaPixelPack::SwapRedBlueForceOpaqueRow( dRow, dRow, dxDesc.Width );
+            else
+                MtaPixelPack::ForceOpaqueAlphaRow( dRow, dRow, dxDesc.Width );
+        }
     }
     // Uploaded under the lock. Direct3D 11 refuses a write to a bound resource, so the binding is lifted and restored:
     // the state manager caches bindings, so an unbound device stays unbound past the callers re-bind and draws nothing.
@@ -91,17 +396,21 @@ bool CMtaBridge::ReadbackD3D9BackBufferToDX11( IDirect3DSurface9* pBackBuffer9 )
     ID3D11DepthStencilView* pPrevDSV = nullptr;
     m_pContext->OMGetRenderTargets( D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, pPrevRTVs, &pPrevDSV );
     m_pContext->OMSetRenderTargets( 0, nullptr, nullptr );
-    m_pContext->UpdateSubresource( m_pBackBuffer, 0, nullptr, locked.pBits, static_cast<UINT>( locked.Pitch ), 0 );
+    {
+        const MtaPerf::ScopedTimer perfUpload( MtaPerf::TimerMetric::ReadbackUpload, perfEnabled );
+        m_pContext->UpdateSubresource( m_pBackBuffer, 0, nullptr, locked.pBits, static_cast<UINT>( locked.Pitch ), 0 );
+    }
     m_pContext->OMSetRenderTargets( D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, pPrevRTVs, pPrevDSV );
     for ( auto*& pRTV : pPrevRTVs ) ReleaseInterface( pRTV );
     ReleaseInterface( pPrevDSV );
-    m_pReadbackSurf9->UnlockRect();
+    pLockedSurface->UnlockRect();
     return true;
 }
 
-void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* pDepthBuffer )
+void CMtaBridge::RunInGameMtaPasses( RwRaster* pColorFramebuffer, RwRaster* pDepthBuffer )
 {
     m_bSceneRanThisFrame = false;
+    m_bFrameTextureUploaded = false;
     if ( !m_bActive || m_pDevice9 == nullptr || m_pContext == nullptr )
         return;
     const bool perfEnabled = MtaPerf::IsEnabled();
@@ -145,7 +454,10 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
         if ( ppSlot == nullptr || !IsReadableMemory( reinterpret_cast<uintptr_t>( ppSlot ), sizeof( void* ) ) )
             return nullptr;
         TMtaVoidHandler fn = *ppSlot;
-        return ( fn != nullptr && IsAddressInSpan( reinterpret_cast<uintptr_t>( fn ), clientBase, clientSize ) ) ? fn : nullptr;
+        return ( fn != nullptr && IsAddressInSpan( reinterpret_cast<uintptr_t>( fn ), clientBase, clientSize ) &&
+                 IsMtaExecutableAddress( reinterpret_cast<uintptr_t>( fn ) ) )
+                   ? fn
+                   : nullptr;
     };
 
     TMtaVoidHandler fnPreFx = getValidHandler( m_ppPreFxHandler );
@@ -173,6 +485,12 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
 
     if ( m_uiSourceWidth != m_uiSurfaceWidth || m_uiSourceHeight != m_uiSurfaceHeight || m_pTexture9 == nullptr )
     {
+        // A missing target can agree with the size record, which leaves the size rebuild nothing to do; arm device
+        // recovery so the next composite rebuilds it instead of skipping the passes for the rest of the session.
+        if ( m_pTexture9 == nullptr )
+        {
+            m_bDeviceLost = true;
+        }
         ReleaseInterface( m_pBackBuffer );
         return;
     }
@@ -196,7 +514,8 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
         return;
     }
 
-    // No whole-device block: clean write and depth upload restore their slots; only the 7 blit slots below need save/restore.
+    // No whole-device block: the bracket snapshot covers render/stage/sampler state; only the 6 non-state blit slots
+    // below need separate save/restore.
     MtaPerf::ScopedTimer perfStateSave( MtaPerf::TimerMetric::RunPassesStateSave, perfEnabled );
     IDirect3DSurface9* pPrevRT9 = nullptr;
     IDirect3DSurface9* pPrevDSV9 = nullptr;
@@ -240,25 +559,31 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
         {
             m_pSavedSceneDepthTex9 = pContainerTex;
         }
+        else
+        {
+            ReleaseInterface( pContainerTex );
+        }
     }
 
-    // Save the 7 blit slots not in clean state; read before writing, hand-back releases getter refs.
+    // Save the 6 blit slots not covered by the bracket snapshot, which holds render/stage/sampler state.
     D3DVIEWPORT9 prevViewport{};
     IDirect3DVertexShader9* pPrevVertexShader9 = nullptr;
     IDirect3DPixelShader9* pPrevPixelShader9 = nullptr;
     IDirect3DBaseTexture9* pPrevTexture9 = nullptr;
+    IDirect3DVertexDeclaration9* pPrevVertexDecl9 = nullptr;
     DWORD prevFvf = 0;
-    DWORD prevFillMode = 0;
-    DWORD prevTextureFactor = 0;
+    MtaD3D9BracketState savedBracketState;
+    CaptureMtaD3D9BracketState( m_pDevice9, savedBracketState );
     // Track each failed read by name; the hand-back skips any slot whose read failed.
+    noteSequenceRead( savedBracketState.firstReadFailure,
+                      savedBracketState.firstReadFailureName != nullptr ? savedBracketState.firstReadFailureName
+                                                                       : "render/stage/sampler state" );
     const bool bPrevViewport = noteSequenceRead( m_pDevice9->GetViewport( &prevViewport ), "viewport" );
     const bool bPrevVertexShader = noteSequenceRead( m_pDevice9->GetVertexShader( &pPrevVertexShader9 ), "vertex shader" );
     const bool bPrevPixelShader = noteSequenceRead( m_pDevice9->GetPixelShader( &pPrevPixelShader9 ), "pixel shader" );
     const bool bPrevTexture = noteSequenceRead( m_pDevice9->GetTexture( 0, &pPrevTexture9 ), "stage 0 texture" );
     const bool bPrevFvf = noteSequenceRead( m_pDevice9->GetFVF( &prevFvf ), "FVF" );
-    const bool bPrevFillMode = noteSequenceRead( m_pDevice9->GetRenderState( D3DRS_FILLMODE, &prevFillMode ), "fill mode" );
-    const bool bPrevTextureFactor =
-        noteSequenceRead( m_pDevice9->GetRenderState( D3DRS_TEXTUREFACTOR, &prevTextureFactor ), "texture factor" );
+    const bool bPrevVertexDecl = noteSequenceRead( m_pDevice9->GetVertexDeclaration( &pPrevVertexDecl9 ), "vertex declaration" );
     if ( FAILED( hrSequenceReadRefused ) )
     {
         if ( !m_bSequenceStateReadFailedReported )
@@ -299,6 +624,14 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
         if ( FAILED( hr ) && SUCCEEDED( hrSequenceRefused ) )
             hrSequenceRefused = hr;
     };
+    // Required blit/pass-sequence writes are tracked separately so a refusal aborts before drawing or running host passes.
+    HRESULT hrCriticalRefused = S_OK;
+    auto recordCritical = [&hrCriticalRefused, &recordSequence]( HRESULT hr )
+    {
+        recordSequence( hr );
+        if ( FAILED( hr ) && SUCCEEDED( hrCriticalRefused ) )
+            hrCriticalRefused = hr;
+    };
     auto restoreSequenceState = [&]( HRESULT& hrOut )
     {
         const MtaPerf::ScopedTimer perfCleanState( MtaPerf::TimerMetric::RunPassesCleanState, perfEnabled );
@@ -307,8 +640,9 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
             if ( FAILED( hr ) && SUCCEEDED( hrOut ) )
                 hrOut = hr;
         };
-        // Clean write runs before restored slots; keep the 1st refused HRESULT so a partial hand-back is reported.
-        record( ApplyCleanD3D9RenderState9() );
+        // Restore the exact snapshot plus the non-state slots; keep the 1st refused HRESULT for reporting.
+        const HRESULT hrBracketRestore = RestoreMtaD3D9BracketState( m_pDevice9, savedBracketState );
+        record( hrBracketRestore );
         record( RestoreMainD3D9Transforms() );
         if ( bPrevViewport )
             record( m_pDevice9->SetViewport( &prevViewport ) );
@@ -316,32 +650,36 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
             record( m_pDevice9->SetVertexShader( pPrevVertexShader9 ) );
         if ( bPrevPixelShader )
             record( m_pDevice9->SetPixelShader( pPrevPixelShader9 ) );
-        if ( bPrevFvf )
+        if ( bPrevVertexDecl )
+            record( m_pDevice9->SetVertexDeclaration( pPrevVertexDecl9 ) );
+        else if ( bPrevFvf )
             record( m_pDevice9->SetFVF( prevFvf ) );
         if ( bPrevTexture )
             record( m_pDevice9->SetTexture( 0, pPrevTexture9 ) );
-        if ( bPrevFillMode )
-            record( m_pDevice9->SetRenderState( D3DRS_FILLMODE, prevFillMode ) );
-        if ( bPrevTextureFactor )
-            record( m_pDevice9->SetRenderState( D3DRS_TEXTUREFACTOR, prevTextureFactor ) );
+        if ( FAILED( savedBracketState.firstReadFailure ) || FAILED( hrBracketRestore ) )
+        {
+            if ( g_pStateMgr != nullptr )
+                g_pStateMgr->InvalidateStateCache();
+        }
         ReleaseInterface( pPrevVertexShader9 );
         ReleaseInterface( pPrevPixelShader9 );
         ReleaseInterface( pPrevTexture9 );
+        ReleaseInterface( pPrevVertexDecl9 );
     };
 
     // Populate D3D9 backbuffer with the tonemapped sRGB DX11 scene.
     const HRESULT hrBindRT = m_pDevice9->SetRenderTarget( 0, pBackBuffer9 );
     recordSequence( hrBindRT );
-    recordSequence( m_pDevice9->SetDepthStencilSurface( nullptr ) );
+    recordCritical( m_pDevice9->SetDepthStencilSurface( nullptr ) );
     D3DVIEWPORT9 fullVp{};
     fullVp.Width = m_uiSourceWidth;
     fullVp.Height = m_uiSourceHeight;
     fullVp.MinZ = 0.0f;
     fullVp.MaxZ = 1.0f;
-    recordSequence( m_pDevice9->SetViewport( &fullVp ) );
+    recordCritical( m_pDevice9->SetViewport( &fullVp ) );
 
     HRESULT hrBeginScene = S_OK;
-    if ( SUCCEEDED( hrBindRT ) )
+    if ( SUCCEEDED( hrBindRT ) && SUCCEEDED( hrCriticalRefused ) )
     {
         hrBeginScene = m_pDevice9->BeginScene();
         if ( SUCCEEDED( hrBeginScene ) )
@@ -358,7 +696,7 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
             m_bSequenceBracketFailedReported = MtaDebugError( line );
         }
     }
-    if ( FAILED( hrBindRT ) || FAILED( hrBeginScene ) )
+    if ( FAILED( hrBindRT ) || FAILED( hrCriticalRefused ) || FAILED( hrBeginScene ) )
     {
         restoreSequenceState( hrSequenceRefused );
         if ( bPrevRT9 )
@@ -370,6 +708,19 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
         {
             recordSequence( m_pDevice9->SetDepthStencilSurface( pPrevDSV9 ) );
         }
+        if ( FAILED( hrCriticalRefused ) && !m_bSequenceCriticalStateReported )
+        {
+            char line[224];
+            snprintf( line, sizeof( line ),
+                      "MTA bridge: a required in-game pass sequence state write was refused (0x%08lX), so the scene "
+                      "blit and host passes did not run",
+                      static_cast<unsigned long>( hrCriticalRefused ) );
+            m_bSequenceCriticalStateReported = MtaDebugError( line );
+        }
+        else if ( SUCCEEDED( hrCriticalRefused ) )
+        {
+            m_bSequenceCriticalStateReported = false;
+        }
         reportSequenceWriteFailure( hrSequenceRefused );
         ReleaseInterface( pActiveDSV9 );
         ReleaseInterface( pBackBuffer9 );
@@ -380,30 +731,40 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
 
     // Wrap scene blit, depth upload, and PreFX/PostCF/PreHUD in one BeginScene/EndScene frame
     // so early EndScene does not trigger SaveReadableDepthBuffer or DoPreFramePulse between passes.
-    recordSequence( m_pDevice9->SetVertexShader( nullptr ) );
-    recordSequence( m_pDevice9->SetPixelShader( nullptr ) );
-    recordSequence( m_pDevice9->SetFVF( SCREEN_VERTEX_FVF ) );
-    recordSequence( m_pDevice9->SetRenderState( D3DRS_FILLMODE, D3DFILL_SOLID ) );
-    recordSequence( m_pDevice9->SetRenderState( D3DRS_LIGHTING, FALSE ) );
-    recordSequence( m_pDevice9->SetRenderState( D3DRS_ZENABLE, FALSE ) );
-    recordSequence( m_pDevice9->SetRenderState( D3DRS_CULLMODE, D3DCULL_NONE ) );
-    recordSequence( m_pDevice9->SetRenderState( D3DRS_ALPHABLENDENABLE, FALSE ) );
-    recordSequence( m_pDevice9->SetRenderState( D3DRS_ALPHATESTENABLE, FALSE ) );
-    recordSequence( m_pDevice9->SetRenderState( D3DRS_SCISSORTESTENABLE, FALSE ) );
-    recordSequence( m_pDevice9->SetRenderState( D3DRS_STENCILENABLE, FALSE ) );
-    recordSequence( m_pDevice9->SetRenderState( D3DRS_FOGENABLE, FALSE ) );
-    recordSequence( m_pDevice9->SetRenderState( D3DRS_COLORWRITEENABLE,
+    recordCritical( m_pDevice9->SetVertexShader( nullptr ) );
+    recordCritical( m_pDevice9->SetPixelShader( nullptr ) );
+    recordCritical( m_pDevice9->SetFVF( SCREEN_VERTEX_FVF ) );
+    recordCritical( m_pDevice9->SetRenderState( D3DRS_FILLMODE, D3DFILL_SOLID ) );
+    recordCritical( m_pDevice9->SetRenderState( D3DRS_LIGHTING, FALSE ) );
+    recordCritical( m_pDevice9->SetRenderState( D3DRS_ZENABLE, FALSE ) );
+    recordCritical( m_pDevice9->SetRenderState( D3DRS_DEPTHBIAS, 0 ) );
+    recordCritical( m_pDevice9->SetRenderState( D3DRS_SLOPESCALEDEPTHBIAS, 0 ) );
+    recordCritical( m_pDevice9->SetRenderState( D3DRS_CLIPPLANEENABLE, 0 ) );
+    recordCritical( m_pDevice9->SetRenderState( D3DRS_CULLMODE, D3DCULL_NONE ) );
+    recordCritical( m_pDevice9->SetRenderState( D3DRS_ALPHABLENDENABLE, FALSE ) );
+    recordCritical( m_pDevice9->SetRenderState( D3DRS_ALPHATESTENABLE, FALSE ) );
+    recordCritical( m_pDevice9->SetRenderState( D3DRS_SCISSORTESTENABLE, FALSE ) );
+    recordCritical( m_pDevice9->SetRenderState( D3DRS_STENCILENABLE, FALSE ) );
+    recordCritical( m_pDevice9->SetRenderState( D3DRS_FOGENABLE, FALSE ) );
+    recordCritical( m_pDevice9->SetRenderState( D3DRS_COLORWRITEENABLE,
                                                 D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN | D3DCOLORWRITEENABLE_BLUE | D3DCOLORWRITEENABLE_ALPHA ) );
-    recordSequence( m_pDevice9->SetRenderState( D3DRS_SRGBWRITEENABLE, FALSE ) );
-    recordSequence( m_pDevice9->SetSamplerState( 0, D3DSAMP_SRGBTEXTURE, FALSE ) );
-    recordSequence( m_pDevice9->SetRenderState( D3DRS_TEXTUREFACTOR, 0xFFFFFFFF ) );
-    recordSequence( m_pDevice9->SetTextureStageState( 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1 ) );
-    recordSequence( m_pDevice9->SetTextureStageState( 0, D3DTSS_COLORARG1, D3DTA_TEXTURE ) );
-    recordSequence( m_pDevice9->SetTextureStageState( 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1 ) );
-    recordSequence( m_pDevice9->SetTextureStageState( 0, D3DTSS_ALPHAARG1, D3DTA_TFACTOR ) );
-    recordSequence( m_pDevice9->SetSamplerState( 0, D3DSAMP_MINFILTER, D3DTEXF_POINT ) );
-    recordSequence( m_pDevice9->SetSamplerState( 0, D3DSAMP_MAGFILTER, D3DTEXF_POINT ) );
-    recordSequence( m_pDevice9->SetTexture( 0, m_pTexture9 ) );
+    recordCritical( m_pDevice9->SetRenderState( D3DRS_SRGBWRITEENABLE, FALSE ) );
+    recordCritical( m_pDevice9->SetSamplerState( 0, D3DSAMP_SRGBTEXTURE, FALSE ) );
+    recordCritical( m_pDevice9->SetRenderState( D3DRS_TEXTUREFACTOR, 0xFFFFFFFF ) );
+    recordCritical( m_pDevice9->SetTextureStageState( 0, D3DTSS_COLOROP, D3DTOP_SELECTARG1 ) );
+    recordCritical( m_pDevice9->SetTextureStageState( 0, D3DTSS_COLORARG1, D3DTA_TEXTURE ) );
+    recordCritical( m_pDevice9->SetTextureStageState( 0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1 ) );
+    recordCritical( m_pDevice9->SetTextureStageState( 0, D3DTSS_ALPHAARG1, D3DTA_TFACTOR ) );
+    recordCritical( m_pDevice9->SetTextureStageState( 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE ) );
+    recordCritical( m_pDevice9->SetTextureStageState( 0, D3DTSS_TEXCOORDINDEX, 0 ) );
+    for ( DWORD s = 1; s < 8; ++s )
+    {
+        recordCritical( m_pDevice9->SetTextureStageState( s, D3DTSS_COLOROP, D3DTOP_DISABLE ) );
+        recordCritical( m_pDevice9->SetTextureStageState( s, D3DTSS_ALPHAOP, D3DTOP_DISABLE ) );
+    }
+    recordCritical( m_pDevice9->SetSamplerState( 0, D3DSAMP_MINFILTER, D3DTEXF_POINT ) );
+    recordCritical( m_pDevice9->SetSamplerState( 0, D3DSAMP_MAGFILTER, D3DTEXF_POINT ) );
+    recordCritical( m_pDevice9->SetTexture( 0, m_pTexture9 ) );
 
     const float w = static_cast<float>( m_uiSourceWidth );
     const float h = static_cast<float>( m_uiSourceHeight );
@@ -413,21 +774,56 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
         { -0.5f, h - 0.5f, 0.0f, 1.0f, 0.0f, 1.0f },
         { w - 0.5f, h - 0.5f, 0.0f, 1.0f, 1.0f, 1.0f },
     };
+    HRESULT hrSwapBind = S_OK;
+    HRESULT hrSwapClear = S_OK;
+    if ( m_bSwapOnSample )
+    {
+        hrSwapBind = ( m_pFrameSwapPS9 != nullptr ) ? m_pDevice9->SetPixelShader( m_pFrameSwapPS9 ) : E_FAIL;
+        recordSequence( hrSwapBind );
+    }
     HRESULT hrBlit = E_FAIL;
     {
         const MtaPerf::ScopedTimer perfSceneBlit( MtaPerf::TimerMetric::RunPassesSceneBlit, perfEnabled );
-        hrBlit = m_pDevice9->DrawPrimitiveUP( D3DPT_TRIANGLESTRIP, 2, quad, sizeof( SScreenVertex ) );
+        if ( SUCCEEDED( hrSwapBind ) && SUCCEEDED( hrCriticalRefused ) )
+            hrBlit = m_pDevice9->DrawPrimitiveUP( D3DPT_TRIANGLESTRIP, 2, quad, sizeof( SScreenVertex ) );
+    }
+    if ( m_bSwapOnSample )
+    {
+        hrSwapClear = m_pDevice9->SetPixelShader( nullptr );
+        recordSequence( hrSwapClear );
     }
     recordSequence( m_pDevice9->SetTexture( 0, nullptr ) );
 
+    const bool sceneBlitOk = SUCCEEDED( hrSwapBind ) && SUCCEEDED( hrBlit ) && SUCCEEDED( hrSwapClear ) &&
+                             SUCCEEDED( hrCriticalRefused );
+    if ( FAILED( hrCriticalRefused ) )
+    {
+        if ( !m_bSequenceCriticalStateReported )
+        {
+            char line[240];
+            snprintf( line, sizeof( line ),
+                      "MTA bridge: the in-game scene blit state was refused (0x%08lX), so depth upload and the host "
+                      "passes were skipped for this frame",
+                      static_cast<unsigned long>( hrCriticalRefused ) );
+            m_bSequenceCriticalStateReported = MtaDebugError( line );
+        }
+    }
+    else
+    {
+        m_bSequenceCriticalStateReported = false;
+    }
+    MtaPerf::ScopedTimer perfCleanup( MtaPerf::TimerMetric::RunPassesCleanup, perfEnabled );
+    if ( sceneBlitOk )
+    {
     // Optional depth upload: non-fatal if skipped so color PreFX and PreHUD passes still run.
     // m_pSavedSceneDepthTex9 is the real depth-upload test; the surface check beside it just states a receiver exists.
     const bool bD3D9DepthWanted = m_pSavedSceneDepthTex9 != nullptr && ( pActiveDSV9 != nullptr || m_pDefaultDSV9 != nullptr );
     const bool bStdZConverted = bD3D9DepthWanted && pDepthBuffer != nullptr && UpdateStdZDepthSRV( pDepthBuffer );
     if ( !bD3D9DepthWanted )
     {
-        // No depth surface wanted; reset the conversion failure flag for the next frame that wants depth.
+        // No depth surface wanted; reset the failure flags for the next frame that wants depth.
         m_bDepthConversionFailedReported = false;
+        m_bDepthUploadFailedReported = false;
         if ( !m_bDepthUploadSkippedReported )
         {
             m_bDepthUploadSkippedReported = MtaDebugRecord(
@@ -441,6 +837,7 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
         // above so the two reasons cannot silence each other, and separate from the upload failure below because the
         // upload never ran.
         m_bDepthUploadSkippedReported = false;
+        m_bDepthUploadFailedReported = false;
         if ( !m_bDepthConversionFailedReported )
         {
             m_bDepthConversionFailedReported = MtaDebugError(
@@ -465,13 +862,14 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
             const bool bTwoTargets = m_pDefaultDSV9 != nullptr && m_pDefaultDSV9 != pActiveDSV9;
             if ( pActiveDSV9 != nullptr )
             {
-                const bool bActiveUploaded = UploadDepthToD3D9Surface( pActiveDSV9 );
+                const bool bActiveUploaded =
+                    UploadDepthToD3D9Surface( pActiveDSV9, bTwoTargets ? m_pDefaultDSV9 : nullptr );
                 depthUploaded = bActiveUploaded || depthUploaded;
                 depthUploadFailed = !bActiveUploaded || depthUploadFailed;
             }
-            if ( bTwoTargets )
+            else if ( m_pDefaultDSV9 != nullptr )
             {
-                const bool bDefaultUploaded = UploadDepthToD3D9Surface( m_pDefaultDSV9 );
+                const bool bDefaultUploaded = UploadDepthToD3D9Surface( m_pDefaultDSV9, nullptr );
                 depthUploaded = bDefaultUploaded || depthUploaded;
                 depthUploadFailed = !bDefaultUploaded || depthUploadFailed;
             }
@@ -573,9 +971,10 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
         IDirect3DSurface9* pCurDsv = nullptr;
         if ( SUCCEEDED( m_pDevice9->GetDepthStencilSurface( &pCurDsv ) ) && pCurDsv != nullptr )
         {
-            pCurDsv->Release();
+            ReleaseInterface( pCurDsv );
             return;
         }
+        ReleaseInterface( pCurDsv );
         // Check here: a pass with no depth surface draws through whatever was bound last, hiding a missed bind.
         bindPassDepthSurface( "at a pass boundary" );
     };
@@ -600,13 +999,16 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
     }
     NoteFlightStage( EFlightStage::InGamePassPreHudReturned );
 
-    // Always restore after passes; the clean write leaves viewport and other slots to this hand-back.
-    MtaPerf::ScopedTimer perfCleanup( MtaPerf::TimerMetric::RunPassesCleanup, perfEnabled );
+    // Return to clean pass defaults before EndScene; the final restoreSequenceState below hands the caller's snapshot
+    // back.
     restoreBetweenPasses( true );
+    }
 
     // Best-effort: the callers' surface goes back before EndScene, so no depth change of ours reaches the readback.
     recordSequence( m_pDevice9->SetRenderTarget( 0, pBackBuffer9 ) );
     recordSequence( m_pDevice9->SetDepthStencilSurface( pActiveDSV9 ) );
+    if ( !sceneBlitOk )
+        recordSequence( m_pDevice9->SetPixelShader( nullptr ) );
     const HRESULT hrEndScene = m_pDevice9->EndScene();
 
     // The restores go back before the copy, so that CPU work overlaps the GPU drain instead of adding to the stall.
@@ -622,20 +1024,64 @@ void CMtaBridge::RunInGameMtaPasses( RwRaster* /*pColorFramebuffer*/, RwRaster* 
     }
     perfCleanup.End();
 
-    const bool readbackOk = ( SUCCEEDED( hrBlit ) && SUCCEEDED( hrEndScene ) ) ? ReadbackD3D9BackBufferToDX11( pBackBuffer9 ) : false;
+    const bool readbackOk = ( sceneBlitOk && SUCCEEDED( hrEndScene ) )
+                                ? ReadbackD3D9BackBufferToDX11( pBackBuffer9, pColorFramebuffer )
+                                : false;
     if ( readbackOk )
     {
         m_bSequenceReadbackFailedReported = false;
     }
     else if ( !m_bSequenceReadbackFailedReported )
     {
-        char line[224];
-        if ( FAILED( hrBlit ) || FAILED( hrEndScene ) )
+        char line[320];
+        if ( FAILED( hrSwapBind ) )
         {
             snprintf( line, sizeof( line ),
-                      "MTA bridge: the in-game pass frame did not finish cleanly (blit 0x%08lX, EndScene 0x%08lX), so the "
-                      "frame readback was skipped and the presented frame keeps the pre-pass image",
-                      static_cast<unsigned long>( hrBlit ), static_cast<unsigned long>( hrEndScene ) );
+                      "MTA bridge: binding the frame swap shader did not succeed (0x%08lX), so the scene blit did not "
+                      "run and the frame readback was skipped (swap-shader clear 0x%08lX, EndScene 0x%08lX), so the "
+                      "presented frame keeps the pre-pass image",
+                      static_cast<unsigned long>( hrSwapBind ), static_cast<unsigned long>( hrSwapClear ),
+                      static_cast<unsigned long>( hrEndScene ) );
+        }
+        else if ( FAILED( hrCriticalRefused ) )
+        {
+            if ( m_bSwapOnSample )
+            {
+                snprintf( line, sizeof( line ),
+                          "MTA bridge: the in-game scene blit did not run because the scene state was refused "
+                          "(0x%08lX); clearing the frame swap shader returned 0x%08lX and EndScene returned 0x%08lX, "
+                          "so the frame readback was skipped and the presented frame keeps the pre-pass image",
+                          static_cast<unsigned long>( hrCriticalRefused ),
+                          static_cast<unsigned long>( hrSwapClear ), static_cast<unsigned long>( hrEndScene ) );
+            }
+            else
+            {
+                snprintf( line, sizeof( line ),
+                          "MTA bridge: the in-game scene blit did not run because the scene state was refused "
+                          "(0x%08lX) and EndScene returned 0x%08lX, so the frame readback was skipped and the "
+                          "presented frame keeps the pre-pass image",
+                          static_cast<unsigned long>( hrCriticalRefused ),
+                          static_cast<unsigned long>( hrEndScene ) );
+            }
+        }
+        else if ( FAILED( hrBlit ) || FAILED( hrSwapClear ) || FAILED( hrEndScene ) )
+        {
+            if ( m_bSwapOnSample )
+            {
+                snprintf( line, sizeof( line ),
+                          "MTA bridge: the in-game pass frame did not finish cleanly (blit 0x%08lX, swap-shader clear "
+                          "0x%08lX, EndScene 0x%08lX), so the frame readback was skipped and the presented frame keeps "
+                          "the pre-pass image",
+                          static_cast<unsigned long>( hrBlit ), static_cast<unsigned long>( hrSwapClear ),
+                          static_cast<unsigned long>( hrEndScene ) );
+            }
+            else
+            {
+                snprintf( line, sizeof( line ),
+                          "MTA bridge: the in-game pass frame did not finish cleanly (blit 0x%08lX, EndScene 0x%08lX), so "
+                          "the frame readback was skipped and the presented frame keeps the pre-pass image",
+                          static_cast<unsigned long>( hrBlit ), static_cast<unsigned long>( hrEndScene ) );
+            }
         }
         else
         {

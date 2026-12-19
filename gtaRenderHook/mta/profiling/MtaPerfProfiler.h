@@ -40,6 +40,8 @@ namespace MtaPerf
         void NoteFullSnapshot() noexcept;
         void NoteRefreshSnapshot() noexcept;
         void NoteReadabilitySite( ReadabilitySite site ) noexcept;
+        void NoteFrameInterval() noexcept;
+        void ResetFrameInterval() noexcept;
 
         bool RecordFrame() noexcept;
         ProfileSnapshot Snapshot() const noexcept;
@@ -50,6 +52,7 @@ namespace MtaPerf
 
         RouteMetrics route_{};
         IntervalMetrics interval_{};
+        std::optional<HighResolutionClock::TimePoint> lastFrameStart_{};
     };
 
     inline void Increment( CounterMetric counter ) noexcept
@@ -143,5 +146,17 @@ namespace MtaPerf
             Profiler::Instance().Increment( CounterMetric::ReadabilityChecks );
             Profiler::Instance().NoteReadabilitySite( site );
         }
+    }
+
+    inline void NoteFrameInterval() noexcept
+    {
+        if ( IsEnabled() )
+            Profiler::Instance().NoteFrameInterval();
+    }
+
+    inline void ResetFrameInterval() noexcept
+    {
+        if ( IsEnabled() )
+            Profiler::Instance().ResetFrameInterval();
     }
 }

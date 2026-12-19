@@ -125,6 +125,22 @@ struct MtaStageIO
     float4 tex[13] : TEXCOORD0;
     float4 col[2]  : COLOR0;
 };
+
+float4 MtaNrm(float4 a)
+{
+    float d = dot(a.xyz, a.xyz);
+    float f = (d == 0.0f) ? asfloat(0x7F7FFFFFu) : rsqrt(d);
+    return float4(a.x * f, a.y * f, a.z * f, a.w * f);
+}
+
+float4 MtaSgn(float4 v)
+{
+    return float4(
+        (v.x < 0.0f) ? -1.0f : ((v.x == 0.0f) ? 0.0f : 1.0f),
+        (v.y < 0.0f) ? -1.0f : ((v.y == 0.0f) ? 0.0f : 1.0f),
+        (v.z < 0.0f) ? -1.0f : ((v.z == 0.0f) ? 0.0f : 1.0f),
+        (v.w < 0.0f) ? -1.0f : ((v.w == 0.0f) ? 0.0f : 1.0f));
+}
 )";
 
 inline std::string BuildVSInputStructHLSL( int vertexFormat )
@@ -191,13 +207,13 @@ cbuffer MtaVSConstants : register(b13)
 const char* const kMtaPSConstantsHLSL = R"(
 cbuffer MtaPSConstants : register(b13)
 {
+    uint4    alphaMeta;
+    float4   tfactor;
+    uint4    ffStage0;
+    uint4    ffStage1;
     float4   pc[224];
     int4     pi[16];
     uint4    pbMask;
-    float4   tfactor;
-    uint4    alphaMeta;
-    uint4    ffStage0;
-    uint4    ffStage1;
 };
 
 void MtaApplyAlphaTest(float a)

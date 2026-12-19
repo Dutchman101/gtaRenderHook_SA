@@ -59,6 +59,9 @@ constexpr size_t kRwSlotSetClientEntity   = 31;
 constexpr size_t kEffectSlotBeginPass = 64;
 constexpr size_t kEffectSlotEndPass   = 66;
 
+// Defined by the bridge runtime; the capture path validates callable table entries with the same live page check.
+bool IsMtaExecutableAddress( uintptr_t addr );
+
 // IDirect3DVertexShader9 / IDirect3DPixelShader9 COM vtable slot.
 constexpr size_t kShader9SlotGetFunction = 4;
 
@@ -221,7 +224,8 @@ inline bool IsObjectSpanReadable( const void* pSubject, size_t spanBytes, unsign
     return slot.objectSpan == SValidatedObject::ESpan::Readable;
 }
 
-// Proves the table entries the shader bridge calls. Kept apart from the object span so a caller reading only fields is never refused.
+// Proves the method-table bytes up to uiLastSlot are readable; callable slot validation stays with the caller. Kept apart
+// from the object span so a caller reading only fields is never refused.
 inline const uintptr_t* ReadMethodTable( const void* pSubject, size_t objectSpanBytes, size_t uiLastSlot,
                                          unsigned int frame,
                                          MtaPerf::ReadabilitySite site = MtaPerf::ReadabilitySite::Other )
@@ -282,16 +286,36 @@ struct alignas( 16 ) MtaVSConstantsCB
     float    ffControl[4]; // x: isSkin, y: hasTexTransform, z: texCoordSet, w: reserved
 };
 
+static_assert( offsetof( MtaVSConstantsCB, vc ) == 0 &&
+               offsetof( MtaVSConstantsCB, vi ) == 4096 &&
+               offsetof( MtaVSConstantsCB, vbMask ) == 4352 &&
+               offsetof( MtaVSConstantsCB, worldMat ) == 4368 &&
+               offsetof( MtaVSConstantsCB, ffControl ) == 4640 &&
+               sizeof( MtaVSConstantsCB ) == 4656,
+               "MtaVSConstantsCB layout must match kMtaVSConstantsHLSL" );
+
 struct alignas( 16 ) MtaPSConstantsCB
 {
+    // Fixed-function metadata leads the block so fixed-function shaders and alpha-test-only translated shaders can
+    // bind a short prefix instead of the whole float table; translated pc/pi/pbMask follow in HLSL declaration order.
+    uint32_t alphaMeta[4]; // x: enable, y: cmpFunc, z: asuint(alphaRef), w: reserved, read by no shader here
+    float    tfactor[4];
+    uint32_t ffStage0[4];  // x: colorOp, y: colorArg1, z: colorArg2, w: hasTex0
+    uint32_t ffStage1[4];  // x: alphaOp, y: alphaArg1, z: alphaArg2, w: reserved
     float    pc[224][4];
     int      pi[16][4];
     uint32_t pbMask[4];
-    float    tfactor[4];
-    uint32_t alphaMeta[4]; // x: enable, y: cmpFunc, z: asuint(alphaRef), w: reserved, read by no shader here
-    uint32_t ffStage0[4];  // x: colorOp, y: colorArg1, z: colorArg2, w: hasTex0
-    uint32_t ffStage1[4];  // x: alphaOp, y: alphaArg1, z: alphaArg2, w: reserved
 };
+
+static_assert( offsetof( MtaPSConstantsCB, alphaMeta ) == 0 &&
+               offsetof( MtaPSConstantsCB, tfactor ) == 16 &&
+               offsetof( MtaPSConstantsCB, ffStage0 ) == 32 &&
+               offsetof( MtaPSConstantsCB, ffStage1 ) == 48 &&
+               offsetof( MtaPSConstantsCB, pc ) == 64 &&
+               offsetof( MtaPSConstantsCB, pi ) == 3648 &&
+               offsetof( MtaPSConstantsCB, pbMask ) == 3904 &&
+               sizeof( MtaPSConstantsCB ) == 3920,
+               "MtaPSConstantsCB layout must match kMtaPSConstantsHLSL" );
 
 struct BlendStateKey
 {
@@ -366,8 +390,10 @@ struct SamplerStateKey
     uint8_t addrV = 1;
     uint8_t addrW = 1;
     uint8_t maxAniso = 1;
-    uint8_t pad = 0;
+    uint8_t srgbTexture = 0;
     DWORD   borderColor = 0;
+    DWORD   maxMipLevel = 0;      // D3DSAMP_MAXMIPLEVEL -> D3D11 MinLOD
+    float   mipMapLodBias = 0.0f; // D3DSAMP_MIPMAPLODBIAS
 
     bool operator==( const SamplerStateKey& o ) const
     {
@@ -379,7 +405,7 @@ struct SamplerStateKey
 static_assert( sizeof( BlendStateKey ) == 8, "BlendStateKey must stay free of padding to hash correctly" );
 static_assert( sizeof( DepthStateKey ) == 16, "DepthStateKey must stay free of padding to hash correctly" );
 static_assert( sizeof( RasterStateKey ) == 12, "RasterStateKey must stay free of padding to hash correctly" );
-static_assert( sizeof( SamplerStateKey ) == 12, "SamplerStateKey must stay free of padding to hash correctly" );
+static_assert( sizeof( SamplerStateKey ) == 20, "SamplerStateKey must stay free of padding to hash correctly" );
 
 struct PodHasher
 {
@@ -432,19 +458,26 @@ struct CachedVSEntry
     ID3D11VertexShader* vs = nullptr;
     ID3D11InputLayout*  il = nullptr;
     bool                transient = false;
-    // One bit per texture sampler stage the translated shader declares or uses; fixed-function paths keep bit 0.
-    unsigned            samplerMask = 1u;
+    // Translation failures are retried on a bounded schedule rather than permanently suppressing the shader.
+    bool                translationFailure = false;
+    unsigned long long  retryFrame = 0;
+    // One bit per vertex texture sampler stage (0-3) the translated shader uses; fixed-function paths use none.
+    unsigned            samplerMask = 0u;
+    MtaShaderConstantUsage constantUsage;
 };
 
 struct CachedPSEntry
 {
     ID3D11PixelShader* ps = nullptr;
     bool               transient = false;
+    bool               translationFailure = false;
+    unsigned long long retryFrame = 0;
     // One bit per SV_Target slot the shader declares; the default names the single-target case until the compiled
     // shader is asked.
     unsigned           writesColorMask = 1u;
-    // One bit per texture sampler stage the translated shader declares or uses; fixed-function paths keep bit 0.
+    // One bit per texture sampler stage (0-15) the translated shader uses; fixed-function paths keep bit 0.
     unsigned           samplerMask = 1u;
+    MtaShaderConstantUsage constantUsage;
 };
 
 // Each regime is a pair: how much of the texture 1 hash covers, and how many record slots it occupies. Switching regime re-uploads everything.
@@ -455,7 +488,10 @@ struct MirroredTexEntry
 {
     ID3D11Texture2D*          tex11 = nullptr;
     ID3D11ShaderResourceView* srv11 = nullptr;
+    ID3D11ShaderResourceView* srv11Srgb = nullptr;
     IDirect3DSurface9*        sysSurf9 = nullptr;
+    // Cached level-0 surface of a render-target 2D source, used by StretchRect and GetRenderTargetData without a per-frame level lookup.
+    IDirect3DSurface9*        srcSurf9 = nullptr;
     UINT                      width = 0;
     UINT                      height = 0;
     D3DFORMAT                 fmt9 = D3DFMT_UNKNOWN;
@@ -464,6 +500,7 @@ struct MirroredTexEntry
     DWORD                     usage9 = 0;
     bool                      isCube = false;
     bool                      isDynamic = false;
+    bool                      isManaged = false;
     UINT                      srcMipLevels = 1;
     bool                      mipAuto = false;
     // Levels the mirror holds, also the stride the subresource index needs. Later levels are filled by hand for formats without a chain.
@@ -472,22 +509,30 @@ struct MirroredTexEntry
     bool                      hasAbaToken = false;
     uint64_t                  bandHashes[kManagedBandsRotating]{};
     bool                      hasBandHashes = false;
+    uint64_t                  cubeBandHashes[6][kManagedBandsRotating]{};
+    bool                      hasCubeBandHashes = false;
     // Records that the entry was examined this frame, not that the mirror matched: the rotating regime compares 1 band in 16.
     unsigned int              lastExaminedFrame = 0;
+    // Frame in which the bridge last confirmed abaToken, so a repeated bind does not query the device again in the same frame.
+    unsigned int              tokenCheckedFrame = 0;
     // Frame the entry was last served or created. The LRU floor reads it as an ordinal, since a long frame is not idle.
     unsigned int              lastUsedFrame = 0;
     // Wall-clock stamp of the same event, read by the idle prune: that window is a duration, so frames wont do.
     ULONGLONG                 lastUsedMs = 0;
     // Copy destination shared with Direct3D 11, held only where the device granted a shared mirror for a render target.
     IDirect3DSurface9*        shared9Surf = nullptr;
+    // Validated source metadata, reused on a new frame only when the entry still names the same live object.
+    D3DSURFACE_DESC           desc{};
+    D3DRESOURCETYPE           resType = D3DRTYPE_TEXTURE;
+    bool                      forceOpaque = false;
+    bool                      isCompressed = false;
+    uint8_t                   expandMode = 0;
+    uint32_t                  blockBytes = 4;
+    bool                      metadataValid = false;
+    bool                      formatRejected = false;
+    bool                      srgbViewUnavailable = false;
+    bool                      defaultRefreshUnsupported = false;
 };
 
 // Bone matrices per skinned draw, set by the skin shader's own constant buffer and by every producer that fills it.
 constexpr size_t kSkinBoneCount = 64u;
-
-// Geometry a draw carried in memory instead of in a buffer, captured once because every pass record names the block.
-struct SInlineGeometry
-{
-    std::vector<unsigned char> vertices;
-    std::vector<uint16_t>      indices;
-};

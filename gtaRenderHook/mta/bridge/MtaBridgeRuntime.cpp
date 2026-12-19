@@ -5,6 +5,8 @@
 
 namespace
 {
+    constexpr ULONGLONG kMtaShaderScanRetryMs = 1000ull;
+
     bool GetModuleSpan( HMODULE hMod, uintptr_t& baseOut, size_t& sizeOut )
     {
         if ( hMod == nullptr )
@@ -26,72 +28,22 @@ namespace
         return true;
     }
 
-    struct SExecutableRangeCacheEntry
-    {
-        uintptr_t base = 0;
-        uintptr_t size = 0;
-        bool executable = false;
-    };
-
-    constexpr size_t kExecutableRangeCacheSlots = 8;
-    SExecutableRangeCacheEntry g_executableRangeCache[kExecutableRangeCacheSlots];
-    size_t g_executableRangeCacheNext = 0;
-
-    // Cached range checks are cleared whenever the module generation resets.
-    void ClearExecutableRangeCache()
-    {
-        for ( auto& entry : g_executableRangeCache )
-            entry = SExecutableRangeCacheEntry{};
-        g_executableRangeCacheNext = 0;
-    }
-
-    bool LookupExecutableRangeCache( uintptr_t addr, bool& executableOut )
-    {
-        for ( const auto& entry : g_executableRangeCache )
-        {
-            if ( entry.size != 0 && addr >= entry.base && addr - entry.base < entry.size )
-            {
-                executableOut = entry.executable;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void StoreExecutableRangeCache( uintptr_t base, uintptr_t size, bool executable )
-    {
-        if ( base == 0 || size == 0 || base + size < base )
-            return;
-        SExecutableRangeCacheEntry& entry = g_executableRangeCache[g_executableRangeCacheNext];
-        entry.base = base;
-        entry.size = size;
-        entry.executable = executable;
-        g_executableRangeCacheNext = ( g_executableRangeCacheNext + 1 ) % kExecutableRangeCacheSlots;
-    }
-
     // A slot that is about to be called must land on a committed page whose protection permits execution. Span
     // membership only says the address lies somewhere inside the module, which is equally true of the data that sits
-    // between its code sections, and a __thiscall into such a page faults rather than being refused.
+    // between its code sections, and a __thiscall into such a page faults rather than being refused. The query is
+    // always live: a cached region verdict can go stale when page protection changes or regions split.
     bool IsExecutableAddress( uintptr_t addr )
     {
         if ( addr == 0 )
             return false;
-        bool cachedExecutable = false;
-        if ( LookupExecutableRangeCache( addr, cachedExecutable ) )
-            return cachedExecutable;
-
         MEMORY_BASIC_INFORMATION mbi{};
         if ( VirtualQuery( reinterpret_cast<LPCVOID>( addr ), &mbi, sizeof( mbi ) ) != sizeof( mbi ) )
             return false;
         const DWORD protection = mbi.Protect & 0xFF;
-        const bool executable =
-            mbi.State == MEM_COMMIT &&
-            ( mbi.Protect & ( PAGE_GUARD | PAGE_NOACCESS ) ) == 0 &&
-            ( protection == PAGE_EXECUTE || protection == PAGE_EXECUTE_READ || protection == PAGE_EXECUTE_READWRITE ||
-              protection == PAGE_EXECUTE_WRITECOPY );
-        StoreExecutableRangeCache(
-            reinterpret_cast<uintptr_t>( mbi.BaseAddress ), static_cast<uintptr_t>( mbi.RegionSize ), executable );
-        return executable;
+        return mbi.State == MEM_COMMIT &&
+               ( mbi.Protect & ( PAGE_GUARD | PAGE_NOACCESS ) ) == 0 &&
+               ( protection == PAGE_EXECUTE || protection == PAGE_EXECUTE_READ ||
+                 protection == PAGE_EXECUTE_READWRITE || protection == PAGE_EXECUTE_WRITECOPY );
     }
 
     bool DecodeRelJumpTarget( uintptr_t site, uintptr_t modBase, size_t modSize, uintptr_t& targetOut )
@@ -110,10 +62,15 @@ namespace
         return true;
     }
 
-    bool DecodeRelCallTarget( uintptr_t site, uintptr_t modBase, size_t modSize, uintptr_t& targetOut )
+    bool DecodeRelCallTarget( uintptr_t site, uintptr_t modBase, size_t modSize, uintptr_t& targetOut,
+                              bool* outReadIncomplete = nullptr )
     {
         if ( !IsReadableMemory( site, 5, MtaPerf::ReadabilitySite::ResolveRuntime ) )
+        {
+            if ( outReadIncomplete != nullptr )
+                *outReadIncomplete = true;
             return false;
+        }
         const auto* p = reinterpret_cast<const unsigned char*>( site );
         if ( p[0] != 0xE8 )
             return false;
@@ -125,11 +82,102 @@ namespace
         targetOut = tgt;
         return true;
     }
+
+    bool DecodeEffectWrapperForwardTarget( uintptr_t entry, uintptr_t coreBase, size_t coreSize, uintptr_t& targetOut )
+    {
+        targetOut = 0;
+        if ( !IsReadableMemory( entry, 16, MtaPerf::ReadabilitySite::ResolveRuntime ) )
+            return false;
+        const auto* code = reinterpret_cast<const unsigned char*>( entry );
+        if ( code[0] != 0x55 || code[1] != 0x8B || code[2] != 0xEC )
+            return false;
+        for ( size_t i = 3; i + 8 <= 16; ++i )
+        {
+            if ( code[i] == 0x8B && code[i + 1] == 0x49 && code[i + 2] == 0x3C &&
+                 ( code[i + 3] == 0xE9 || code[i + 3] == 0xE8 ) )
+            {
+                int32_t rel = 0;
+                std::memcpy( &rel, code + i + 4, sizeof( rel ) );
+                const uintptr_t site = entry + i + 8;
+                const uintptr_t target = static_cast<uintptr_t>( static_cast<intptr_t>( site ) +
+                                                                 static_cast<intptr_t>( rel ) );
+                if ( !IsAddressInSpan( target, coreBase, coreSize ) || !IsExecutableAddress( target ) ||
+                     !IsReadableMemory( target, 16, MtaPerf::ReadabilitySite::ResolveRuntime ) )
+                    return false;
+                targetOut = target;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool ValidateEffectForwardThunk( uintptr_t entry, uintptr_t coreBase, size_t coreSize )
+    {
+        if ( !IsAddressInSpan( entry, coreBase, coreSize ) || !IsExecutableAddress( entry ) )
+            return false;
+        uintptr_t forwardTarget = 0;
+        if ( DecodeEffectWrapperForwardTarget( entry, coreBase, coreSize, forwardTarget ) )
+            return true;
+        if ( !IsReadableMemory( entry, 8, MtaPerf::ReadabilitySite::ResolveRuntime ) )
+            return false;
+        const auto* code = reinterpret_cast<const unsigned char*>( entry );
+        if ( code[0] != 0x8B || code[1] != 0x49 || code[2] != 0x3C || code[3] != 0xE9 )
+            return false;
+        int32_t rel = 0;
+        std::memcpy( &rel, code + 4, sizeof( rel ) );
+        const uintptr_t target = static_cast<uintptr_t>( static_cast<intptr_t>( entry + 8u ) +
+                                                         static_cast<intptr_t>( rel ) );
+        return IsAddressInSpan( target, coreBase, coreSize ) && IsExecutableAddress( target ) &&
+               IsReadableMemory( target, 16, MtaPerf::ReadabilitySite::ResolveRuntime );
+    }
 } // namespace
+
+bool IsMtaExecutableAddress( uintptr_t addr )
+{
+    return IsExecutableAddress( addr );
+}
+
+bool ValidateEffectWrapperEntry( uintptr_t entry, uintptr_t coreBase, size_t coreSize )
+{
+    if ( !IsAddressInSpan( entry, coreBase, coreSize ) || !IsExecutableAddress( entry ) ||
+         !IsReadableMemory( entry, 16, MtaPerf::ReadabilitySite::ResolveRuntime ) )
+        return false;
+    uintptr_t forwardTarget = 0;
+    return DecodeEffectWrapperForwardTarget( entry, coreBase, coreSize, forwardTarget );
+}
+
+bool CMtaBridge::CachedModulesCurrent()
+{
+    if ( !m_bModulesCached )
+        return false;
+    auto moduleCurrent = []( const char* pName, const char* pDebugName, HMODULE hCached,
+                             uintptr_t expectedBase, size_t expectedSize ) -> bool
+    {
+        if ( hCached == nullptr )
+            return false;
+        HMODULE hNow = GetModuleHandleA( pName );
+        if ( hNow == nullptr )
+            hNow = GetModuleHandleA( pDebugName );
+        if ( hNow != hCached )
+            return false;
+        if ( expectedBase == 0 || expectedSize == 0 )
+            return false;
+        uintptr_t base = 0;
+        size_t size = 0;
+        if ( !GetModuleSpan( hCached, base, size ) )
+            return false;
+        if ( base != expectedBase || size != expectedSize )
+            return false;
+        return true;
+    };
+    return moduleCurrent( "multiplayer_sa.dll", "multiplayer_sa_d.dll", m_hMultiModule, m_multiBase, m_multiSize ) &&
+           moduleCurrent( "core.dll", "core_d.dll", m_hCoreModule, m_coreBase, m_coreSize ) &&
+           moduleCurrent( "game_sa.dll", "game_sa_d.dll", m_hGameModule, m_gameBase, m_gameSize ) &&
+           moduleCurrent( "client.dll", "client_d.dll", m_hClientModule, m_clientBase, m_clientSize );
+}
 
 void CMtaBridge::ClearResolvedRuntime()
 {
-    ClearExecutableRangeCache();
     m_ppPreRenderSkyHandler = nullptr;
     m_ppPreFxHandler = nullptr;
     m_ppPostColorFilterHandler = nullptr;
@@ -146,6 +194,8 @@ void CMtaBridge::ClearResolvedRuntime()
     m_bModulesCached = false;
     m_coreBase = 0;
     m_coreSize = 0;
+    m_gameBase = 0;
+    m_gameSize = 0;
     m_clientBase = 0;
     m_clientSize = 0;
     m_pResolvedHandlerSlot = nullptr;
@@ -168,7 +218,11 @@ void CMtaBridge::ClearResolvedRuntime()
     // device loss resolved silently, and the caller learned of the miss only through whatever the absent hook did.
     m_bResolveOutcomeReported = false;
     m_bClientModulePendingReported = false;
-    m_bRuntimeHooksChecked = false;
+    m_bShaderHelpersScanned = false;
+    m_shaderHelpersDipFn = 0;
+    m_shaderHelpersRetryTick = 0;
+    m_bRuntimeFullyResolved = false;
+    m_bEffectWrapperShapeReported = false;
 }
 
 // Locates the two calls a shader draw makes into the effect wrapper. Both are entered with the wrapper in ecx, read the
@@ -176,14 +230,19 @@ void CMtaBridge::ClearResolvedRuntime()
 // before them. They are taken in call order, so a build that does not keep the wrapper entry points in one adjacent
 // block still resolves.
 static bool FindEffectWrapCallPair( uintptr_t fnAddr, size_t maxBytes, uintptr_t coreBase, size_t coreSize,
-                                    uintptr_t& outBegin, uintptr_t& outEnd )
+                                    uintptr_t& outBegin, uintptr_t& outEnd, bool& outReadIncomplete )
 {
     outBegin = 0;
     outEnd = 0;
+    outReadIncomplete = false;
 
-    if ( !IsAddressInSpan( fnAddr, coreBase, coreSize ) ||
-         !IsReadableMemory( fnAddr, maxBytes, MtaPerf::ReadabilitySite::ResolveRuntime ) )
+    if ( !IsAddressInSpan( fnAddr, coreBase, coreSize ) || !IsExecutableAddress( fnAddr ) )
         return false;
+    if ( !IsReadableMemory( fnAddr, maxBytes, MtaPerf::ReadabilitySite::ResolveRuntime ) )
+    {
+        outReadIncomplete = true;
+        return false;
+    }
 
     const auto* code = reinterpret_cast<const unsigned char*>( fnAddr );
     for ( size_t i = 0; i + 5 <= maxBytes && outEnd == 0; ++i )
@@ -192,26 +251,22 @@ static bool FindEffectWrapCallPair( uintptr_t fnAddr, size_t maxBytes, uintptr_t
             continue;
 
         uintptr_t target = 0;
-        if ( !DecodeRelCallTarget( fnAddr + i, coreBase, coreSize, target ) || target == outBegin )
+        if ( !DecodeRelCallTarget( fnAddr + i, coreBase, coreSize, target, &outReadIncomplete ) || target == outBegin )
+            continue;
+        if ( !IsExecutableAddress( target ) )
             continue;
         if ( !IsReadableMemory( target, 16, MtaPerf::ReadabilitySite::ResolveRuntime ) )
+        {
+            outReadIncomplete = true;
             continue;
+        }
 
         const auto* callee = reinterpret_cast<const unsigned char*>( target );
         if ( callee[0] != 0x55 || callee[1] != 0x8B || callee[2] != 0xEC )
             continue;
 
-        bool handsOff = false;
-        for ( size_t k = 3; k + 4 <= 16; ++k )
-        {
-            if ( callee[k] == 0x8B && callee[k + 1] == 0x49 && callee[k + 2] == 0x3C &&
-                 ( callee[k + 3] == 0xE9 || callee[k + 3] == 0xE8 ) )
-            {
-                handsOff = true;
-                break;
-            }
-        }
-        if ( !handsOff )
+        uintptr_t forwardTarget = 0;
+        if ( !DecodeEffectWrapperForwardTarget( target, coreBase, coreSize, forwardTarget ) )
             continue;
 
         if ( outBegin == 0 )
@@ -240,6 +295,30 @@ bool CMtaBridge::ResolveMtaRuntime()
     {
         ClearResolvedRuntime();
         return false;
+    }
+
+    // A cached module generation that no longer matches the live handles/spans (a partial DLL reload) invalidates the
+    // resolved state so the slow path below rebuilds hooks and handler slots against the current modules.
+    if ( m_bModulesCached && !CachedModulesCurrent() )
+        ClearResolvedRuntime();
+
+    // Fast path: the resolved pointers and pinned handler slot are reused while the module generation and slot proof
+    // stay current. A cleared handler slot fails the proof and falls through to the slow revalidation path.
+    if ( m_bRuntimeFullyResolved && m_bModulesCached && m_pCore != nullptr && m_pRenderItemMgr != nullptr &&
+         m_pResolvedHandlerSlot != nullptr && m_multiBase != 0 && m_multiSize != 0 &&
+         m_clientBase != 0 && m_clientSize != 0 )
+    {
+        const uintptr_t slotAddr = reinterpret_cast<uintptr_t>( m_pResolvedHandlerSlot );
+        if ( IsAddressInSpan( slotAddr, m_multiBase, m_multiSize ) &&
+             readResolve( slotAddr, sizeof( void* ) ) )
+        {
+            const uintptr_t fnAddr = *reinterpret_cast<const uintptr_t*>( slotAddr );
+            if ( fnAddr != 0 && IsAddressInSpan( fnAddr, m_clientBase, m_clientSize ) &&
+                 readResolve( fnAddr, 24 ) && IsExecutableAddress( fnAddr ) )
+                return true;
+        }
+        m_bRuntimeFullyResolved = false;
+        m_pResolvedHandlerSlot = nullptr;
     }
 
     // The 4 lookups and both spans hold while the modules stay loaded, and the probe above notices when they dont.
@@ -275,10 +354,22 @@ bool CMtaBridge::ResolveMtaRuntime()
         m_coreBase = derivedCoreBase;
         m_coreSize = derivedCoreSize;
     }
+    if ( m_gameBase == 0 || m_gameSize == 0 )
+    {
+        uintptr_t derivedGameBase = 0;
+        size_t derivedGameSize = 0;
+        if ( GetModuleSpan( hGame, derivedGameBase, derivedGameSize ) )
+        {
+            m_gameBase = derivedGameBase;
+            m_gameSize = derivedGameSize;
+        }
+    }
     multiBase = m_multiBase;
     multiSize = m_multiSize;
     coreBase = m_coreBase;
     coreSize = m_coreSize;
+    gameBase = m_gameBase;
+    gameSize = m_gameSize;
 
     // Presence only: hook present means the pre is alpha-override only, absent means it is the only notification.
     {
@@ -404,12 +495,19 @@ bool CMtaBridge::ResolveMtaRuntime()
 
     // Resolve internal core DrawIndexedPrimitive shader helpers from device9 vtable[82].
     // Supports both direct 56 53 E8 -> OnDIP and CProxyDirect3DDevice9 -> E8 midFn -> 56 53 E8 -> DrawIndexedPrimitiveShader.
-    if ( m_pfnApplyShaderParams == nullptr && m_pDevice9 != nullptr && readResolve( reinterpret_cast<uintptr_t>( m_pDevice9 ), sizeof( void* ) ) )
+    if ( m_pfnApplyShaderParams == nullptr && m_pDevice9 != nullptr &&
+         readResolve( reinterpret_cast<uintptr_t>( m_pDevice9 ), sizeof( void* ) ) )
     {
-        auto tryResolveFromShaderFn = [this, coreBase, coreSize, readResolve]( uintptr_t shaderFn ) -> bool
+        bool bScanReadIncomplete = false;
+        auto tryResolveFromShaderFn = [this, coreBase, coreSize, readResolve, &bScanReadIncomplete]( uintptr_t shaderFn ) -> bool
         {
-            if ( !IsAddressInSpan( shaderFn, coreBase, coreSize ) || !readResolve( shaderFn, 0x380 ) )
+            if ( !IsAddressInSpan( shaderFn, coreBase, coreSize ) || !IsExecutableAddress( shaderFn ) )
                 return false;
+            if ( !readResolve( shaderFn, 0x380 ) )
+            {
+                bScanReadIncomplete = true;
+                return false;
+            }
             const auto* dipCode = reinterpret_cast<const unsigned char*>( shaderFn );
             for ( size_t i = 0; i + 22 <= 0x360; ++i )
             {
@@ -418,25 +516,45 @@ bool CMtaBridge::ResolveMtaRuntime()
                      dipCode[i + 14] == 0x8B && dipCode[i + 15] == 0xCB && dipCode[i + 16] == 0xE8 )
                 {
                     uintptr_t applyParams = 0, applyCommon = 0, applyMapped = 0;
-                    if ( DecodeRelCallTarget( shaderFn + i + 2, coreBase, coreSize, applyParams ) &&
-                         DecodeRelCallTarget( shaderFn + i + 9, coreBase, coreSize, applyCommon ) &&
-                         DecodeRelCallTarget( shaderFn + i + 16, coreBase, coreSize, applyMapped ) )
+                    if ( DecodeRelCallTarget( shaderFn + i + 2, coreBase, coreSize, applyParams, &bScanReadIncomplete ) &&
+                         DecodeRelCallTarget( shaderFn + i + 9, coreBase, coreSize, applyCommon, &bScanReadIncomplete ) &&
+                         DecodeRelCallTarget( shaderFn + i + 16, coreBase, coreSize, applyMapped, &bScanReadIncomplete ) &&
+                         IsExecutableAddress( applyParams ) && IsExecutableAddress( applyCommon ) &&
+                         IsExecutableAddress( applyMapped ) )
                     {
-                        if ( IsAddressInSpan( applyCommon, coreBase, coreSize ) && readResolve( applyCommon, 0x48 ) )
+                        if ( !ValidateEffectForwardThunk( applyCommon, coreBase, coreSize ) ||
+                             !ValidateEffectForwardThunk( applyMapped, coreBase, coreSize ) )
                         {
-                            const auto* ew = reinterpret_cast<const unsigned char*>( applyCommon );
-                            if ( ew[0] == 0x8B && ew[1] == 0x49 && ew[2] == 0x3C && ew[3] == 0xE9 &&
-                                 applyMapped == applyCommon + 0x10 &&
-                                 ew[0x10] == 0x8B && ew[0x11] == 0x49 && ew[0x12] == 0x3C && ew[0x13] == 0xE9 &&
-                                 ew[0x20] == 0x55 && ew[0x21] == 0x8B && ew[0x22] == 0xEC && ew[0x23] == 0x8B && ew[0x24] == 0x49 && ew[0x25] == 0x3C &&
-                                 ew[0x30] == 0x55 && ew[0x31] == 0x8B && ew[0x32] == 0xEC && ew[0x33] == 0x8B && ew[0x34] == 0x49 && ew[0x35] == 0x3C )
+                            if ( !m_bEffectWrapperShapeReported )
                             {
-                                m_pfnApplyShaderParams = reinterpret_cast<void*>( applyParams );
-                                m_pfnApplyCommonHandles = reinterpret_cast<void*>( applyCommon );
-                                m_pfnApplyMappedHandles = reinterpret_cast<void*>( applyMapped );
-                                m_pfnEffectBegin = reinterpret_cast<void*>( applyCommon + 0x20 );
-                                m_pfnEffectEnd = reinterpret_cast<void*>( applyCommon + 0x30 );
-                                return true;
+                                m_bEffectWrapperShapeReported = MtaDebugError(
+                                    "MTA bridge: the resolved effect wrapper parameter thunks did not expose an accepted in-core, "
+                                    "readable, executable forwarding target, so this effect wrapper candidate is refused" );
+                            }
+                            return false;
+                        }
+                        if ( IsAddressInSpan( applyCommon, coreBase, coreSize ) )
+                        {
+                            if ( !readResolve( applyCommon, 0x48 ) )
+                                bScanReadIncomplete = true;
+                            else
+                            {
+                                const auto* ew = reinterpret_cast<const unsigned char*>( applyCommon );
+                                if ( ew[0] == 0x8B && ew[1] == 0x49 && ew[2] == 0x3C && ew[3] == 0xE9 &&
+                                     applyMapped == applyCommon + 0x10 &&
+                                     ew[0x10] == 0x8B && ew[0x11] == 0x49 && ew[0x12] == 0x3C && ew[0x13] == 0xE9 &&
+                                     ew[0x20] == 0x55 && ew[0x21] == 0x8B && ew[0x22] == 0xEC && ew[0x23] == 0x8B && ew[0x24] == 0x49 && ew[0x25] == 0x3C &&
+                                     ew[0x30] == 0x55 && ew[0x31] == 0x8B && ew[0x32] == 0xEC && ew[0x33] == 0x8B && ew[0x34] == 0x49 && ew[0x35] == 0x3C &&
+                                     ValidateEffectWrapperEntry( applyCommon + 0x20, coreBase, coreSize ) &&
+                                     ValidateEffectWrapperEntry( applyCommon + 0x30, coreBase, coreSize ) )
+                                {
+                                    m_pfnApplyShaderParams = reinterpret_cast<void*>( applyParams );
+                                    m_pfnApplyCommonHandles = reinterpret_cast<void*>( applyCommon );
+                                    m_pfnApplyMappedHandles = reinterpret_cast<void*>( applyMapped );
+                                    m_pfnEffectBegin = reinterpret_cast<void*>( applyCommon + 0x20 );
+                                    m_pfnEffectEnd = reinterpret_cast<void*>( applyCommon + 0x30 );
+                                    return true;
+                                }
                             }
                         }
 
@@ -444,8 +562,23 @@ bool CMtaBridge::ResolveMtaRuntime()
                         // debug build does not arrange. The wrapper's two calls are located from their own call sites
                         // instead, so the draw can still be bridged when the block layout cannot be confirmed.
                         uintptr_t wrapBegin = 0, wrapEnd = 0;
-                        if ( FindEffectWrapCallPair( shaderFn, 0x360, coreBase, coreSize, wrapBegin, wrapEnd ) )
+                        bool bWrapReadIncomplete = false;
+                        const bool bWrapFound = FindEffectWrapCallPair( shaderFn, 0x360, coreBase, coreSize, wrapBegin, wrapEnd, bWrapReadIncomplete );
+                        if ( bWrapReadIncomplete )
+                            bScanReadIncomplete = true;
+                        if ( bWrapFound )
                         {
+                            if ( !ValidateEffectWrapperEntry( wrapBegin, coreBase, coreSize ) ||
+                                 !ValidateEffectWrapperEntry( wrapEnd, coreBase, coreSize ) )
+                            {
+                                if ( !m_bEffectWrapperShapeReported )
+                                {
+                                    m_bEffectWrapperShapeReported = MtaDebugError(
+                                        "MTA bridge: the resolved effect wrapper entry points did not expose an in-core, "
+                                        "readable, executable forwarding target, so this effect wrapper candidate is refused" );
+                                }
+                                return false;
+                            }
                             m_pfnApplyShaderParams = reinterpret_cast<void*>( applyParams );
                             m_pfnApplyCommonHandles = reinterpret_cast<void*>( applyCommon );
                             m_pfnApplyMappedHandles = reinterpret_cast<void*>( applyMapped );
@@ -460,17 +593,22 @@ bool CMtaBridge::ResolveMtaRuntime()
             return false;
         };
 
-        auto scanFunctionForShaderDraw = [coreBase, coreSize, &tryResolveFromShaderFn, readResolve]( uintptr_t fnAddr, size_t maxBytes ) -> bool
+        auto scanFunctionForShaderDraw = [coreBase, coreSize, &tryResolveFromShaderFn, readResolve, &bScanReadIncomplete]( uintptr_t fnAddr, size_t maxBytes ) -> bool
         {
-            if ( !IsAddressInSpan( fnAddr, coreBase, coreSize ) || !readResolve( fnAddr, maxBytes ) )
+            if ( !IsAddressInSpan( fnAddr, coreBase, coreSize ) || !IsExecutableAddress( fnAddr ) )
                 return false;
+            if ( !readResolve( fnAddr, maxBytes ) )
+            {
+                bScanReadIncomplete = true;
+                return false;
+            }
             const auto* code = reinterpret_cast<const unsigned char*>( fnAddr );
             for ( size_t i = 0; i + 10 <= maxBytes; ++i )
             {
                 if ( code[i] == 0x56 && code[i + 1] == 0x53 && code[i + 2] == 0xE8 )
                 {
                     uintptr_t candidate = 0;
-                    if ( DecodeRelCallTarget( fnAddr + i + 2, coreBase, coreSize, candidate ) &&
+                    if ( DecodeRelCallTarget( fnAddr + i + 2, coreBase, coreSize, candidate, &bScanReadIncomplete ) &&
                          tryResolveFromShaderFn( candidate ) )
                     {
                         return true;
@@ -484,23 +622,65 @@ bool CMtaBridge::ResolveMtaRuntime()
         if ( readResolve( reinterpret_cast<uintptr_t>( devVtbl ), 85 * sizeof( void* ) ) )
         {
             const uintptr_t dipFn = devVtbl[82];
-            if ( IsAddressInSpan( dipFn, coreBase, coreSize ) && readResolve( dipFn, 0x100 ) )
+            const ULONGLONG now = GetTickCount64();
+            const bool neverTested = ( m_shaderHelpersDipFn == 0 && m_shaderHelpersRetryTick == 0 );
+            const bool dipChanged = m_shaderHelpersDipFn != dipFn;
+            const bool retryDue = ( m_shaderHelpersRetryTick == 0 ) || now >= m_shaderHelpersRetryTick;
+            if ( !m_bShaderHelpersScanned && ( neverTested || dipChanged || retryDue ) )
             {
-                if ( !scanFunctionForShaderDraw( dipFn, 0x100 ) )
+                m_shaderHelpersDipFn = dipFn;
+                if ( coreBase == 0 || coreSize == 0 )
                 {
-                    const auto* code = reinterpret_cast<const unsigned char*>( dipFn );
-                    for ( size_t i = 0; i + 5 <= 0x100; ++i )
+                    m_bShaderHelpersScanned = false;
+                    m_shaderHelpersRetryTick = now + kMtaShaderScanRetryMs;
+                }
+                else if ( !IsAddressInSpan( dipFn, coreBase, coreSize ) )
+                {
+                    // The scan only inspects functions inside core, so an outside-core slot leaves no candidate.
+                    // Retry when the vtable slot changes or after the bounded interval rather than latching.
+                    m_bShaderHelpersScanned = false;
+                    m_shaderHelpersRetryTick = now + kMtaShaderScanRetryMs;
+                }
+                else if ( IsExecutableAddress( dipFn ) && readResolve( dipFn, 0x100 ) )
+                {
+                    if ( !scanFunctionForShaderDraw( dipFn, 0x100 ) )
                     {
-                        if ( code[i] == 0xE8 )
+                        const auto* code = reinterpret_cast<const unsigned char*>( dipFn );
+                        for ( size_t i = 0; i + 5 <= 0x100; ++i )
                         {
-                            uintptr_t midFn = 0;
-                            if ( DecodeRelCallTarget( dipFn + i, coreBase, coreSize, midFn ) &&
-                                 scanFunctionForShaderDraw( midFn, 0x240 ) )
+                            if ( code[i] == 0xE8 )
                             {
-                                break;
+                                uintptr_t midFn = 0;
+                                if ( DecodeRelCallTarget( dipFn + i, coreBase, coreSize, midFn, &bScanReadIncomplete ) &&
+                                     scanFunctionForShaderDraw( midFn, 0x240 ) )
+                                {
+                                    break;
+                                }
                             }
                         }
                     }
+                    if ( m_pfnApplyShaderParams != nullptr )
+                    {
+                        m_bShaderHelpersScanned = true;
+                        m_shaderHelpersRetryTick = 0;
+                    }
+                    else if ( !bScanReadIncomplete )
+                    {
+                        // A complete negative scan is retried after a bounded interval or when the slot changes.
+                        m_bShaderHelpersScanned = false;
+                        m_shaderHelpersRetryTick = now + kMtaShaderScanRetryMs;
+                    }
+                    else
+                    {
+                        // A truncated read is retried on the next resolve without waiting for the interval.
+                        m_bShaderHelpersScanned = false;
+                        m_shaderHelpersRetryTick = 0;
+                    }
+                }
+                else
+                {
+                    m_bShaderHelpersScanned = false;
+                    m_shaderHelpersRetryTick = now + kMtaShaderScanRetryMs;
                 }
             }
         }
@@ -518,10 +698,9 @@ bool CMtaBridge::ResolveMtaRuntime()
             m_pGraphics = nullptr;
             m_pRenderItemMgr = nullptr;
             m_pRenderWare = nullptr;
-            m_bRuntimeHooksChecked = true;
-            // Drop only the module and range caches so the next resolve retries; ClearResolvedRuntime would re-arm the outcome record.
+            m_bRuntimeFullyResolved = false;
+            // Drop only the module cache so the next resolve retries; ClearResolvedRuntime would re-arm the outcome record.
             m_bModulesCached = false;
-            ClearExecutableRangeCache();
             if ( !m_bClientModulePendingReported )
             {
                 m_bClientModulePendingReported = MtaDebugRecord( "MTA bridge: client.dll was found but its address range could not be read yet, so "
@@ -540,7 +719,7 @@ bool CMtaBridge::ResolveMtaRuntime()
         if ( ppHandler == nullptr || !readResolve( reinterpret_cast<uintptr_t>( ppHandler ), sizeof( void* ) ) )
             return 0;
         const uintptr_t fn = reinterpret_cast<uintptr_t>( *ppHandler );
-        if ( !IsAddressInSpan( fn, clientBase, clientSize ) || !readResolve( fn, 24 ) )
+        if ( !IsAddressInSpan( fn, clientBase, clientSize ) || !readResolve( fn, 24 ) || !IsExecutableAddress( fn ) )
             return 0;
         return fn;
     };
@@ -572,7 +751,7 @@ bool CMtaBridge::ResolveMtaRuntime()
         m_pGraphics = nullptr;
         m_pRenderItemMgr = nullptr;
         m_pRenderWare = nullptr;
-        m_bRuntimeHooksChecked = true;
+        m_bRuntimeFullyResolved = false;
         if ( !m_bResolveOutcomeReported )
         {
             m_bResolveOutcomeReported = MtaDebugError( "MTA bridge: client.dll is loaded but no PreHud, PostColorFilter or PreFx handler could be read, so MTA effect passes stay unbridged" );
@@ -623,7 +802,7 @@ bool CMtaBridge::ResolveMtaRuntime()
                                     pRim = reinterpret_cast<TGetPtrFn>( gfxVtbl[39] )( pGraphics );
                                 }
                             }
-                            if ( pGame != nullptr && GetModuleSpan( hGame, gameBase, gameSize ) &&
+                            if ( pGame != nullptr && gameBase != 0 && gameSize != 0 &&
                                  readResolve( reinterpret_cast<uintptr_t>( pGame ), sizeof( void* ) ) )
                             {
                                 const uintptr_t* gameVtbl = *reinterpret_cast<const uintptr_t* const*>( pGame );
@@ -654,9 +833,8 @@ bool CMtaBridge::ResolveMtaRuntime()
         }
     }
 
-    m_bRuntimeHooksChecked = true;
-
     const bool bResolved = m_pCore != nullptr && m_pRenderItemMgr != nullptr;
+    m_bRuntimeFullyResolved = bResolved && m_pfnApplyShaderParams != nullptr && m_pResolvedHandlerSlot != nullptr;
     // Reported once, and each message is written from its own test rather than from the verdict, because the shader
     // helpers are a separate resolution and the two can disagree. Naming the pointer that failed is what makes the cause
     // read rather than guessed at, and a clause in the success record would hide the case where they do.
@@ -680,6 +858,7 @@ void CMtaBridge::InvokePreDrawWorld()
 {
     m_bSceneRanThisFrame = false;
     m_bDepthConvertedThisFrame = false;
+    m_bFrameTextureUploaded = false;
     if ( !m_bActive || m_pDevice9 == nullptr )
         return;
     const MtaCaptureStateGuard captureStateGuard( MtaPerf::InvalidationSite::GuardPreDrawWorld );
@@ -688,7 +867,13 @@ void CMtaBridge::InvokePreDrawWorld()
 
     // Capture the base D3D9 depth-stencil surface before PreDrawWorld may swap to INTZ/DF24.
     if ( m_pDefaultDSV9 == nullptr )
-        m_pDevice9->GetDepthStencilSurface( &m_pDefaultDSV9 );
+    {
+        IDirect3DSurface9* pDefaultDSV9 = nullptr;
+        if ( SUCCEEDED( m_pDevice9->GetDepthStencilSurface( &pDefaultDSV9 ) ) && pDefaultDSV9 != nullptr )
+            m_pDefaultDSV9 = pDefaultDSV9;
+        else
+            ReleaseInterface( pDefaultDSV9 );
+    }
 
     // PreDrawWorld only keeps the scene depth a DEPTHBUFFER can read when the device already holds one, and a present
     // that ran earlier in the frame leaves none bound, so the base surface is put back before the handler is called.
@@ -698,7 +883,28 @@ void CMtaBridge::InvokePreDrawWorld()
         const bool bHasDepthBound = SUCCEEDED( m_pDevice9->GetDepthStencilSurface( &pBoundDSV9 ) ) && pBoundDSV9 != nullptr;
         ReleaseInterface( pBoundDSV9 );
         if ( !bHasDepthBound )
-            m_pDevice9->SetDepthStencilSurface( m_pDefaultDSV9 );
+        {
+            const HRESULT hrAttach = m_pDevice9->SetDepthStencilSurface( m_pDefaultDSV9 );
+            if ( FAILED( hrAttach ) )
+            {
+                if ( !m_bPreDrawDepthAttachRefusedReported )
+                {
+                    char line[256];
+                    snprintf( line, sizeof( line ),
+                              "MTA bridge: the device refused the base depth surface before PreDrawWorld (0x%08lX), "
+                              "so the handler is skipped and the saved scene depth is dropped",
+                              static_cast<unsigned long>( hrAttach ) );
+                    m_bPreDrawDepthAttachRefusedReported = MtaDebugError( line );
+                }
+                ReleaseInterface( m_pSavedSceneDepthTex9 );
+                return;
+            }
+            m_bPreDrawDepthAttachRefusedReported = false;
+        }
+        else
+        {
+            m_bPreDrawDepthAttachRefusedReported = false;
+        }
     }
 
     // Ensure MainSceneState.TransformState captured inside PreDrawWorld gets current view/proj.
@@ -711,7 +917,8 @@ void CMtaBridge::InvokePreDrawWorld()
          IsReadableMemory( reinterpret_cast<uintptr_t>( m_ppPreRenderSkyHandler ), sizeof( void* ) ) )
     {
         TMtaVoidHandler fn = *m_ppPreRenderSkyHandler;
-        if ( fn != nullptr && IsAddressInSpan( reinterpret_cast<uintptr_t>( fn ), clientBase, clientSize ) )
+        if ( fn != nullptr && IsAddressInSpan( reinterpret_cast<uintptr_t>( fn ), clientBase, clientSize ) &&
+             IsExecutableAddress( reinterpret_cast<uintptr_t>( fn ) ) )
             fn();
     }
 
@@ -728,9 +935,13 @@ void CMtaBridge::InvokePreDrawWorld()
             {
                 m_pSavedSceneDepthTex9 = pContainerTex;
             }
+            else
+            {
+                ReleaseInterface( pContainerTex );
+            }
         }
-        pCurDSV9->Release();
     }
+    ReleaseInterface( pCurDSV9 );
 }
 
 bool CMtaBridge::BeginMtaEntityRender( void* pEntity, bool& outEntered )

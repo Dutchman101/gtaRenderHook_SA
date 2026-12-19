@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "SettingsHolder.h"
 #include "MtaPerfSettings.h"
+#include "MtaPerfProfiler.h"
 
 namespace
 {
@@ -39,6 +40,8 @@ namespace MtaPerf
 {
     void SetEnabled( bool enabled ) noexcept
     {
-        Detail::g_enabled.store( enabled, std::memory_order_release );
+        const bool wasEnabled = Detail::g_enabled.exchange( enabled, std::memory_order_acq_rel );
+        if ( !enabled && wasEnabled )
+            Profiler::Instance().ResetFrameInterval();
     }
 }

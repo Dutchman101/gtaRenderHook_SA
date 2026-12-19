@@ -2,6 +2,7 @@
 // it. PVS-Studio Static Code Analyzer for C, C++ and C#: http://www.viva64.com
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 #include "../profiling/MtaPerfTypes.h"
@@ -16,6 +17,22 @@ enum class EMtaVertexFormat : int
     Simple = 0,
     Skin   = 1,
     Im3D   = 2,
+};
+
+// Constant registers a translated shader can read, recorded while its assembly is parsed. Bit masks cover
+// D3D9's 256/224 float slots and 16 int/bool slots; the full flags cover relative addressing, where the
+// generated shader copies the whole table and no narrower read range can be proven.
+struct MtaShaderConstantUsage
+{
+    uint64_t floatMask[4]{};
+    uint16_t intMask = 0;
+    uint16_t boolMask = 0;
+    bool     fullFloat = false;
+    bool     fullInt = false;
+    bool     fullBool = false;
+    // False means the ranges were not proven (fallback); ComputeUsedVS/PSConstantBytes then use the full struct,
+    // except the fixed-function PS which uses its fixed metadata prefix (the fixed-function VS still uses the full struct).
+    bool     rangesProven = false;
 };
 
 struct MtaShaderItemLayersView
@@ -110,14 +127,16 @@ public:
 
     // Public static helpers used both at runtime and in standalone translator checks.
     // outColorMask and outSamplerMask, when given, receive the assembly parse's colour mask and sampler mask
-    // (one bit per declared or used sampler stage).
+    // (one bit per declared or used sampler stage). outConstantUsage receives the D3D9 constant registers the
+    // translated body reads; a false rangesProven means the caller must keep the full-buffer path.
     static bool TranslateD3D9AsmToSM4HLSL( const char*  asmText,
                                             bool         isPixelShader,
                                             int          vertexFormat,
                                             std::string& outHlsl,
                                             std::string& outErr,
                                             unsigned*    outColorMask = nullptr,
-                                            unsigned*    outSamplerMask = nullptr );
+                                            unsigned*    outSamplerMask = nullptr,
+                                            MtaShaderConstantUsage* outConstantUsage = nullptr );
 
     static bool SynthesizeFixedFunctionHLSL( bool         isPixelShader,
                                              int          vertexFormat,

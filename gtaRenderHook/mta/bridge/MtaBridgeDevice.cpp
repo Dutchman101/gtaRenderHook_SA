@@ -3,6 +3,18 @@
 #include "stdafx.h"
 #include "MtaBridgeInternal.h"
 
+namespace
+{
+    const char* const g_szFrameSwapPS9 = R"(
+sampler2D s0 : register(s0);
+float4 PS(float2 uv : TEXCOORD0) : COLOR0
+{
+    float4 c = tex2D(s0, uv);
+    return float4(c.b, c.g, c.r, 1.0f);
+}
+)";
+}
+
 bool CMtaBridge::CreateD3D9Device()
 {
     // One factory and one device per bridge: Init clears both members, so a second Init opens a fresh pair and this
@@ -87,36 +99,22 @@ bool CMtaBridge::CreateD3D9Device()
         ReleaseInterface( pFactory9Ex );
 
     HRESULT hr = E_FAIL;
-    bool bDeviceExtended = false;
-    bool bManagedCarried = false;
     bool bKeptExtendedDevice = false;
     if ( bFactoryExtended )
     {
         IDirect3DDevice9Ex* pDevice9Ex = nullptr;
+        D3DPRESENT_PARAMETERS exParameters = parameters;
+        // The extended route cannot lock a back buffer and does not need the lockable flag; the plain fallback keeps it.
+        exParameters.Flags = 0;
         MtaPerf::IncrementRoute( MtaPerf::RouteCounter::CreateDeviceExAttempts );
-        hr = pFactory9Ex->CreateDeviceEx( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, m_hWnd, dwBehaviorFlags, &parameters,
+        hr = pFactory9Ex->CreateDeviceEx( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, m_hWnd, dwBehaviorFlags, &exParameters,
                                           nullptr, &pDevice9Ex );
         MtaPerf::SetDeviceResult( MtaPerf::DeviceResultField::Extended, static_cast<std::int32_t>( hr ) );
         ReleaseInterface( pFactory9Ex );
         if ( SUCCEEDED( hr ) && pDevice9Ex != nullptr )
         {
             m_pDevice9 = pDevice9Ex;
-            bDeviceExtended = true;
             bKeptExtendedDevice = true;
-
-            // The game asks for the managed pool, so the capability this device is kept for is measured, not assumed.
-            // 4x4 and released at once: the pool is on trial, not the format or the size.
-            IDirect3DTexture9* pProbe = nullptr;
-            bManagedCarried =
-                SUCCEEDED( m_pDevice9->CreateTexture( 4, 4, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &pProbe, nullptr ) ) &&
-                pProbe != nullptr;
-            ReleaseInterface( pProbe );
-            if ( !bManagedCarried )
-            {
-                // Dropped rather than kept: this device would leave the game's textures uncreated, so the plain create runs.
-                bKeptExtendedDevice = false;
-                ReleaseInterface( m_pDevice9 );
-            }
         }
         else
         {
@@ -132,8 +130,8 @@ bool CMtaBridge::CreateD3D9Device()
         MtaPerf::SetDeviceResult( MtaPerf::DeviceResultField::Plain, static_cast<std::int32_t>( hr ) );
         MtaPerf::SetFlag( MtaPerf::RouteFlag::FallbackCreate, bFactoryExtended );
     }
+    m_bExtendedDevice = bKeptExtendedDevice;
     MtaPerf::SetFlag( MtaPerf::RouteFlag::DeviceExtended, bKeptExtendedDevice );
-    MtaPerf::SetFlag( MtaPerf::RouteFlag::ManagedProbePassed, bManagedCarried );
 
     if ( FAILED( hr ) || m_pDevice9 == nullptr )
     {
@@ -147,19 +145,17 @@ bool CMtaBridge::CreateD3D9Device()
     }
 
     // Named per route rather than as one line, because which device answered decides whether the frame can be shared.
-    // This line states only what the device create established. Whether the share opens is settled in CreateTargets
-    // below it, which names the route that actually runs, because the share refuses itself silently after here.
+    // No managed-pool probe gates the route: conforming D3D9Ex devices reject managed resources, while the bridge's
+    // own resources are default/system-memory pools. Whether the share opens is settled in CreateTargets.
     char message[224];
-    if ( bManagedCarried )
-        snprintf( message, sizeof( message ), "MTA bridge: the Direct3D 9 device came from the extended interface and "
-                                              "carries managed textures, so the frame can be shared with the 11 side" );
+    if ( bKeptExtendedDevice )
+        snprintf( message, sizeof( message ), "MTA bridge: the Direct3D 9 device came from the extended interface, so "
+                                              "the frame can be shared with the 11 side" );
     else
         snprintf( message, sizeof( message ),
-                  "MTA bridge: the Direct3D 9 device came from the plain create, so no managed-texture capability was "
-                  "measured on it (%s)",
-                  bDeviceExtended ? "the extended device refused a managed texture"
-                                  : ( bFactoryExtended ? "the extended interface created no device"
-                                                       : "the factory offered no extended interface of its own" ) );
+                  "MTA bridge: the Direct3D 9 device came from the plain create (%s)",
+                  bFactoryExtended ? "the extended interface created no device"
+                                   : "the factory offered no extended interface of its own" );
     MtaDebugRecord( message );
     return true;
 }
@@ -180,7 +176,9 @@ void CMtaBridge::FillPresentParameters( D3DPRESENT_PARAMETERS& parameters ) cons
     // MTA's wrapper turns the depth flag on itself, and depth without a format is refused.
     parameters.EnableAutoDepthStencil = TRUE;
     parameters.AutoDepthStencilFormat = D3DFMT_D24S8;
-    parameters.Flags = 0;
+    // Lockable backbuffer lets the readback route lock the backbuffer directly; D3D9Ex cannot use that flag and its
+    // shared route never locks the chain buffer.
+    parameters.Flags = m_bExtendedDevice ? 0 : D3DPRESENTFLAG_LOCKABLE_BACKBUFFER;
     parameters.FullScreen_RefreshRateInHz = 0;
     parameters.PresentationInterval = m_bVSync ? D3DPRESENT_INTERVAL_DEFAULT : D3DPRESENT_INTERVAL_IMMEDIATE;
 }
@@ -195,7 +193,13 @@ bool CMtaBridge::CreateTargets()
     // presents before a server is joined leaves the device without one, and a null here keeps every DEPTHBUFFER
     // binding refused for the rest of the session.
     if ( m_pDefaultDSV9 == nullptr && m_pDevice9 != nullptr )
-        m_pDevice9->GetDepthStencilSurface( &m_pDefaultDSV9 );
+    {
+        IDirect3DSurface9* pDefaultDSV9 = nullptr;
+        if ( SUCCEEDED( m_pDevice9->GetDepthStencilSurface( &pDefaultDSV9 ) ) && pDefaultDSV9 != nullptr )
+            m_pDefaultDSV9 = pDefaultDSV9;
+        else
+            ReleaseInterface( pDefaultDSV9 );
+    }
 
     // A fresh surface holds whatever the driver left in that memory. Full-screen hardware-Z draws test against it, so
     // it is cleared once here rather than being read as depth.
@@ -282,24 +286,8 @@ bool CMtaBridge::CreateSharedTarget()
     if ( m_pBackBuffer == nullptr || m_pDevice9 == nullptr )
         return false;
 
-    // A share is a 9Ex feature. A plain device answers no here and the readback takes over. The interface has to belong
-    // to the device the factory handed out, the same test the factory above makes: a forwarded one is not this device.
-    IDirect3DDevice9Ex* pDevice9Ex = nullptr;
-    const bool bDeviceExtended =
-        SUCCEEDED( m_pDevice9->QueryInterface( __uuidof( IDirect3DDevice9Ex ), reinterpret_cast<void**>( &pDevice9Ex ) ) ) &&
-        pDevice9Ex != nullptr && static_cast<IDirect3DDevice9*>( pDevice9Ex ) == m_pDevice9;
-    ReleaseInterface( pDevice9Ex );
-    if ( !bDeviceExtended )
-        return false;
-
-    // The interface code allocates managed textures on this device, and an extended one may refuse them. Measured here
-    // as well as at the create, because this is where the share is decided and either create can reach it.
-    IDirect3DTexture9* pProbe = nullptr;
-    const bool bManagedCarried =
-        SUCCEEDED( m_pDevice9->CreateTexture( 4, 4, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &pProbe, nullptr ) ) &&
-        pProbe != nullptr;
-    ReleaseInterface( pProbe );
-    if ( !bManagedCarried )
+    // A share is a 9Ex feature. A plain device answers no here and the readback takes over.
+    if ( !m_bExtendedDevice )
         return false;
 
     // The 9 side must be able to open the format the 11 side rendered into, so only the pairings the two agree on are
@@ -371,7 +359,39 @@ bool CMtaBridge::CreateSharedTarget()
     // Neither flag is set by the copy, so both are set here: a share keeps the channels and never locks.
     m_TextureFormat = textureFormat9;
     m_bFrameTextureDynamic = false;
+    m_bFrameTextureOpaqueFormat = false;
     m_bSwizzle = false;
+    m_bSwapOnSample = false;
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameTextureDynamic, false );
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameTextureOpaque, false );
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameSwizzle, false );
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameSwapOnSample, false );
+    return true;
+}
+
+bool CMtaBridge::EnsureFrameSwapShader()
+{
+    if ( m_pFrameSwapPS9 != nullptr )
+        return true;
+    if ( m_bFrameSwapCompileFailed || m_pDevice9 == nullptr )
+        return false;
+
+    CComPtr<ID3DBlob> psBlob;
+    if ( FAILED( D3DCompile( g_szFrameSwapPS9, std::strlen( g_szFrameSwapPS9 ), "MtaFrameSwapPS9", nullptr, nullptr,
+                             "PS", "ps_2_0", 0, 0, &psBlob, nullptr ) ) || !psBlob )
+    {
+        m_bFrameSwapCompileFailed = true;
+        MtaDebugRecord( "MTA bridge: the frame channel swap shader could not be compiled, so uploads keep the CPU row conversion" );
+        return false;
+    }
+    if ( FAILED( m_pDevice9->CreatePixelShader( static_cast<const DWORD*>( psBlob->GetBufferPointer() ), &m_pFrameSwapPS9 ) ) ||
+         m_pFrameSwapPS9 == nullptr )
+    {
+        ReleaseInterface( m_pFrameSwapPS9 );
+        m_bFrameSwapCompileFailed = true;
+        MtaDebugRecord( "MTA bridge: the frame channel swap shader could not be created, so uploads keep the CPU row conversion" );
+        return false;
+    }
     return true;
 }
 
@@ -379,8 +399,22 @@ bool CMtaBridge::CreateReadbackTarget()
 {
     D3D11_TEXTURE2D_DESC stagingDescription{};
     m_pBackBuffer->GetDesc( &stagingDescription );
+    ReleaseInterface( m_pFrameStagingSys9 );
 
-    // The copy swaps channels by byte position, so only the four channel formats it knows can be read.
+    const auto clearRouteState = [this]()
+    {
+        m_TextureFormat = D3DFMT_UNKNOWN;
+        m_bFrameTextureDynamic = false;
+        m_bFrameTextureOpaqueFormat = false;
+        m_bSwizzle = false;
+        m_bSwapOnSample = false;
+        MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameTextureDynamic, false );
+        MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameTextureOpaque, false );
+        MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameSwizzle, false );
+        MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameSwapOnSample, false );
+    };
+
+    // The readback route only handles the four 32-bit channel orders below, whether on the CPU or GPU.
     switch ( stagingDescription.Format )
     {
         case DXGI_FORMAT_R8G8B8A8_UNORM:
@@ -389,6 +423,7 @@ bool CMtaBridge::CreateReadbackTarget()
         case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
             break;
         default:
+            clearRouteState();
             MtaDebugError( "MTA bridge: the frame format is not one the copy route can read, presenting through the swap chain instead" );
             return false;
     }
@@ -400,49 +435,106 @@ bool CMtaBridge::CreateReadbackTarget()
 
     if ( FAILED( m_pDevice->CreateTexture2D( &stagingDescription, nullptr, &m_pStaging ) ) || m_pStaging == nullptr )
     {
-        // Cleared here too, so no exit leaves it set.
+        // Clear the route facts too, so this failure cannot leave a previous selection behind.
+        clearRouteState();
         MtaDebugError( "MTA bridge: the frame copy target could not be created" );
         ReleaseInterface( m_pStaging );
         return false;
     }
 
-    // Same byte order as the frame means no channel work, otherwise the outer channels are swapped.
+    // X8 formats are preferred because their undefined alpha lane samples as 1.0, so the upload does not need a
+    // per-pixel alpha pass either. Both channel orders are listed so an opposite-order X8 target can take the raw
+    // frame bytes while the shader performs the channel swap.
     const bool bFrameIsRedFirst = stagingDescription.Format == DXGI_FORMAT_R8G8B8A8_UNORM || stagingDescription.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-    // Asks about the texture with no usage flags, which is the managed fallback shape below.
-    const bool bWideOrderAvailable = SUCCEEDED( m_pD3D9->CheckDeviceFormat( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8, 0,
-                                                                              D3DRTYPE_TEXTURE, D3DFMT_A8B8G8R8 ) );
-
-    m_TextureFormat = bWideOrderAvailable ? D3DFMT_A8B8G8R8 : D3DFMT_A8R8G8B8;
-
-    const bool bTextureIsRedFirst = m_TextureFormat == D3DFMT_A8B8G8R8;
-    m_bSwizzle = bFrameIsRedFirst != bTextureIsRedFirst;
-
-    // Dynamic first, managed only as fallback: a managed lock goes through system memory before the card sees it.
-    const bool bDynamicCarried = SUCCEEDED( m_pD3D9->CheckDeviceFormat( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
-                                                                        D3DUSAGE_DYNAMIC, D3DRTYPE_TEXTURE, m_TextureFormat ) );
-    bool bDynamic = false;
-    if ( bDynamicCarried )
+    auto formatAvailable = [this]( D3DFORMAT format, DWORD usage ) -> bool
     {
-        bDynamic = SUCCEEDED( m_pDevice9->CreateTexture( m_uiSourceWidth, m_uiSourceHeight, 1, D3DUSAGE_DYNAMIC, m_TextureFormat,
-                                                         D3DPOOL_DEFAULT, &m_pTexture9, nullptr ) ) &&
-                   m_pTexture9 != nullptr;
-        if ( !bDynamic )
-            ReleaseInterface( m_pTexture9 );
+        return SUCCEEDED( m_pD3D9->CheckDeviceFormat( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
+                                                      usage, D3DRTYPE_TEXTURE, format ) );
+    };
+
+    D3DFORMAT preferredFormats[4]{};
+    unsigned int preferredCount = 0;
+    if ( bFrameIsRedFirst )
+    {
+        preferredFormats[preferredCount++] = D3DFMT_X8B8G8R8;
+        preferredFormats[preferredCount++] = D3DFMT_X8R8G8B8;
+        preferredFormats[preferredCount++] = D3DFMT_A8B8G8R8;
+        preferredFormats[preferredCount++] = D3DFMT_A8R8G8B8;
     }
-    if ( !bDynamic )
+    else
     {
-        if ( FAILED( m_pDevice9->CreateTexture( m_uiSourceWidth, m_uiSourceHeight, 1, 0, m_TextureFormat, D3DPOOL_MANAGED,
-                                                &m_pTexture9, nullptr ) ) || m_pTexture9 == nullptr )
+        preferredFormats[preferredCount++] = D3DFMT_X8R8G8B8;
+        preferredFormats[preferredCount++] = D3DFMT_X8B8G8R8;
+        preferredFormats[preferredCount++] = D3DFMT_A8R8G8B8;
+        preferredFormats[preferredCount++] = D3DFMT_A8B8G8R8;
+    }
+
+    // Dynamic default first; if no dynamic format exists, a default-pool receiver is updated from a system-memory
+    // texture with UpdateTexture. No managed-pool fallback is used, so the route works on D3D9Ex.
+    D3DFORMAT selectedFormat = D3DFMT_UNKNOWN;
+    bool bDynamic = false;
+    for ( unsigned int i = 0; i < preferredCount && selectedFormat == D3DFMT_UNKNOWN; ++i )
+    {
+        const D3DFORMAT format = preferredFormats[i];
+        if ( !formatAvailable( format, D3DUSAGE_DYNAMIC ) )
+            continue;
+        if ( FAILED( m_pDevice9->CreateTexture( m_uiSourceWidth, m_uiSourceHeight, 1, D3DUSAGE_DYNAMIC, format,
+                                                D3DPOOL_DEFAULT, &m_pTexture9, nullptr ) ) || m_pTexture9 == nullptr )
         {
-            // Cleared too, so no exit leaves it set. MTA's wrapper stores nothing on failure, so this is hygiene.
-            MtaDebugError( "MTA bridge: the frame texture could not be created" );
             ReleaseInterface( m_pTexture9 );
-            ReleaseInterface( m_pStaging );
-            m_bFrameTextureDynamic = false;
-            return false;
+            continue;
+        }
+        selectedFormat = format;
+        bDynamic = true;
+    }
+    if ( selectedFormat == D3DFMT_UNKNOWN )
+    {
+        for ( unsigned int i = 0; i < preferredCount && selectedFormat == D3DFMT_UNKNOWN; ++i )
+        {
+            const D3DFORMAT format = preferredFormats[i];
+            if ( !formatAvailable( format, 0 ) )
+                continue;
+            if ( FAILED( m_pDevice9->CreateTexture( m_uiSourceWidth, m_uiSourceHeight, 1, 0, format,
+                                                    D3DPOOL_DEFAULT, &m_pTexture9, nullptr ) ) || m_pTexture9 == nullptr )
+            {
+                ReleaseInterface( m_pTexture9 );
+                continue;
+            }
+            if ( FAILED( m_pDevice9->CreateTexture( m_uiSourceWidth, m_uiSourceHeight, 1, 0, format,
+                                                    D3DPOOL_SYSTEMMEM, &m_pFrameStagingSys9, nullptr ) ) ||
+                 m_pFrameStagingSys9 == nullptr )
+            {
+                ReleaseInterface( m_pFrameStagingSys9 );
+                ReleaseInterface( m_pTexture9 );
+                continue;
+            }
+            selectedFormat = format;
+            bDynamic = false;
         }
     }
+
+    if ( selectedFormat == D3DFMT_UNKNOWN )
+    {
+        // Clear the route facts too, so no failure leaves a previous selection behind.
+        clearRouteState();
+        MtaDebugError( "MTA bridge: the frame texture could not be created" );
+        ReleaseInterface( m_pFrameStagingSys9 );
+        ReleaseInterface( m_pTexture9 );
+        ReleaseInterface( m_pStaging );
+        return false;
+    }
+
+    m_TextureFormat = selectedFormat;
+    const bool bTextureIsRedFirst = selectedFormat == D3DFMT_A8B8G8R8 || selectedFormat == D3DFMT_X8B8G8R8;
+    const bool bOrderMismatch = bFrameIsRedFirst != bTextureIsRedFirst;
+    m_bSwizzle = bOrderMismatch;
+    m_bFrameTextureOpaqueFormat = selectedFormat == D3DFMT_X8B8G8R8 || selectedFormat == D3DFMT_X8R8G8B8;
     m_bFrameTextureDynamic = bDynamic;
+    m_bSwapOnSample = bOrderMismatch && m_bFrameTextureOpaqueFormat && EnsureFrameSwapShader();
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameTextureDynamic, m_bFrameTextureDynamic );
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameTextureOpaque, m_bFrameTextureOpaqueFormat );
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameSwizzle, m_bSwizzle );
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameSwapOnSample, m_bSwapOnSample );
 
     return true;
 }
@@ -485,6 +577,10 @@ bool CMtaBridge::ResetD3D9()
 
     // A reset that worked re-arms the report, so a failure that happens later is still told.
     m_bResetFailureReported = false;
+    m_bShaderHelpersScanned = false;
+    m_shaderHelpersDipFn = 0;
+    m_shaderHelpersRetryTick = 0;
+    m_bFrameSwapCompileFailed = false;
     return true;
 }
 
@@ -495,8 +591,9 @@ void CMtaBridge::NoteRequestedVSync( bool bVSync )
 
     m_bRequestedVSync = bVSync;
 
-    // The interval in force is the one being asked for, so nothing is left to apply. This runs only on a frame that
-    // reached the present, so no reset is outstanding and the interval here is the one the live device was built with.
+    // The interval in force is the one being asked for, so nothing is left to apply. This runs before the frame's
+    // upload and present attempt, after recovery, so no reset is outstanding and the interval here is the one the live
+    // device was built with.
     if ( bVSync == m_bVSync )
         return;
 
@@ -512,6 +609,23 @@ void CMtaBridge::NoteRequestedVSync( bool bVSync )
 bool CMtaBridge::RecoverDevice()
 {
     const HRESULT hrCooperative = m_pDevice9->TestCooperativeLevel();
+    const auto rebuildTargets = [this]() -> bool
+    {
+        if ( !CreateTargets() )
+        {
+            m_bDeviceLost = true;
+            if ( !m_bTargetRebuildReported )
+            {
+                m_bTargetRebuildReported =
+                    MtaDebugError( "MTA bridge: the frame targets could not be rebuilt after device recovery, so the "
+                                   "frame is refused and the rebuild is retried" );
+            }
+            return false;
+        }
+        m_bTargetRebuildReported = false;
+        m_bDeviceLost = false;
+        return true;
+    };
     if ( hrCooperative == D3DERR_DEVICEREMOVED )
     {
         // Removed never comes back, so the caller stops retrying from here on.
@@ -531,10 +645,13 @@ bool CMtaBridge::RecoverDevice()
         return false;
     }
 
-    // D3D_OK means there is nothing to recover, and only a device asking for a reset may be reset. Resetting a healthy
-    // one would discard every default-pool resource the game holds without anything being lost in the first place.
+    // D3D_OK asks for no reset, and only a device asking for a reset may be reset. A target left missing by a refused
+    // rebuild is still rebuilt here, because a healthy device needs its target back without discarding every
+    // default-pool resource the game holds.
     if ( hrCooperative == D3D_OK )
     {
+        if ( m_pTexture9 == nullptr )
+            return rebuildTargets();
         m_bDeviceLost = false;
         return true;
     }
@@ -553,22 +670,9 @@ bool CMtaBridge::RecoverDevice()
     if ( !ResetD3D9() )
         return false;
 
-    // The flag is cleared only once the rebuild it authorises has succeeded. Clearing it first made a refused rebuild the
-    // one state the retry machinery cannot leave: not lost, no targets, and nothing that re-arms the retry, because the
-    // only caller of this function is gated on the flag. ResetD3D9 reports its own failures and this one must too, else
-    // the terminal state is silent while producing the same symptom as a stall.
-    if ( !CreateTargets() )
-    {
-        m_bDeviceLost = true;
-        if ( !m_bTargetRebuildReported )
-        {
-            m_bTargetRebuildReported = MtaDebugError( "MTA bridge: the device reset succeeded but the targets could not be rebuilt, so the "
-                                                      "frame is refused and the rebuild is retried" );
-        }
-        return false;
-    }
-
-    m_bTargetRebuildReported = false;
-    m_bDeviceLost = false;
-    return true;
+    // The flag is cleared only once targets exist again. A refused rebuild stays lost-pending so the next call
+    // reaches the D3D_OK branch above and retries the rebuild rather than treating a missing target as recovered.
+    // ResetD3D9 reports its own failures and this one must too, else the terminal state is silent while producing the
+    // same symptom as a stall.
+    return rebuildTargets();
 }

@@ -128,6 +128,9 @@ HRESULT CMtaBridge::ApplyCleanD3D9RenderState9( IDirect3DDevice9* pDevice )
     record( pDev9->SetRenderState( D3DRS_ZENABLE, D3DZB_TRUE ) );
     record( pDev9->SetRenderState( D3DRS_ZWRITEENABLE, TRUE ) );
     record( pDev9->SetRenderState( D3DRS_ZFUNC, D3DCMP_LESSEQUAL ) );
+    record( pDev9->SetRenderState( D3DRS_DEPTHBIAS, 0 ) );
+    record( pDev9->SetRenderState( D3DRS_SLOPESCALEDEPTHBIAS, 0 ) );
+    record( pDev9->SetRenderState( D3DRS_CLIPPLANEENABLE, 0 ) );
     record( pDev9->SetRenderState( D3DRS_CULLMODE, D3DCULL_CCW ) );
     record( pDev9->SetRenderState( D3DRS_COLORWRITEENABLE,
                                    D3DCOLORWRITEENABLE_RED | D3DCOLORWRITEENABLE_GREEN |
@@ -144,8 +147,13 @@ HRESULT CMtaBridge::ApplyCleanD3D9RenderState9( IDirect3DDevice9* pDevice )
     record( pDev9->SetTextureStageState( 0, D3DTSS_ALPHAOP, D3DTOP_MODULATE ) );
     record( pDev9->SetTextureStageState( 0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE ) );
     record( pDev9->SetTextureStageState( 0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE ) );
-    record( pDev9->SetTextureStageState( 1, D3DTSS_COLOROP, D3DTOP_DISABLE ) );
-    record( pDev9->SetTextureStageState( 1, D3DTSS_ALPHAOP, D3DTOP_DISABLE ) );
+    record( pDev9->SetTextureStageState( 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE ) );
+    record( pDev9->SetTextureStageState( 0, D3DTSS_TEXCOORDINDEX, 0 ) );
+    for ( DWORD s = 1; s < 8; ++s )
+    {
+        record( pDev9->SetTextureStageState( s, D3DTSS_COLOROP, D3DTOP_DISABLE ) );
+        record( pDev9->SetTextureStageState( s, D3DTSS_ALPHAOP, D3DTOP_DISABLE ) );
+    }
     record( pDev9->SetSamplerState( 0, D3DSAMP_SRGBTEXTURE, FALSE ) );
     return hrFirstFailure;
 }

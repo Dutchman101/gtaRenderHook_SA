@@ -2,7 +2,6 @@
 // PVS-Studio Static Code Analyzer for C, C++ and C#: http://www.viva64.com
 #include "stdafx.h"
 #include "MtaBridgeInternal.h"
-#include "../MtaPixelPack.h"
 
 namespace
 {
@@ -25,11 +24,13 @@ float PS_R32F(VSOut i) : SV_Target
 float4 PS_RGBA8(VSOut i) : SV_Target
 {
     float revZ = txRevDepth.Load(int3(int2(i.pos.xy), 0));
-    // Clamp strictly below 1.0 so far-plane sky pixels do not wrap via frac() to 0.0.
-    float d = min(saturate(1.0f - revZ), 65534.0f / 65535.0f);
-    float3 enc = frac(d * float3(1.0f, 255.0f, 65025.0f));
-    enc -= enc.yzx * float2(1.0f / 255.0f, 0.0f).xxy;
-    return float4(enc, 1.0f);
+    float depth = saturate(1.0f - revZ);
+    float rScaled = depth * 255.0f;
+    float r = floor(rScaled);
+    float gScaled = (rScaled - r) * 255.0f;
+    float g = floor(gScaled);
+    float b = clamp(floor((gScaled - g) * 255.0f + 0.5f), 0.0f, 255.0f);
+    return float4(r / 255.0f, g / 255.0f, b / 255.0f, 1.0f);
 }
 )";
 
@@ -51,12 +52,12 @@ void PS(float2 uv : TEXCOORD0, out float4 color : COLOR0, out float depth : DEPT
     depth = saturate(dot(c, float3(1.0f, 1.0f / 255.0f, 1.0f / 65025.0f)));
 }
 )";
+
 } // namespace
 
-bool CMtaBridge::CreateDepthUploadTargets()
+bool CMtaBridge::EnsureFullscreenPipeline11()
 {
-    if ( m_uiSourceWidth == 0 || m_uiSourceHeight == 0 || m_pDevice == nullptr || m_pDevice9 == nullptr ||
-         m_pD3D9 == nullptr )
+    if ( m_pDevice == nullptr )
         return false;
 
     if ( m_pFullscreenVS11 == nullptr )
@@ -66,41 +67,12 @@ bool CMtaBridge::CreateDepthUploadTargets()
         if ( FAILED( D3DCompile( g_szDepthConvertHLSL, std::strlen( g_szDepthConvertHLSL ), "MtaDepthVS", nullptr, nullptr,
                                  "VS", "vs_4_0", 0, 0, &vsBlob, &errBlob ) ) || !vsBlob )
             return false;
-        if ( FAILED( m_pDevice->CreateVertexShader( vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &m_pFullscreenVS11 ) ) )
+        if ( FAILED( m_pDevice->CreateVertexShader( vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &m_pFullscreenVS11 ) ) ||
+             m_pFullscreenVS11 == nullptr )
+        {
+            ReleaseInterface( m_pFullscreenVS11 );
             return false;
-    }
-
-    const bool useR32F = SUCCEEDED( m_pD3D9->CheckDeviceFormat( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
-                                                                 0, D3DRTYPE_TEXTURE, D3DFMT_R32F ) );
-    const DXGI_FORMAT rtFmt = useR32F ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
-    const D3DFORMAT d3d9Fmt = useR32F ? D3DFMT_R32F : D3DFMT_A8R8G8B8;
-    MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthFormatR32F, useR32F );
-
-    if ( m_pDepthConvertPS11 == nullptr || m_DepthUploadFormat9 != d3d9Fmt )
-    {
-        ReleaseInterface( m_pDepthConvertPS11 );
-        ReleaseInterface( m_pDepthUploadPS9 );
-        ReleaseInterface( m_pDepthUploadTex9 );
-        m_bDepthUploadDynamic = false;
-        m_bDepthShared11 = false;
-        MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthShared, false );
-        MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthUploadDynamic, false );
-        CComPtr<ID3DBlob> ps11Blob;
-        if ( FAILED( D3DCompile( g_szDepthConvertHLSL, std::strlen( g_szDepthConvertHLSL ), "MtaDepthPS11", nullptr, nullptr,
-                                 useR32F ? "PS_R32F" : "PS_RGBA8", "ps_4_0", 0, 0, &ps11Blob, nullptr ) ) || !ps11Blob )
-            return false;
-        if ( FAILED( m_pDevice->CreatePixelShader( ps11Blob->GetBufferPointer(), ps11Blob->GetBufferSize(), nullptr, &m_pDepthConvertPS11 ) ) )
-            return false;
-
-        const char* ps9Src = useR32F ? g_szD3D9DepthR32FPS : g_szD3D9DepthRGBA8PS;
-        CComPtr<ID3DBlob> ps9Blob;
-        if ( FAILED( D3DCompile( ps9Src, std::strlen( ps9Src ), "MtaDepthPS9", nullptr, nullptr,
-                                 "PS", "ps_2_0", 0, 0, &ps9Blob, nullptr ) ) || !ps9Blob )
-            return false;
-        if ( FAILED( m_pDevice9->CreatePixelShader( static_cast<const DWORD*>( ps9Blob->GetBufferPointer() ), &m_pDepthUploadPS9 ) ) )
-            return false;
-
-        m_DepthUploadFormat9 = d3d9Fmt;
+        }
     }
 
     if ( m_pPointSampler11 == nullptr )
@@ -112,16 +84,22 @@ bool CMtaBridge::CreateDepthUploadTargets()
         sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
         sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
         sd.MaxLOD = D3D11_FLOAT32_MAX;
-        if ( FAILED( m_pDevice->CreateSamplerState( &sd, &m_pPointSampler11 ) ) )
+        if ( FAILED( m_pDevice->CreateSamplerState( &sd, &m_pPointSampler11 ) ) || m_pPointSampler11 == nullptr )
+        {
+            ReleaseInterface( m_pPointSampler11 );
             return false;
+        }
     }
 
     if ( m_pOpaqueBlend11 == nullptr )
     {
         D3D11_BLEND_DESC bd{};
         bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-        if ( FAILED( m_pDevice->CreateBlendState( &bd, &m_pOpaqueBlend11 ) ) )
+        if ( FAILED( m_pDevice->CreateBlendState( &bd, &m_pOpaqueBlend11 ) ) || m_pOpaqueBlend11 == nullptr )
+        {
+            ReleaseInterface( m_pOpaqueBlend11 );
             return false;
+        }
     }
 
     if ( m_pNoDepthState11 == nullptr )
@@ -130,8 +108,11 @@ bool CMtaBridge::CreateDepthUploadTargets()
         dsd.DepthEnable = FALSE;
         dsd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
         dsd.DepthFunc = D3D11_COMPARISON_ALWAYS;
-        if ( FAILED( m_pDevice->CreateDepthStencilState( &dsd, &m_pNoDepthState11 ) ) )
+        if ( FAILED( m_pDevice->CreateDepthStencilState( &dsd, &m_pNoDepthState11 ) ) || m_pNoDepthState11 == nullptr )
+        {
+            ReleaseInterface( m_pNoDepthState11 );
             return false;
+        }
     }
 
     if ( m_pNoCullState11 == nullptr )
@@ -140,8 +121,89 @@ bool CMtaBridge::CreateDepthUploadTargets()
         rd.FillMode = D3D11_FILL_SOLID;
         rd.CullMode = D3D11_CULL_NONE;
         rd.DepthClipEnable = FALSE;
-        if ( FAILED( m_pDevice->CreateRasterizerState( &rd, &m_pNoCullState11 ) ) )
+        if ( FAILED( m_pDevice->CreateRasterizerState( &rd, &m_pNoCullState11 ) ) || m_pNoCullState11 == nullptr )
+        {
+            ReleaseInterface( m_pNoCullState11 );
             return false;
+        }
+    }
+
+    return true;
+}
+
+bool CMtaBridge::CreateDepthUploadTargets()
+{
+    if ( m_uiSourceWidth == 0 || m_uiSourceHeight == 0 || m_pDevice == nullptr || m_pDevice9 == nullptr ||
+         m_pD3D9 == nullptr )
+        return false;
+
+    if ( !EnsureFullscreenPipeline11() )
+        return false;
+
+    const bool useR32F = SUCCEEDED( m_pD3D9->CheckDeviceFormat( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
+                                                                 0, D3DRTYPE_TEXTURE, D3DFMT_R32F ) );
+    // The scalar R32F target is the replay contract on both routes. Non-R32F devices additionally encode standard-Z
+    // into a separate B8G8R8A8 target matching D3D9 A8R8G8B8 memory order for the D3D9 depth upload.
+    const DXGI_FORMAT rtFmt = DXGI_FORMAT_R32_FLOAT;
+    const D3DFORMAT d3d9Fmt = useR32F ? D3DFMT_R32F : D3DFMT_A8R8G8B8;
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthFormatR32F, useR32F );
+
+    if ( m_pDepthConvertPS11 == nullptr || m_DepthUploadFormat9 != d3d9Fmt ||
+         ( !useR32F && m_pDepthRgbaEncodePS11 == nullptr ) )
+    {
+        ReleaseInterface( m_pDepthConvertPS11 );
+        ReleaseInterface( m_pDepthRgbaEncodePS11 );
+        ReleaseInterface( m_pDepthUploadPS9 );
+        ReleaseInterface( m_pDepthUploadSys9 );
+        ReleaseInterface( m_pDepthUploadTex9 );
+        ReleaseInterface( m_pDepthStaging11 );
+        ReleaseInterface( m_pDepthConvertSRV11 );
+        ReleaseInterface( m_pDepthConvertRTV11 );
+        ReleaseInterface( m_pDepthConvertRT11 );
+        ReleaseInterface( m_pDepthRgbaRTV11 );
+        ReleaseInterface( m_pDepthRgbaRT11 );
+        m_DepthUploadFormat9 = D3DFMT_UNKNOWN;
+        m_bDepthUploadDynamic = false;
+        m_bDepthShared11 = false;
+        MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthShared, false );
+        MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthUploadDynamic, false );
+        CComPtr<ID3DBlob> ps11Blob;
+        if ( FAILED( D3DCompile( g_szDepthConvertHLSL, std::strlen( g_szDepthConvertHLSL ), "MtaDepthPS11", nullptr, nullptr,
+                                 "PS_R32F", "ps_4_0", 0, 0, &ps11Blob, nullptr ) ) || !ps11Blob )
+            return false;
+        if ( FAILED( m_pDevice->CreatePixelShader( ps11Blob->GetBufferPointer(), ps11Blob->GetBufferSize(), nullptr, &m_pDepthConvertPS11 ) ) ||
+             m_pDepthConvertPS11 == nullptr )
+        {
+            ReleaseInterface( m_pDepthConvertPS11 );
+            return false;
+        }
+        if ( !useR32F )
+        {
+            CComPtr<ID3DBlob> rgbaBlob;
+            if ( FAILED( D3DCompile( g_szDepthConvertHLSL, std::strlen( g_szDepthConvertHLSL ), "MtaDepthRgbaPS11", nullptr, nullptr,
+                                     "PS_RGBA8", "ps_4_0", 0, 0, &rgbaBlob, nullptr ) ) || !rgbaBlob )
+                return false;
+            if ( FAILED( m_pDevice->CreatePixelShader( rgbaBlob->GetBufferPointer(), rgbaBlob->GetBufferSize(), nullptr,
+                                                       &m_pDepthRgbaEncodePS11 ) ) || m_pDepthRgbaEncodePS11 == nullptr )
+            {
+                ReleaseInterface( m_pDepthRgbaEncodePS11 );
+                return false;
+            }
+        }
+
+        const char* ps9Src = useR32F ? g_szD3D9DepthR32FPS : g_szD3D9DepthRGBA8PS;
+        CComPtr<ID3DBlob> ps9Blob;
+        if ( FAILED( D3DCompile( ps9Src, std::strlen( ps9Src ), "MtaDepthPS9", nullptr, nullptr,
+                                 "PS", "ps_2_0", 0, 0, &ps9Blob, nullptr ) ) || !ps9Blob )
+            return false;
+        if ( FAILED( m_pDevice9->CreatePixelShader( static_cast<const DWORD*>( ps9Blob->GetBufferPointer() ), &m_pDepthUploadPS9 ) ) ||
+             m_pDepthUploadPS9 == nullptr )
+        {
+            ReleaseInterface( m_pDepthUploadPS9 );
+            return false;
+        }
+
+        m_DepthUploadFormat9 = d3d9Fmt;
     }
 
     if ( m_pDepthConvertRT11 != nullptr )
@@ -153,12 +215,31 @@ bool CMtaBridge::CreateDepthUploadTargets()
             ReleaseInterface( m_pDepthConvertSRV11 );
             ReleaseInterface( m_pDepthConvertRTV11 );
             ReleaseInterface( m_pDepthConvertRT11 );
+            ReleaseInterface( m_pDepthRgbaRTV11 );
+            ReleaseInterface( m_pDepthRgbaRT11 );
             ReleaseInterface( m_pDepthStaging11 );
+            ReleaseInterface( m_pDepthUploadSys9 );
             ReleaseInterface( m_pDepthUploadTex9 );
             m_bDepthUploadDynamic = false;
             m_bDepthShared11 = false;
             MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthShared, false );
             MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthUploadDynamic, false );
+        }
+    }
+    if ( useR32F )
+    {
+        ReleaseInterface( m_pDepthRgbaRTV11 );
+        ReleaseInterface( m_pDepthRgbaRT11 );
+    }
+    else if ( m_pDepthRgbaRT11 != nullptr )
+    {
+        D3D11_TEXTURE2D_DESC rgbaExisting{};
+        m_pDepthRgbaRT11->GetDesc( &rgbaExisting );
+        if ( rgbaExisting.Width != m_uiSourceWidth || rgbaExisting.Height != m_uiSourceHeight ||
+             rgbaExisting.Format != DXGI_FORMAT_B8G8R8A8_UNORM || m_pDepthRgbaRTV11 == nullptr )
+        {
+            ReleaseInterface( m_pDepthRgbaRTV11 );
+            ReleaseInterface( m_pDepthRgbaRT11 );
         }
     }
 
@@ -173,26 +254,29 @@ bool CMtaBridge::CreateDepthUploadTargets()
         td.SampleDesc.Count = 1;
         td.Usage = D3D11_USAGE_DEFAULT;
         td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        // The guard above tests only the texture, so a group left standing on a failed view create is not retried until
-        // the size or format next changes, and the depth pass runs against a target it cannot bind in the meantime.
-        // Every failure here releases the whole group, which is what lets the next call build it again.
-        // The 9 side wants this as a texture, so it is asked for as shareable first; a refusal drops the flag and rebuilds.
-        td.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-        bool bShareable = SUCCEEDED( m_pDevice->CreateTexture2D( &td, nullptr, &m_pDepthConvertRT11 ) ) &&
-                          m_pDepthConvertRT11 != nullptr;
-        bool bTargetCreated = bShareable;
+        // Only the D3D9 R32F format can open this scalar target, so the share flag is requested on that route alone.
+        td.MiscFlags = useR32F ? D3D11_RESOURCE_MISC_SHARED : 0;
+        bool bShareable = false;
+        bool bTargetCreated = false;
+        if ( useR32F )
+        {
+            bShareable = SUCCEEDED( m_pDevice->CreateTexture2D( &td, nullptr, &m_pDepthConvertRT11 ) ) &&
+                         m_pDepthConvertRT11 != nullptr;
+            bTargetCreated = bShareable;
+            if ( !bTargetCreated )
+            {
+                ReleaseInterface( m_pDepthConvertRT11 );
+                td.MiscFlags = 0;
+            }
+        }
         if ( !bTargetCreated )
         {
-            ReleaseInterface( m_pDepthConvertRT11 );
-            td.MiscFlags = 0;
             bTargetCreated = SUCCEEDED( m_pDevice->CreateTexture2D( &td, nullptr, &m_pDepthConvertRT11 ) ) &&
                              m_pDepthConvertRT11 != nullptr;
-            // The retry carries no flag, so leave it clear: a set flag sends later readers down a route with no handle.
             bShareable = false;
         }
         m_bDepthShared11 = bShareable;
         MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthShared, m_bDepthShared11 );
-        // Build the staging copy below after the route is known; the shared route reads the surface directly.
         const bool bTargetsBuilt =
             bTargetCreated &&
             SUCCEEDED( m_pDevice->CreateRenderTargetView( m_pDepthConvertRT11, nullptr, &m_pDepthConvertRTV11 ) ) &&
@@ -208,8 +292,35 @@ bool CMtaBridge::CreateDepthUploadTargets()
         }
     }
 
+    if ( !useR32F && m_pDepthRgbaRT11 == nullptr )
+    {
+        D3D11_TEXTURE2D_DESC rgba{};
+        rgba.Width = m_uiSourceWidth;
+        rgba.Height = m_uiSourceHeight;
+        rgba.MipLevels = 1;
+        rgba.ArraySize = 1;
+        rgba.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        rgba.SampleDesc.Count = 1;
+        rgba.Usage = D3D11_USAGE_DEFAULT;
+        rgba.BindFlags = D3D11_BIND_RENDER_TARGET;
+        if ( FAILED( m_pDevice->CreateTexture2D( &rgba, nullptr, &m_pDepthRgbaRT11 ) ) || m_pDepthRgbaRT11 == nullptr ||
+             FAILED( m_pDevice->CreateRenderTargetView( m_pDepthRgbaRT11, nullptr, &m_pDepthRgbaRTV11 ) ) ||
+             m_pDepthRgbaRTV11 == nullptr )
+        {
+            ReleaseInterface( m_pDepthRgbaRTV11 );
+            ReleaseInterface( m_pDepthRgbaRT11 );
+            ReleaseInterface( m_pDepthConvertSRV11 );
+            ReleaseInterface( m_pDepthConvertRTV11 );
+            ReleaseInterface( m_pDepthConvertRT11 );
+            m_bDepthShared11 = false;
+            MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthShared, false );
+            return false;
+        }
+    }
+
     if ( m_pDepthUploadTex9 == nullptr )
     {
+        ReleaseInterface( m_pDepthUploadSys9 );
         // Read the shared flag from the target each time; the member flag can be cleared while the target still has it.
         D3D11_TEXTURE2D_DESC depthRtDesc{};
         if ( m_pDepthConvertRT11 != nullptr )
@@ -255,13 +366,15 @@ bool CMtaBridge::CreateDepthUploadTargets()
                 m_DepthUploadFormat9 = d3d9Fmt;
                 // Drop the staging copy when switching to the shared route so it doesnt stay allocated.
                 ReleaseInterface( m_pDepthStaging11 );
+                ReleaseInterface( m_pDepthUploadSys9 );
                 MtaDebugRecord( "MTA bridge: the D3D9 depth copy reads the shared surface directly, so no staging "
                                        "readback runs" );
                 return true;
             }
         }
 
-        // Every byte is overwritten under the lock, so a dynamic target can discard rather than keep a managed copy.
+        // Every byte is overwritten under the lock, so a dynamic target can discard; without dynamic support, a
+        // default-pool receiver is updated from a system-memory texture with UpdateTexture, keeping D3D9Ex valid.
         const bool bDynamicCarried = m_pD3D9 != nullptr &&
                                      SUCCEEDED( m_pD3D9->CheckDeviceFormat( D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, D3DFMT_X8R8G8B8,
                                                                            D3DUSAGE_DYNAMIC, D3DRTYPE_TEXTURE, d3d9Fmt ) );
@@ -276,9 +389,16 @@ bool CMtaBridge::CreateDepthUploadTargets()
         }
         if ( !bDynamic )
         {
-            if ( FAILED( m_pDevice9->CreateTexture( m_uiSourceWidth, m_uiSourceHeight, 1, 0, d3d9Fmt, D3DPOOL_MANAGED,
+            if ( FAILED( m_pDevice9->CreateTexture( m_uiSourceWidth, m_uiSourceHeight, 1, 0, d3d9Fmt, D3DPOOL_DEFAULT,
                                                     &m_pDepthUploadTex9, nullptr ) ) || m_pDepthUploadTex9 == nullptr )
             {
+                ReleaseInterface( m_pDepthUploadTex9 );
+                return false;
+            }
+            if ( FAILED( m_pDevice9->CreateTexture( m_uiSourceWidth, m_uiSourceHeight, 1, 0, d3d9Fmt, D3DPOOL_SYSTEMMEM,
+                                                    &m_pDepthUploadSys9, nullptr ) ) || m_pDepthUploadSys9 == nullptr )
+            {
+                ReleaseInterface( m_pDepthUploadSys9 );
                 ReleaseInterface( m_pDepthUploadTex9 );
                 return false;
             }
@@ -291,7 +411,7 @@ bool CMtaBridge::CreateDepthUploadTargets()
         snprintf( routeLine, sizeof( routeLine ),
                   "MTA bridge: %s, so every frame that wants a D3D9 depth copy pays a staging readback under a %s lock",
                   pShareStepRefused != nullptr ? pShareStepRefused : "no shared depth surface",
-                  m_bDepthUploadDynamic ? "dynamic" : "managed" );
+                  m_bDepthUploadDynamic ? "dynamic" : "default-pool UpdateTexture" );
         MtaDebugRecord( routeLine );
     }
 
@@ -310,7 +430,7 @@ bool CMtaBridge::CreateDepthUploadTargets()
         staging.Height = m_uiSourceHeight;
         staging.MipLevels = 1;
         staging.ArraySize = 1;
-        staging.Format = rtFmt;
+        staging.Format = useR32F ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
         staging.SampleDesc.Count = 1;
         staging.Usage = D3D11_USAGE_STAGING;
         staging.BindFlags = 0;
@@ -318,10 +438,13 @@ bool CMtaBridge::CreateDepthUploadTargets()
         if ( FAILED( m_pDevice->CreateTexture2D( &staging, nullptr, &m_pDepthStaging11 ) ) || m_pDepthStaging11 == nullptr )
         {
             ReleaseInterface( m_pDepthStaging11 );
+            ReleaseInterface( m_pDepthUploadSys9 );
             ReleaseInterface( m_pDepthUploadTex9 );
             ReleaseInterface( m_pDepthConvertSRV11 );
             ReleaseInterface( m_pDepthConvertRTV11 );
             ReleaseInterface( m_pDepthConvertRT11 );
+            ReleaseInterface( m_pDepthRgbaRTV11 );
+            ReleaseInterface( m_pDepthRgbaRT11 );
             m_bDepthUploadDynamic = false;
             m_bDepthShared11 = false;
             MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthShared, false );
@@ -347,6 +470,9 @@ bool CMtaBridge::ConvertStdZDepthToRT11( RwRaster* pDepthBuffer )
 
     if ( !CreateDepthUploadTargets() )
         return false;
+    const bool needsRgbaEncode = m_pDepthRgbaRT11 != nullptr;
+    if ( needsRgbaEncode && ( m_pDepthRgbaRTV11 == nullptr || m_pDepthRgbaEncodePS11 == nullptr ) )
+        return false;
 
     // Save DX11 pipeline bindings and unbind DSV to avoid read-while-write hazard on depth SRV.
     ID3D11RenderTargetView* prevRTVs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
@@ -359,6 +485,9 @@ bool CMtaBridge::ConvertStdZDepthToRT11( RwRaster* pDepthBuffer )
 
     ID3D11VertexShader* prevVS = nullptr;
     ID3D11PixelShader* prevPS = nullptr;
+    ID3D11HullShader* prevHullShader = nullptr;
+    ID3D11DomainShader* prevDomainShader = nullptr;
+    ID3D11GeometryShader* prevGeometryShader = nullptr;
     ID3D11ShaderResourceView* prevPS0 = nullptr;
     ID3D11SamplerState* prevSamp0 = nullptr;
     ID3D11BlendState* prevBS = nullptr;
@@ -372,6 +501,9 @@ bool CMtaBridge::ConvertStdZDepthToRT11( RwRaster* pDepthBuffer )
 
     m_pContext->VSGetShader( &prevVS, nullptr, nullptr );
     m_pContext->PSGetShader( &prevPS, nullptr, nullptr );
+    m_pContext->HSGetShader( &prevHullShader, nullptr, nullptr );
+    m_pContext->DSGetShader( &prevDomainShader, nullptr, nullptr );
+    m_pContext->GSGetShader( &prevGeometryShader, nullptr, nullptr );
     m_pContext->PSGetShaderResources( 0, 1, &prevPS0 );
     m_pContext->PSGetSamplers( 0, 1, &prevSamp0 );
     m_pContext->OMGetBlendState( &prevBS, prevBlendFactor, &prevSampleMask );
@@ -390,6 +522,9 @@ bool CMtaBridge::ConvertStdZDepthToRT11( RwRaster* pDepthBuffer )
     m_pContext->RSSetViewports( 1, &vp );
     m_pContext->IASetInputLayout( nullptr );
     m_pContext->IASetPrimitiveTopology( D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST );
+    m_pContext->HSSetShader( nullptr, nullptr, 0 );
+    m_pContext->DSSetShader( nullptr, nullptr, 0 );
+    m_pContext->GSSetShader( nullptr, nullptr, 0 );
     m_pContext->VSSetShader( m_pFullscreenVS11, nullptr, 0 );
     m_pContext->PSSetShader( m_pDepthConvertPS11, nullptr, 0 );
     m_pContext->PSSetShaderResources( 0, 1, &revDepthSRV );
@@ -399,6 +534,15 @@ bool CMtaBridge::ConvertStdZDepthToRT11( RwRaster* pDepthBuffer )
     m_pContext->OMSetDepthStencilState( m_pNoDepthState11, 0 );
     m_pContext->RSSetState( m_pNoCullState11 );
     m_pContext->Draw( 3, 0 );
+
+    // The D3D9 upload route needs base-255 encoded depth; it reads the same reversed-Z source into its own target,
+    // while the scalar R32F target above remains the replay SRV on every device.
+    if ( needsRgbaEncode )
+    {
+        m_pContext->OMSetRenderTargets( 1, &m_pDepthRgbaRTV11, nullptr );
+        m_pContext->PSSetShader( m_pDepthRgbaEncodePS11, nullptr, 0 );
+        m_pContext->Draw( 3, 0 );
+    }
 
     m_pContext->PSSetShaderResources( 0, 1, &nullSRV );
     m_pContext->OMSetRenderTargets( D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, prevRTVs, prevDSV );
@@ -411,6 +555,9 @@ bool CMtaBridge::ConvertStdZDepthToRT11( RwRaster* pDepthBuffer )
     m_pContext->RSSetViewports( numVP, prevVPs );
     m_pContext->VSSetShader( prevVS, nullptr, 0 );
     m_pContext->PSSetShader( prevPS, nullptr, 0 );
+    m_pContext->HSSetShader( prevHullShader, nullptr, 0 );
+    m_pContext->DSSetShader( prevDomainShader, nullptr, 0 );
+    m_pContext->GSSetShader( prevGeometryShader, nullptr, 0 );
     m_pContext->PSSetShaderResources( 0, 1, &prevPS0 );
     m_pContext->PSSetSamplers( 0, 1, &prevSamp0 );
     m_pContext->OMSetBlendState( prevBS, prevBlendFactor, prevSampleMask );
@@ -423,6 +570,9 @@ bool CMtaBridge::ConvertStdZDepthToRT11( RwRaster* pDepthBuffer )
     ReleaseInterface( prevDSV );
     ReleaseInterface( prevVS );
     ReleaseInterface( prevPS );
+    ReleaseInterface( prevHullShader );
+    ReleaseInterface( prevDomainShader );
+    ReleaseInterface( prevGeometryShader );
     ReleaseInterface( prevPS0 );
     ReleaseInterface( prevSamp0 );
     ReleaseInterface( prevBS );
@@ -434,7 +584,7 @@ bool CMtaBridge::ConvertStdZDepthToRT11( RwRaster* pDepthBuffer )
 }
 
 // The readback half of the depth path. It costs a staging copy plus a map and a lock, so it runs only for a D3D9 target
-// that is going to receive the result; the shader side reads m_pDepthConvertSRV11 straight off the GPU.
+// that is going to receive the result; the shader side reads the scalar m_pDepthConvertSRV11 straight off the GPU.
 bool CMtaBridge::UploadStdZDepthToD3D9Texture()
 {
     const MtaPerf::ScopedTimer perfStdZUpload( MtaPerf::TimerMetric::DepthStdZUploadTotal );
@@ -454,7 +604,10 @@ bool CMtaBridge::UploadStdZDepthToD3D9Texture()
     if ( m_pDepthStaging11 == nullptr )
         return false;
 
-    m_pContext->CopyResource( m_pDepthStaging11, m_pDepthConvertRT11 );
+    ID3D11Texture2D* pUploadSource = ( m_pDepthRgbaRT11 != nullptr ) ? m_pDepthRgbaRT11 : m_pDepthConvertRT11;
+    if ( pUploadSource == nullptr )
+        return false;
+    m_pContext->CopyResource( m_pDepthStaging11, pUploadSource );
     D3D11_MAPPED_SUBRESOURCE mapped{};
     const HRESULT hrMap = m_pContext->Map( m_pDepthStaging11, 0, D3D11_MAP_READ, 0, &mapped );
     // A map that succeeded stays held until it is released, so a map that returned no data pointer is released before
@@ -466,10 +619,12 @@ bool CMtaBridge::UploadStdZDepthToD3D9Texture()
         return false;
     }
 
+    IDirect3DTexture9* const pUploadDst = ( m_pDepthUploadSys9 != nullptr ) ? m_pDepthUploadSys9 : m_pDepthUploadTex9;
     D3DLOCKED_RECT locked9{};
     bool ok = false;
-    const bool bLocked9 = SUCCEEDED( m_pDepthUploadTex9->LockRect( 0, &locked9, nullptr,
-                                                                    m_bDepthUploadDynamic ? D3DLOCK_DISCARD : 0 ) );
+    const bool bLocked9 = SUCCEEDED( pUploadDst->LockRect( 0, &locked9, nullptr,
+                                                          ( pUploadDst == m_pDepthUploadTex9 && m_bDepthUploadDynamic )
+                                                              ? D3DLOCK_DISCARD : 0 ) );
     if ( bLocked9 && locked9.pBits != nullptr )
     {
         const size_t rowBytes = static_cast<size_t>( m_uiSourceWidth ) * 4u;
@@ -477,34 +632,23 @@ bool CMtaBridge::UploadStdZDepthToD3D9Texture()
         {
             const unsigned char* src = static_cast<const unsigned char*>( mapped.pData );
             unsigned char* dst = static_cast<unsigned char*>( locked9.pBits );
-            if ( m_DepthUploadFormat9 == D3DFMT_R32F )
-            {
-                for ( unsigned int y = 0; y < m_uiSourceHeight; ++y )
-                    std::memcpy( dst + static_cast<size_t>( y ) * locked9.Pitch, src + static_cast<size_t>( y ) * mapped.RowPitch, rowBytes );
-            }
-            else
-            {
-                // Swizzle DXGI RGBA8 -> D3DFMT_A8R8G8B8 (BGRA).
-                for ( unsigned int y = 0; y < m_uiSourceHeight; ++y )
-                {
-                    const unsigned char* sRow = src + static_cast<size_t>( y ) * mapped.RowPitch;
-                    unsigned char* dRow = dst + static_cast<size_t>( y ) * locked9.Pitch;
-                    MtaPixelPack::SwapRedBlueRow( sRow, dRow, m_uiSourceWidth );
-                }
-            }
+            for ( unsigned int y = 0; y < m_uiSourceHeight; ++y )
+                std::memcpy( dst + static_cast<size_t>( y ) * locked9.Pitch, src + static_cast<size_t>( y ) * mapped.RowPitch, rowBytes );
             ok = true;
         }
     }
     // A lock that succeeded stays held until it is released, so the unlock sits outside the copy branch: a lock that
     // returned no data pointer would otherwise hold the texture against every later lock on it.
     if ( bLocked9 )
-        m_pDepthUploadTex9->UnlockRect( 0 );
+        pUploadDst->UnlockRect( 0 );
     m_pContext->Unmap( m_pDepthStaging11, 0 );
+    if ( ok && m_pDepthUploadSys9 != nullptr )
+        ok = SUCCEEDED( m_pDevice9->UpdateTexture( m_pDepthUploadSys9, m_pDepthUploadTex9 ) );
     return ok;
 }
 
 // Caller owns the active BeginScene/EndScene bracket so depth uploads never trigger extra DoPreFramePulse/SaveReadableDepthBuffer.
-bool CMtaBridge::UploadDepthToD3D9Surface( IDirect3DSurface9* pTargetDSV )
+bool CMtaBridge::UploadDepthToD3D9Surface( IDirect3DSurface9* pTargetDSV, IDirect3DSurface9* pSecondTargetDSV )
 {
     const MtaPerf::ScopedTimer perfDepthUploadSurface( MtaPerf::TimerMetric::DepthUploadSurfaceTotal );
     if ( pTargetDSV == nullptr || m_pDevice9 == nullptr || m_pDepthUploadTex9 == nullptr || m_pDepthUploadPS9 == nullptr )
@@ -535,18 +679,26 @@ bool CMtaBridge::UploadDepthToD3D9Surface( IDirect3DSurface9* pTargetDSV )
         pBackBuffer->Release();
         return false;
     }
+    if ( pSecondTargetDSV != nullptr )
+    {
+        D3DSURFACE_DESC secondDesc{};
+        if ( FAILED( pSecondTargetDSV->GetDesc( &secondDesc ) ) || secondDesc.Width != bbDesc.Width ||
+             secondDesc.Height != bbDesc.Height )
+        {
+            pBackBuffer->Release();
+            return false;
+        }
+    }
 
-    // Clean state covers render/stage/sRGB; shaders, FVF, fill mode, 5 sampler states, stage-0 texture and viewport are read/restored.
+    // The snapshot covers render/stage/sampler state including sRGB; shaders, FVF/vertex declaration, stage-0 texture
+    // and viewport are restored separately below.
     IDirect3DVertexShader9* pPrevVertexShader9 = nullptr;
     IDirect3DPixelShader9* pPrevPixelShader9 = nullptr;
     IDirect3DBaseTexture9* pPrevTexture9 = nullptr;
+    IDirect3DVertexDeclaration9* pPrevVertexDecl9 = nullptr;
     DWORD prevFvf = 0;
-    DWORD prevFillMode = D3DFILL_SOLID;
-    DWORD prevMinFilter = 0;
-    DWORD prevMagFilter = 0;
-    DWORD prevMipFilter = 0;
-    DWORD prevAddressU = 0;
-    DWORD prevAddressV = 0;
+    MtaD3D9BracketState savedBracketState;
+    CaptureMtaD3D9BracketState( m_pDevice9, savedBracketState );
     D3DVIEWPORT9 vpSaved{};
     HRESULT hrReadFirst = S_OK;
     char failedReadNames[128] = {};
@@ -567,16 +719,14 @@ bool CMtaBridge::UploadDepthToD3D9Surface( IDirect3DSurface9* pTargetDSV )
         }
         return false;
     };
+    noteRead( savedBracketState.firstReadFailure,
+              savedBracketState.firstReadFailureName != nullptr ? savedBracketState.firstReadFailureName
+                                                               : "render/stage/sampler state" );
     const bool bPrevVertexShader = noteRead( m_pDevice9->GetVertexShader( &pPrevVertexShader9 ), "vertex shader" );
     const bool bPrevPixelShader = noteRead( m_pDevice9->GetPixelShader( &pPrevPixelShader9 ), "pixel shader" );
     const bool bPrevTexture = noteRead( m_pDevice9->GetTexture( 0, &pPrevTexture9 ), "stage 0 texture" );
     const bool bPrevFvf = noteRead( m_pDevice9->GetFVF( &prevFvf ), "FVF" );
-    const bool bPrevFillMode = noteRead( m_pDevice9->GetRenderState( D3DRS_FILLMODE, &prevFillMode ), "fill mode" );
-    const bool bPrevMinFilter = noteRead( m_pDevice9->GetSamplerState( 0, D3DSAMP_MINFILTER, &prevMinFilter ), "min filter" );
-    const bool bPrevMagFilter = noteRead( m_pDevice9->GetSamplerState( 0, D3DSAMP_MAGFILTER, &prevMagFilter ), "mag filter" );
-    const bool bPrevMipFilter = noteRead( m_pDevice9->GetSamplerState( 0, D3DSAMP_MIPFILTER, &prevMipFilter ), "mip filter" );
-    const bool bPrevAddressU = noteRead( m_pDevice9->GetSamplerState( 0, D3DSAMP_ADDRESSU, &prevAddressU ), "address U" );
-    const bool bPrevAddressV = noteRead( m_pDevice9->GetSamplerState( 0, D3DSAMP_ADDRESSV, &prevAddressV ), "address V" );
+    const bool bPrevVertexDecl = noteRead( m_pDevice9->GetVertexDeclaration( &pPrevVertexDecl9 ), "vertex declaration" );
     const bool bPrevViewport = noteRead( m_pDevice9->GetViewport( &vpSaved ), "viewport" );
 
     if ( SUCCEEDED( hrReadFirst ) )
@@ -619,12 +769,19 @@ bool CMtaBridge::UploadDepthToD3D9Surface( IDirect3DSurface9* pTargetDSV )
     record( m_pDevice9->SetRenderState( D3DRS_ZENABLE, D3DZB_TRUE ) );
     record( m_pDevice9->SetRenderState( D3DRS_ZWRITEENABLE, TRUE ) );
     record( m_pDevice9->SetRenderState( D3DRS_ZFUNC, D3DCMP_ALWAYS ) );
+    record( m_pDevice9->SetRenderState( D3DRS_DEPTHBIAS, 0 ) );
+    record( m_pDevice9->SetRenderState( D3DRS_SLOPESCALEDEPTHBIAS, 0 ) );
+    record( m_pDevice9->SetRenderState( D3DRS_CLIPPLANEENABLE, 0 ) );
     record( m_pDevice9->SetRenderState( D3DRS_ALPHATESTENABLE, FALSE ) );
     record( m_pDevice9->SetRenderState( D3DRS_ALPHABLENDENABLE, FALSE ) );
     record( m_pDevice9->SetRenderState( D3DRS_STENCILENABLE, FALSE ) );
     record( m_pDevice9->SetRenderState( D3DRS_CULLMODE, D3DCULL_NONE ) );
     record( m_pDevice9->SetRenderState( D3DRS_SCISSORTESTENABLE, FALSE ) );
     record( m_pDevice9->SetRenderState( D3DRS_FOGENABLE, FALSE ) );
+    record( m_pDevice9->SetRenderState( D3DRS_SRGBWRITEENABLE, FALSE ) );
+    record( m_pDevice9->SetSamplerState( 0, D3DSAMP_SRGBTEXTURE, FALSE ) );
+    record( m_pDevice9->SetTextureStageState( 0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE ) );
+    record( m_pDevice9->SetTextureStageState( 0, D3DTSS_TEXCOORDINDEX, 0 ) );
     record( m_pDevice9->SetSamplerState( 0, D3DSAMP_MINFILTER, D3DTEXF_POINT ) );
     record( m_pDevice9->SetSamplerState( 0, D3DSAMP_MAGFILTER, D3DTEXF_POINT ) );
     record( m_pDevice9->SetSamplerState( 0, D3DSAMP_MIPFILTER, D3DTEXF_NONE ) );
@@ -644,35 +801,44 @@ bool CMtaBridge::UploadDepthToD3D9Surface( IDirect3DSurface9* pTargetDSV )
     HRESULT hrDepthQuad = E_FAIL;
     if ( SUCCEEDED( hrBeforeDraw ) )
         hrDepthQuad = m_pDevice9->DrawPrimitiveUP( D3DPT_TRIANGLESTRIP, 2, quad, sizeof( SScreenVertex ) );
+    bool bSecondTargetOk = true;
+    if ( pSecondTargetDSV != nullptr )
+    {
+        const HRESULT hrSecondBind = m_pDevice9->SetDepthStencilSurface( pSecondTargetDSV );
+        record( hrSecondBind );
+        HRESULT hrSecondDraw = E_FAIL;
+        if ( SUCCEEDED( hrBeforeDraw ) && SUCCEEDED( hrSecondBind ) )
+            hrSecondDraw = m_pDevice9->DrawPrimitiveUP( D3DPT_TRIANGLESTRIP, 2, quad, sizeof( SScreenVertex ) );
+        bSecondTargetOk = SUCCEEDED( hrSecondBind ) && SUCCEEDED( hrSecondDraw );
+        if ( FAILED( hrSecondDraw ) && SUCCEEDED( hrDepthQuad ) )
+            hrDepthQuad = hrSecondDraw;
+    }
     record( m_pDevice9->SetTexture( 0, nullptr ) );
     record( m_pDevice9->SetPixelShader( nullptr ) );
-    // Restore this bracket's own slots whatever the draw returned; the clean write owns the rest. Skip any slot whose read failed.
+    // Restore this bracket's own slots plus the exact render/stage/sampler snapshot; a failed read skips its slot.
     if ( bPrevViewport )
         record( m_pDevice9->SetViewport( &vpSaved ) );
     if ( bPrevVertexShader )
         record( m_pDevice9->SetVertexShader( pPrevVertexShader9 ) );
     if ( bPrevPixelShader )
         record( m_pDevice9->SetPixelShader( pPrevPixelShader9 ) );
-    if ( bPrevFvf )
+    if ( bPrevVertexDecl )
+        record( m_pDevice9->SetVertexDeclaration( pPrevVertexDecl9 ) );
+    else if ( bPrevFvf )
         record( m_pDevice9->SetFVF( prevFvf ) );
-    if ( bPrevFillMode )
-        record( m_pDevice9->SetRenderState( D3DRS_FILLMODE, prevFillMode ) );
-    if ( bPrevMinFilter )
-        record( m_pDevice9->SetSamplerState( 0, D3DSAMP_MINFILTER, prevMinFilter ) );
-    if ( bPrevMagFilter )
-        record( m_pDevice9->SetSamplerState( 0, D3DSAMP_MAGFILTER, prevMagFilter ) );
-    if ( bPrevMipFilter )
-        record( m_pDevice9->SetSamplerState( 0, D3DSAMP_MIPFILTER, prevMipFilter ) );
-    if ( bPrevAddressU )
-        record( m_pDevice9->SetSamplerState( 0, D3DSAMP_ADDRESSU, prevAddressU ) );
-    if ( bPrevAddressV )
-        record( m_pDevice9->SetSamplerState( 0, D3DSAMP_ADDRESSV, prevAddressV ) );
     if ( bPrevTexture )
         record( m_pDevice9->SetTexture( 0, pPrevTexture9 ) );
+    const HRESULT hrBracketRestore = RestoreMtaD3D9BracketState( m_pDevice9, savedBracketState );
+    record( hrBracketRestore );
     ReleaseInterface( pPrevVertexShader9 );
     ReleaseInterface( pPrevPixelShader9 );
     ReleaseInterface( pPrevTexture9 );
-    record( ApplyCleanD3D9RenderState9() );
+    ReleaseInterface( pPrevVertexDecl9 );
+    if ( FAILED( savedBracketState.firstReadFailure ) || FAILED( hrBracketRestore ) )
+    {
+        if ( g_pStateMgr != nullptr )
+            g_pStateMgr->InvalidateStateCache();
+    }
     if ( SUCCEEDED( hrFirstRefused ) )
     {
         m_bDepthUploadStateReported = false;
@@ -686,7 +852,7 @@ bool CMtaBridge::UploadDepthToD3D9Surface( IDirect3DSurface9* pTargetDSV )
         m_bDepthUploadStateReported = MtaDebugError( line );
     }
 
-    return SUCCEEDED( hrBeforeDraw ) && SUCCEEDED( hrDepthQuad );
+    return SUCCEEDED( hrBeforeDraw ) && SUCCEEDED( hrDepthQuad ) && bSecondTargetOk;
 }
 
 bool CMtaBridge::UpdateStdZDepthSRV( RwRaster* pDepthBuffer )

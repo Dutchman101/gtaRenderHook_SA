@@ -110,12 +110,23 @@ void CMtaBridge::Shutdown()
     ReleaseDepthTargets();
 
     ReleaseInterface( m_pDepthUploadPS9 );
+    ReleaseInterface( m_pFrameSwapPS9 );
+    ReleaseInterface( m_pSharedOpaquePS11 );
+    ReleaseInterface( m_pSharedRTV11 );
+    ReleaseInterface( m_pSharedOpaque );
+    ReleaseInterface( m_pSharedUploadSRV11 );
+    ReleaseInterface( m_pSharedUploadSource );
+    ReleaseInterface( m_pFrameStagingSys9 );
+    ReleaseInterface( m_pDepthUploadSys9 );
     ReleaseInterface( m_pPointSampler11 );
     ReleaseInterface( m_pOpaqueBlend11 );
     ReleaseInterface( m_pNoDepthState11 );
     ReleaseInterface( m_pNoCullState11 );
     ReleaseInterface( m_pFullscreenVS11 );
     ReleaseInterface( m_pDepthConvertPS11 );
+    ReleaseInterface( m_pDepthRgbaEncodePS11 );
+    ReleaseInterface( m_pReadbackConvertPS11 );
+    ReleaseMtaRowCopyPool( m_pRowCopyPool );
 
     ReleaseInterface( m_pDevice9 );
     ReleaseInterface( m_pD3D9 );
@@ -133,6 +144,12 @@ void CMtaBridge::Shutdown()
     m_bActive = false;
     m_bDeviceLost = false;
     m_bSwizzle = false;
+    m_bSwapOnSample = false;
+    m_bFrameTextureOpaqueFormat = false;
+    m_bFrameTextureUploaded = false;
+    m_bFrameSwapCompileFailed = false;
+    m_bSharedOpaqueFallbackReported = false;
+    m_bExtendedDevice = false;
     // Reset to the value the next create needs rather than to the one the last session ended on, so neither an interval
     // this session ran with nor a request that arrived during it carries into the next one.
     m_bVSync = false;
@@ -156,7 +173,9 @@ void CMtaBridge::Shutdown()
     m_bWindowGateSkippedReported = false;
     m_bStateRestoreFailedReported = false;
     m_bSequenceBracketFailedReported = false;
+    m_bSequenceCriticalStateReported = false;
     m_bDepthUploadStateReported = false;
+    m_bDepthUploadStateReadReported = false;
     m_bPresentStateRestoreFailedReported = false;
     m_bPresentStateReadFailedReported = false;
     m_bSequenceStateReadFailedReported = false;
@@ -165,10 +184,12 @@ void CMtaBridge::Shutdown()
     m_bPassDepthSurfaceReported = false;
     m_bEntityCallbackOrderRecorded = false;
     m_bEntityCallbacksUndecidedReported = false;
+    m_bEffectWrapperShapeReported = false;
     m_bWindowRefusalReported = false;
     m_bDeviceBackBufferReported = false;
     m_bTargetBindReported = false;
     m_bDepthAttachRefusedReported = false;
+    m_bPreDrawDepthAttachRefusedReported = false;
     m_bFrameClearReported = false;
     m_bPresentRefusedReported = false;
     m_iFrameRouteReported = -1;
@@ -235,12 +256,14 @@ void CMtaBridge::ResetReportFlags()
     m_bDeviceBackBufferReported             = false;
     m_bTargetBindReported                   = false;
     m_bDepthAttachRefusedReported           = false;
+    m_bPreDrawDepthAttachRefusedReported    = false;
     m_bFrameClearReported                   = false;
     m_bPresentRefusedReported               = false;
     m_bTargetRebuildReported                = false;
     m_bWindowGateSkippedReported            = false;
     m_bStateRestoreFailedReported           = false;
     m_bSequenceBracketFailedReported        = false;
+    m_bSequenceCriticalStateReported        = false;
     m_bDepthUploadStateReported             = false;
     m_bDepthUploadStateReadReported         = false;
     m_bTransformRestoreFailedReported       = false;
@@ -248,9 +271,14 @@ void CMtaBridge::ResetReportFlags()
     m_bPresentStateReadFailedReported       = false;
     m_bSequenceStateReadFailedReported      = false;
     m_bSequenceReadbackFailedReported       = false;
+    m_bReadbackGpuFallbackReported          = false;
+    m_bRowCopyPoolAllocationReported        = false;
+    m_bRowCopyPoolWorkReported              = false;
     m_bCleanPassStateReported               = false;
     m_bPassDepthSurfaceReported             = false;
     m_bEntityCallbacksUndecidedReported     = false;
+    m_bEffectWrapperShapeReported           = false;
+    m_bSharedOpaqueFallbackReported         = false;
 }
 
 void CMtaBridge::ReleaseTargets()
@@ -260,22 +288,45 @@ void CMtaBridge::ReleaseTargets()
     ReleaseInterface( m_pDefaultDSV9 );
     ReleaseInterface( m_pReadbackSurf9 );
     ReleaseInterface( m_pTexture9 );
+    ReleaseInterface( m_pFrameStagingSys9 );
     m_bFrameTextureDynamic = false;
+    m_bFrameTextureOpaqueFormat = false;
+    m_bFrameTextureUploaded = false;
     // After the 9 side: the share is what that texture was opened on, so the opener goes first.
     ReleaseInterface( m_pShared );
+    ReleaseInterface( m_pSharedRTV11 );
+    ReleaseInterface( m_pSharedOpaque );
+    ReleaseInterface( m_pSharedUploadSRV11 );
+    ReleaseInterface( m_pSharedUploadSource );
     ReleaseInterface( m_pStaging );
+    ReleaseInterface( m_pReadbackRawSRV11 );
+    ReleaseInterface( m_pReadbackStaging11 );
+    ReleaseInterface( m_pReadbackRaw11 );
     ReleaseInterface( m_pBackBuffer );
     // Released here too: recovery skips the depth group's release. The depth format record stays to gate its rebuild.
     ReleaseInterface( m_pDepthUploadTex9 );
+    ReleaseInterface( m_pDepthUploadSys9 );
     m_bDepthUploadDynamic = false;
     m_bDepthShared11 = false;
     MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthShared, false );
     MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthUploadDynamic, false );
     m_TextureFormat = D3DFMT_UNKNOWN;
     m_bSwizzle = false;
+    m_bSwapOnSample = false;
     // Cleared with the share, so the frame branch never answers for a texture that no longer exists.
     m_bShared = false;
     MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameShared, false );
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameTextureDynamic, false );
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameTextureOpaque, false );
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameSwizzle, false );
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameSwapOnSample, false );
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameReadbackLock, false );
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameReadbackStaging, false );
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameReadbackThreaded, false );
+    MtaPerf::SetFlag( MtaPerf::RouteFlag::FrameUploadThreaded, false );
+    // No live surface remains, so the record must not agree with the next frame's size and suppress its rebuild.
+    m_uiSurfaceWidth = 0;
+    m_uiSurfaceHeight = 0;
     m_bTextureHasFrame = false;
     ResetReportFlags();
 }
@@ -285,8 +336,11 @@ void CMtaBridge::ReleaseDepthTargets()
     ReleaseInterface( m_pDepthConvertSRV11 );
     ReleaseInterface( m_pDepthConvertRTV11 );
     ReleaseInterface( m_pDepthConvertRT11 );
+    ReleaseInterface( m_pDepthRgbaRTV11 );
+    ReleaseInterface( m_pDepthRgbaRT11 );
     ReleaseInterface( m_pDepthStaging11 );
     ReleaseInterface( m_pDepthUploadTex9 );
+    ReleaseInterface( m_pDepthUploadSys9 );
     m_bDepthUploadDynamic = false;
     m_bDepthShared11 = false;
     MtaPerf::SetFlag( MtaPerf::RouteFlag::DepthShared, false );

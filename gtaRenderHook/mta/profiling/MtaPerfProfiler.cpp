@@ -91,6 +91,25 @@ namespace MtaPerf
         interval_.NoteReadabilitySite( site );
     }
 
+    void Profiler::NoteFrameInterval() noexcept
+    {
+        const auto now = HighResolutionClock::Now();
+        if ( !now )
+        {
+            lastFrameStart_.reset();
+            return;
+        }
+        // Measured between frame starts, so the sample spans the whole frame including its present.
+        if ( lastFrameStart_ )
+            interval_.AddTimer( TimerMetric::FrameInterval, HighResolutionClock::Elapsed( *lastFrameStart_, *now ) );
+        lastFrameStart_ = *now;
+    }
+
+    void Profiler::ResetFrameInterval() noexcept
+    {
+        lastFrameStart_.reset();
+    }
+
     bool Profiler::RecordFrame() noexcept
     {
         route_.IncrementFrame();

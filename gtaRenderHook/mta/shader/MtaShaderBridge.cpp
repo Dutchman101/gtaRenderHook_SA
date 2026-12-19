@@ -74,6 +74,8 @@ void CMtaShaderBridge::Initialize( ID3D11Device* pDevice, ID3D11DeviceContext* p
         return;
 
     m_pImpl->ReleaseAll();
+    // A re-initialized bridge starts a new frame timeline, so the first frame must not measure the absent gap.
+    MtaPerf::ResetFrameInterval();
     m_pImpl->device = pDevice;
     m_pImpl->context = pContext;
     if ( m_pImpl->device ) m_pImpl->device->AddRef();
@@ -113,6 +115,7 @@ void CMtaShaderBridge::BeginFrame()
     if ( m_pImpl == nullptr )
         return;
 
+    MtaPerf::NoteFrameInterval();
     MtaPerf::OnFrameBoundary( g_shaderBridgeRecordSink );
 
     m_pImpl->ClearQueuedDraws();
@@ -199,10 +202,13 @@ void CMtaShaderBridge::BeginFrame()
         if ( nowMs - it->second.lastUsedMs > kTextureIdleMs )
         {
             ++prunedThisFrame;
+            ReleaseCom( it->second.srv11Srgb );
             ReleaseCom( it->second.srv11 );
             ReleaseCom( it->second.tex11 );
             ReleaseCom( it->second.sysSurf9 );
+            ReleaseCom( it->second.srcSurf9 );
             ReleaseCom( it->second.shared9Surf );
+            m_pImpl->ForgetLastMirrorEntry( it->first );
             // The entry's reference on its own key, given back at the same point the entry is dropped.
             it->first->Release();
             it = m_pImpl->texCache.erase( it );
@@ -248,13 +254,16 @@ CMtaShaderBridge::ScopedEntityContext::ScopedEntityContext( const MtaAlphaEntity
                                                g_validationEpoch, MtaPerf::ReadabilitySite::EntityContext );
     if ( rwVtbl == nullptr )
         return;
+    const uintptr_t setEntity = rwVtbl[kRwSlotSetClientEntity];
+    if ( setEntity == 0u || !IsMtaExecutableAddress( setEntity ) )
+        return;
 
     const uintptr_t rwBase = reinterpret_cast<uintptr_t>( pRW );
     m_prev.pClientEntity = *reinterpret_cast<void* const*>( rwBase + kRwOffClientEntity );
     m_prev.usModelId     = *reinterpret_cast<const unsigned short*>( rwBase + kRwOffModelId );
     m_prev.iTypeMask     = *reinterpret_cast<const int*>( rwBase + kRwOffTypeMask );
     using TSetEntityFn = void ( __thiscall * )( void*, void*, unsigned short, int );
-    reinterpret_cast<TSetEntityFn>( rwVtbl[kRwSlotSetClientEntity] )( pRW, info.pClientEntity, info.usModelId, info.iTypeMask );
+    reinterpret_cast<TSetEntityFn>( setEntity )( pRW, info.pClientEntity, info.usModelId, info.iTypeMask );
     m_bActive = true;
 }
 
@@ -297,8 +306,17 @@ CMtaShaderBridge::ScopedEntityContext::~ScopedEntityContext()
         return;
     }
 
+    const uintptr_t setEntity = rwVtbl[kRwSlotSetClientEntity];
+    if ( setEntity == 0u || !IsMtaExecutableAddress( setEntity ) )
+    {
+        if ( CMtaShaderBridge::Instance().m_pImpl != nullptr )
+            CMtaShaderBridge::Instance().m_pImpl->ReportReplayIssue(
+                ReplayIssueEntityContextRestore,
+                "the renderware SetClientEntity slot is not an executable code address, so the previous entity context could not be handed back" );
+        return;
+    }
     using TSetEntityFn = void ( __thiscall * )( void*, void*, unsigned short, int );
-    reinterpret_cast<TSetEntityFn>( rwVtbl[kRwSlotSetClientEntity] )( pRW, m_prev.pClientEntity, m_prev.usModelId, m_prev.iTypeMask );
+    reinterpret_cast<TSetEntityFn>( setEntity )( pRW, m_prev.pClientEntity, m_prev.usModelId, m_prev.iTypeMask );
 }
 
 const MtaShaderItemLayersView* CMtaShaderBridge::ResolveAppliedShader( RwRaster* pRaster )
@@ -313,10 +331,13 @@ const MtaShaderItemLayersView* CMtaShaderBridge::ResolveAppliedShader( RwRaster*
         ReadMethodTable( pRIM, sizeof( void* ), kRimSlotGetAppliedShader, g_validationEpoch );
     if ( rimVtbl == nullptr )
         return nullptr;
+    const uintptr_t getApplied = rimVtbl[kRimSlotGetAppliedShader];
+    if ( getApplied == 0u || !IsMtaExecutableAddress( getApplied ) )
+        return nullptr;
 
     void* pD3DData = ( pRaster != nullptr ) ? static_cast<void*>( GetD3D1XRaster( pRaster )->resourse ) : nullptr;
     using TGetAppliedFn = const MtaShaderItemLayersView* ( __thiscall * )( void*, void* );
-    const auto* layers = reinterpret_cast<TGetAppliedFn>( rimVtbl[kRimSlotGetAppliedShader] )( pRIM, pD3DData );
+    const auto* layers = reinterpret_cast<TGetAppliedFn>( getApplied )( pRIM, pD3DData );
     if ( layers == nullptr )
         return nullptr;
     if ( layers->pBase == nullptr && layers->pLayerBegin == layers->pLayerEnd )
@@ -373,10 +394,10 @@ bool CMtaShaderBridge::QueueIndexedMeshDraw( RwRaster*                      pOri
     baseGeo.startIndex = startIndex;
     baseGeo.baseVertex = baseVertex;
     baseGeo.indexed = true;
+    const size_t boneBase = m_pImpl->skinBoneArena.size();
     if ( vertexFormat == EMtaVertexFormat::Skin && pSkinBoneMatrices64x4x3 != nullptr )
     {
         // Copied once for every pass of this draw: the passes share the base offset, so a bone set outlives exactly them.
-        const size_t boneBase = m_pImpl->skinBoneArena.size();
         m_pImpl->skinBoneArena.resize( boneBase + kSkinBoneCount );
         std::memcpy( m_pImpl->skinBoneArena.data() + boneBase, pSkinBoneMatrices64x4x3,
                      kSkinBoneCount * sizeof( RwMatrix4x3 ) );
@@ -384,6 +405,10 @@ bool CMtaShaderBridge::QueueIndexedMeshDraw( RwRaster*                      pOri
         baseGeo.boneOffset = static_cast<uint32_t>( boneBase );
     }
 
+    // False at item entry so the first capture refreshes the per-draw render state/texture snapshot; later passes of
+    // the same item then reuse the snapshot the prior capture restored. Leaving it true across items would restore the
+    // previous item's texture bindings when native draws changed state between items.
+    m_pImpl->foundStateAuthoritativeForItem = false;
     bool anyQueued = false;
     if ( pLayers->pBase != nullptr )
     {
@@ -397,9 +422,9 @@ bool CMtaShaderBridge::QueueIndexedMeshDraw( RwRaster*                      pOri
 
     if ( pLayers->pLayerBegin != nullptr && pLayers->pLayerEnd > pLayers->pLayerBegin )
     {
-        if ( IsReadableMem( reinterpret_cast<uintptr_t>( pLayers->pLayerBegin ),
-                            static_cast<size_t>( pLayers->pLayerEnd - pLayers->pLayerBegin ) * sizeof( void* ),
-                            MtaPerf::ReadabilitySite::CaptureItem ) )
+        if ( IsObjectSpanReadable( pLayers->pLayerBegin,
+                                   static_cast<size_t>( pLayers->pLayerEnd - pLayers->pLayerBegin ) * sizeof( void* ),
+                                   g_validationEpoch, MtaPerf::ReadabilitySite::CaptureItem ) )
         {
             for ( void* const* it = pLayers->pLayerBegin; it < pLayers->pLayerEnd; ++it )
             {
@@ -411,6 +436,9 @@ bool CMtaShaderBridge::QueueIndexedMeshDraw( RwRaster*                      pOri
             }
         }
     }
+    m_pImpl->foundStateAuthoritativeForItem = false;
+    if ( !anyQueued )
+        m_pImpl->skinBoneArena.resize( boneBase );
 
     return anyQueued;
 }
@@ -452,21 +480,48 @@ bool CMtaShaderBridge::QueueIm3DDraw( RwRaster*                      pOriginalRa
     baseGeo.vertexCount = vertexCount;
     baseGeo.indexCount = indexCount;
     baseGeo.indexed = ( pIndices != nullptr && indexCount > 0 );
-    auto inlineGeo = std::make_shared<SInlineGeometry>();
-    inlineGeo->vertices.resize( static_cast<size_t>( vertexCount ) * sizeof( RwIm3DVertex ) );
-    std::memcpy( inlineGeo->vertices.data(), pVertices, inlineGeo->vertices.size() );
+
+    const size_t vertexBase = m_pImpl->inlineVertexArena.size();
+    if ( vertexBase > 0xFFFFFFFFu ||
+         static_cast<size_t>( vertexCount ) > m_pImpl->inlineVertexArena.max_size() - vertexBase )
+        return false;
+    size_t indexBase = 0;
     if ( baseGeo.indexed )
     {
-        inlineGeo->indices.resize( indexCount );
-        std::memcpy( inlineGeo->indices.data(), pIndices, static_cast<size_t>( indexCount ) * sizeof( uint16_t ) );
+        indexBase = m_pImpl->inlineIndexArena.size();
+        if ( indexBase > 0xFFFFFFFFu ||
+             static_cast<size_t>( indexCount ) > m_pImpl->inlineIndexArena.max_size() - indexBase )
+            return false;
     }
-    baseGeo.inlineGeometry = inlineGeo;
-    MtaPerf::Increment( MtaPerf::CounterMetric::Im3dGeometryAllocs );
+
+    const size_t vertexOldCapacity = m_pImpl->inlineVertexArena.capacity();
+    const auto* pVertexBegin = static_cast<const RwIm3DVertex*>( pVertices );
+    m_pImpl->inlineVertexArena.insert( m_pImpl->inlineVertexArena.end(), pVertexBegin,
+                                       pVertexBegin + vertexCount );
+    size_t indexOldCapacity = 0;
+    if ( baseGeo.indexed )
+    {
+        indexOldCapacity = m_pImpl->inlineIndexArena.capacity();
+        const auto* pIndexBegin = static_cast<const uint16_t*>( pIndices );
+        m_pImpl->inlineIndexArena.insert( m_pImpl->inlineIndexArena.end(), pIndexBegin,
+                                          pIndexBegin + indexCount );
+    }
+    baseGeo.hasInlineGeometry = true;
+    baseGeo.inlineVertexOffset = static_cast<uint32_t>( vertexBase );
+    baseGeo.inlineIndexOffset = static_cast<uint32_t>( indexBase );
+
+    // Count arena growths rather than per-draw copies: every pass of 1 draw shares the same copied slice.
+    if ( m_pImpl->inlineVertexArena.capacity() != vertexOldCapacity )
+        MtaPerf::Increment( MtaPerf::CounterMetric::Im3dGeometryAllocs );
+    if ( baseGeo.indexed && m_pImpl->inlineIndexArena.capacity() != indexOldCapacity )
+        MtaPerf::Increment( MtaPerf::CounterMetric::Im3dGeometryAllocs );
     MtaPerf::Add( MtaPerf::CounterMetric::Im3dGeometryBytes,
-                  static_cast<std::uint64_t>( inlineGeo->vertices.size() +
-                                              inlineGeo->indices.size() * sizeof( uint16_t ) ) );
+                  static_cast<std::uint64_t>( vertexCount ) * sizeof( RwIm3DVertex ) +
+                      ( baseGeo.indexed ? static_cast<std::uint64_t>( indexCount ) * sizeof( uint16_t )
+                                        : static_cast<std::uint64_t>( 0 ) ) );
 
     const RwRGBA white{ 255, 255, 255, 255 };
+    m_pImpl->foundStateAuthoritativeForItem = false;
     bool anyQueued = false;
     if ( pLayers->pBase != nullptr )
     {
@@ -479,9 +534,9 @@ bool CMtaShaderBridge::QueueIm3DDraw( RwRaster*                      pOriginalRa
     }
     if ( pLayers->pLayerBegin != nullptr && pLayers->pLayerEnd > pLayers->pLayerBegin )
     {
-        if ( IsReadableMem( reinterpret_cast<uintptr_t>( pLayers->pLayerBegin ),
-                            static_cast<size_t>( pLayers->pLayerEnd - pLayers->pLayerBegin ) * sizeof( void* ),
-                            MtaPerf::ReadabilitySite::CaptureItem ) )
+        if ( IsObjectSpanReadable( pLayers->pLayerBegin,
+                                   static_cast<size_t>( pLayers->pLayerEnd - pLayers->pLayerBegin ) * sizeof( void* ),
+                                   g_validationEpoch, MtaPerf::ReadabilitySite::CaptureItem ) )
         {
             for ( void* const* it = pLayers->pLayerBegin; it < pLayers->pLayerEnd; ++it )
             {
@@ -492,6 +547,13 @@ bool CMtaShaderBridge::QueueIm3DDraw( RwRaster*                      pOriginalRa
                 }
             }
         }
+    }
+    m_pImpl->foundStateAuthoritativeForItem = false;
+    if ( !anyQueued )
+    {
+        m_pImpl->inlineVertexArena.resize( vertexBase );
+        if ( baseGeo.indexed )
+            m_pImpl->inlineIndexArena.resize( indexBase );
     }
     return anyQueued;
 }

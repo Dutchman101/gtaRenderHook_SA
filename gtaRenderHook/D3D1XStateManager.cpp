@@ -236,8 +236,9 @@ void CD3D1XStateManager::SetDepthClipEnable( bool enable )
 void CD3D1XStateManager::SetAlphaTestEnable( bool bEnable )
 {
     auto context = GET_D3D_CONTEXT;
-    // Disabling remembers the live type and writes the no-test marker; enabling puts it back. Both branches end in the same upload.
-    if ( !bEnable )
+    // Disabling remembers the live type when it is not already the no-test marker and writes the marker; enabling puts
+    // the remembered type back. Changed values share the same guarded upload.
+    if ( !bEnable && g_shaderRenderStateBuffer.uiAlphaTestType != 7u )
         m_currentAlphaTestType = g_shaderRenderStateBuffer.uiAlphaTestType;
     const unsigned int wanted = bEnable ? m_currentAlphaTestType : 7u;
     // Guarded like every other setter here, so an unchanged value isnt written twice; its 3 callers each change another field first.
@@ -520,7 +521,7 @@ void CD3D1XStateManager::SetAlphaTestFunc( RwAlphaTestFunction func )
     switch ( func )
     {
     case rwALPHATESTFUNCTIONNEVER:
-        atType = 0;
+        atType = 8;
         break;
     case rwALPHATESTFUNCTIONLESS:
         atType = 3;
@@ -530,6 +531,9 @@ void CD3D1XStateManager::SetAlphaTestFunc( RwAlphaTestFunction func )
         break;
     case rwALPHATESTFUNCTIONLESSEQUAL:
         atType = 4;
+        break;
+    case rwALPHATESTFUNCTIONGREATER:
+        atType = 1;
         break;
     case rwALPHATESTFUNCTIONNOTEQUAL:
         atType = 5;
@@ -543,10 +547,12 @@ void CD3D1XStateManager::SetAlphaTestFunc( RwAlphaTestFunction func )
     default:
         break;
     }
-    if ( g_shaderRenderStateBuffer.uiAlphaTestType != atType )
+    // A function change while disabled only updates the remembered type; enabling writes it to the buffer later.
+    m_currentAlphaTestType = atType;
+    if ( g_shaderRenderStateBuffer.uiAlphaTestType != 7u &&
+         g_shaderRenderStateBuffer.uiAlphaTestType != atType )
     {
         g_shaderRenderStateBuffer.uiAlphaTestType = atType;
-        m_currentAlphaTestType = atType;
         m_bGlobalValuesReqUpdate = true;
     }
 }
@@ -1122,6 +1128,9 @@ void CD3D1XStateManager::InvalidateStateCache()
     if ( g_pRenderBuffersMgr )
         g_pRenderBuffersMgr->RebindConstantBuffers();
     FlushStates();
+    // FlushStates records the viewport it bound; a caller that restores a zero-viewport pipeline still needs the cache
+    // to re-issue the manager's viewport on the next FlushStates.
+    m_viewportOld.Width = -1.0f;
     // The device kept its bindings while the external pass ran, so the cache reads them back from the device instead of
     // reporting an empty pipeline. Emptying the cache here would arm a flush that unbinds every render target, and the
     // stage that draws next may rely on the binding it left in place rather than asking for one of its own.
@@ -1139,6 +1148,6 @@ void CD3D1XStateManager::InvalidateStateCache()
     m_pCurrentDepthStencilView       = liveDepthStencil;
     if ( liveDepthStencil != nullptr )
         liveDepthStencil->Release();
-    // The cache and the device agree again, so no re-issue is owed.
+    // The render-target cache and the device agree again, so no render-target re-issue is owed.
     m_bRenderTargetReqUpdate         = false;
 }
