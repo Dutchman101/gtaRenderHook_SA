@@ -322,7 +322,7 @@ CMtaShaderBridge::ScopedEntityContext::~ScopedEntityContext()
 const MtaShaderItemLayersView* CMtaShaderBridge::ResolveAppliedShader( RwRaster* pRaster )
 {
     CMtaBridge* bridge = CMtaBridge::GetActiveBridge();
-    if ( bridge == nullptr || !bridge->IsActive() )
+    if ( bridge == nullptr || !bridge->IsActive() || pRaster == nullptr )
         return nullptr;
 
     void* pRIM = bridge->GetRenderItemManager();
@@ -335,9 +335,34 @@ const MtaShaderItemLayersView* CMtaShaderBridge::ResolveAppliedShader( RwRaster*
     if ( getApplied == 0u || !IsMtaExecutableAddress( getApplied ) )
         return nullptr;
 
-    void* pD3DData = ( pRaster != nullptr ) ? static_cast<void*>( GetD3D1XRaster( pRaster )->resourse ) : nullptr;
+    IDirect3DDevice9* pDevice9 = bridge->GetD3D9Device();
+    if ( pDevice9 == nullptr )
+        return nullptr;
+
+    // The lookup is keyed by the Direct3D 9 texture the draw has bound, which is the value MTA's own call site hands
+    // over, so the device is asked for stage 0 instead of the raster's DX11 view.
+    IDirect3DBaseTexture9* pTexture9 = nullptr;
+    if ( FAILED( pDevice9->GetTexture( 0, &pTexture9 ) ) || pTexture9 == nullptr )
+    {
+        ReleaseCom( pTexture9 );
+        return nullptr;
+    }
+
     using TGetAppliedFn = const MtaShaderItemLayersView* ( __thiscall * )( void*, void* );
-    const auto* layers = reinterpret_cast<TGetAppliedFn>( getApplied )( pRIM, pD3DData );
+    const MtaShaderItemLayersView* layers = nullptr;
+
+    // The match walks MTA's tables, which can still hold an entry whose texture name was cleared. A fault there draws
+    // the mesh without the bridge for that frame, instead of ending the process.
+    __try
+    {
+        layers = reinterpret_cast<TGetAppliedFn>( getApplied )( pRIM, pTexture9 );
+    }
+    __except ( EXCEPTION_EXECUTE_HANDLER )
+    {
+        layers = nullptr;
+    }
+    ReleaseCom( pTexture9 );
+
     if ( layers == nullptr )
         return nullptr;
     if ( layers->pBase == nullptr && layers->pLayerBegin == layers->pLayerEnd )
